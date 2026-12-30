@@ -128,7 +128,7 @@ pub fn App.close_active_view(mut s: App) {
 /// Size of the editor area available to split panes. Each pane draws its own tab strip and
 /// breadcrumb above its code, so the area is the code height plus those two rows.
 pub fn App.editor_size(s: App) -> (f32, f32) {
-    (s.w - ACT_W - s.side_w(), s.code_h() + TAB_H + CRUMB_H)
+    (s.main_w(), s.code_h() + TAB_H + CRUMB_H)
 }
 
 /// Measure one monospace code cell with the shared `CODE_FACE` font. Used by both the split

@@ -311,7 +311,7 @@ priv fn panel_tab(s: App, mut v: ui.View<Msg>, key: str, label: str, view: Panel
 
 pub fn draw_panel_tabs(s: App, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(strip_ground(s)) })
-    let width = s.w - ACT_W - s.side_w() - 12.0
+    let width = s.main_w() - 12.0
     v.row("panel-tabs", ui.Box { h: .Fixed(33.0), align: .Center, style: bar }) { mut v =>
         let wide = width >= 540.0
         let prev_inactive = false

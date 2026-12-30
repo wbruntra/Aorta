@@ -60,6 +60,9 @@ pub enum Act {
     ToggleContext
     Mention { path: str }
     ToggleMenu { menu: Menu }
+    CloseMenu
+    SearchHistory { text: str }
+    ScrollHistory { delta: f32, max: f32 }
     PickMode { value: str }
     PickModel { value: str }
     /// Handled by the app, which reads the session log.
@@ -108,10 +111,13 @@ pub struct Chat {
     pub models: Vec<Choice> = []
     pub commands: Vec<str> = []
     pub sessions: Vec<Session> = []
+    pub history_query: str = ""
+    /// Distance the history list is scrolled down, in points.
+    pub history_down: f32 = 0.0
     /// What the CLI reports, empty until it has.
     pub mode: str = ""
     /// What was picked here; passed again whenever the process is restarted.
-    pub picked_mode: str = ""
+    pub picked_mode: str = "auto"
     pub picked_model: str = ""
     pub answers: Vec<str> = []
     pub asks_text: Vec<str> = []
@@ -231,7 +237,21 @@ pub fn Chat.act(mut c: Chat, move act: Act, root: str, trusted: bool) {
             c.set_draft(move done)
             c.matches.clear()
         }
-        .ToggleMenu { menu } => c.menu = if c.menu == menu { .Closed } else { menu }
+        .ToggleMenu { menu } => {
+            c.menu = if c.menu == menu { .Closed } else { menu }
+            c.history_query = ""
+            c.history_down = 0.0
+        }
+        .CloseMenu => c.menu = .Closed
+        .SearchHistory { text } => {
+            c.history_query = text.clone()
+            c.history_down = 0.0
+        }
+        .ScrollHistory { delta, max } => {
+            // A positive wheel delta moves towards the top, as in the transcript.
+            let at = c.history_down - delta
+            c.history_down = if at < 0.0 { 0.0 } else if at > max { max } else { at }
+        }
         .PickMode { value } => {
             c.picked_mode = value.clone()
             c.menu = .Closed

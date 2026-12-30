@@ -1066,7 +1066,7 @@ pub fn App.draw_debug_console(s: App, mut v: ui.View<Msg>) {
     }
     let look = debug_look(s.pal)
     look.bg = panel_ground(s)
-    aorta.debugview.console(mut v, input, s.debug_panel.clone(), look, s.w - ACT_W - s.side_w(), h, |move act| .Debug { act: move act })
+    aorta.debugview.console(mut v, input, s.debug_panel.clone(), look, s.main_w(), h, |move act| .Debug { act: move act })
 }
 
 pub fn App.draw_debug_toolbar(s: App, mut v: ui.View<Msg>) {

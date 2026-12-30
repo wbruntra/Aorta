@@ -117,7 +117,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) needs { std.sys.Fs } {
                             v.col("panel-card", ui.Box { h: .Fill, style: card }) { mut v =>
                                 draw_panel_tabs(s, mut v)
                                 v.rect("panel-head-line", ui.Box { w: .Fill, h: .Fixed(1.0), style: card_line })
-                                if s.dock.overflow && s.w - ACT_W - s.side_w() < 540.0 {
+                                if s.dock.overflow && s.main_w() < 540.0 {
                                     draw_overflow(s, mut v)
                                 } else if s.panel_view is .Problems {
                                     if !s.dock.filters { draw_problem_summary(s, mut v) }
@@ -134,6 +134,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) needs { std.sys.Fs } {
                         v.end(move panel)
                     }
                 }
+                if s.right_w() > 0.0 { draw_claude(s, mut v) }
             }
             if status_bar_cache_hit(s) {
                 aorta.chrome.status_bar_view(mut v, s.look.chrome.status, s.w, colors, |act| Msg.LookStatus { act })
@@ -242,6 +243,21 @@ pub fn draw(s: App, mut v: ui.View<Msg>) needs { std.sys.Fs } {
     }
 }
 
+/// The Claude panel, right of the editor. Its left edge is the drag handle.
+priv fn draw_claude(s: App, mut v: ui.View<Msg>) {
+    let width = s.right_w()
+    let body_h = s.h - TITLE_H - STATUS_H - s.banner.height()
+    v.row("claude-frame", ui.Box { w: .Fixed(width + SIDE_BORDER_W), h: .Fill }) { mut v =>
+        let edge = v.style(ui.Style { bg: .Some(col(s.pal.edge)), hover_bg: .Some(col(s.pal.accent)) })
+        v.rect("claude-border", ui.Box { w: .Fixed(SIDE_BORDER_W), h: .Fill, style: edge })
+        v.on_drag { ev => if ev.kind is .Move | .End { .Some(.ClaudeResize(ev.x - (ev.start_x - ev.rect.x))) } else { .None } }
+        let frame = v.style(ui.Style { bg: .Some(col(s.pal.side)), clip_children: true })
+        v.col("claude-side", ui.Box { w: .Fixed(width), h: .Fill, style: frame }) { mut v =>
+            aorta.claude.panel(mut v, s.claude, claude_look(s.pal), width, body_h, |move act| .Claude { act: move act })
+        }
+    }
+}
+
 /// Side bar: composite title and the active view. Explorer is drawn by the translated
 /// `aorta.chrome` side bar pieces through `look_adapter.blood`; the right edge carries the
 /// 1px `sideBar.border` separating it from the editor column.
@@ -258,8 +274,6 @@ priv fn draw_side(s: App, base_colors: aorta.chrome.Colors, mut v: ui.View<Msg>)
             let body_h = s.h - TITLE_H - STATUS_H - s.banner.height()
             if s.side_view is .Files {
                 draw_explorer(s, base_colors, mut v, body_h)
-            } else if s.side_view is .Claude {
-                aorta.claude.panel(mut v, s.claude, claude_look(s.pal), side_width, body_h, |move act| .Claude { act: move act })
             } else if s.side_view is .Extensions {
                 aorta.extview.sidebar(mut v, s.extview, ext_look(s.pal), side_width, body_h, |move act| .Ext { act: move act })
             } else if s.side_view is .Git {
@@ -273,7 +287,6 @@ priv fn draw_side(s: App, base_colors: aorta.chrome.Colors, mut v: ui.View<Msg>)
                     .Git => "Source Control"
                     .Debug => match s.debug.state { .Idle => if !s.debug.has_launch_json && s.debug.configs.is_empty() { "Run And Debug: Run" } else { "Run and Debug" }, _ => "Run and Debug" }
                     .Extensions => "Extensions"
-                    .Claude => "Claude"
                 }
                 let head = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 } })
                 let title_st = ink(mut v, col(s.pal.text), 12.0)
@@ -309,8 +322,10 @@ priv fn draw_side(s: App, base_colors: aorta.chrome.Colors, mut v: ui.View<Msg>)
                 }
             }
         }
-        let edge = v.style(ui.Style { bg: .Some(col(s.pal.edge)) })
+        // The sidebar's right edge is also its drag handle.
+        let edge = v.style(ui.Style { bg: .Some(col(s.pal.edge)), hover_bg: .Some(col(s.pal.accent)) })
         v.rect("side-border", ui.Box { w: .Fixed(SIDE_BORDER_W), h: .Fill, style: edge })
+        v.on_drag { ev => if ev.kind is .Move | .End { .Some(.SideResize(ev.x - (ev.start_x - ev.rect.x))) } else { .None } }
     }
 }
 

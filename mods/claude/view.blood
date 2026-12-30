@@ -164,170 +164,259 @@ priv fn draw_line<M>(mut v: ui.View<M>, c: Chat, look: Look, line: Line, k: u64,
     v.end(move outer)
 }
 
+priv const SEARCH_H: f32 = 30.0
+priv const SESSION_H: f32 = 30.0
+priv const AGE_W: f32 = 40.0
+
 pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32, send: fn(move Act) -> M) {
-    let root_st = v.style(ui.Style { bg: .Some(look.side), clip_children: true })
-    v.col("claude-side", ui.Box { w: .Fixed(width), h: .Fixed(height), style: root_st }) { mut v =>
-        let bar = v.style(ui.Style { pad: ui.Insets { left: PAD, top: 0.0, right: 8.0, bottom: 0.0 } })
-        v.row("claude-head", ui.Box { w: .Fill, h: .Fixed(HEAD_H), align: .Center, gap: 6.0, style: bar }) { mut v =>
-            let title = style(mut v, look.text, 13.0, ui.FACE_SEMIBOLD)
-            v.text_box("claude-title", conversation_title(c), .Fill, .Fixed(22.0), title)
-            icon_button(mut v, look, "claude-history", 60034u32, look.side, look.text, send(.ToggleMenu { menu: .History }))
-            icon_button(mut v, look, "claude-new", 60000u32, look.side, look.text, send(.NewChat))
-        }
-
-        let text_w = std.num.max(width - PAD * 2.0, 60.0)
-        let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
-        // The pending question is measured first: the transcript gets the height that is left.
-        let ask: Vec<Line> = []
-        let question = !c.asks.is_empty() && c.answers.len() < c.asks[0].questions.len()
-        let options: Vec<str> = []
-        if question {
-            for l in move layout_plain(mut v, c.asks[0].questions[c.answers.len()].text, text_w) { ask.push(move l) }
-            options = c.asks[0].questions[c.answers.len()].options.clone()
-        } else if !c.asks.is_empty() {
-            for l in move layout_plain(mut v, c.asks[0].detail, text_w) { ask.push(move l) }
-            if !c.diff_note.is_empty() {
-                for l in move layout_plain(mut v, c.diff_note, text_w) { ask.push(move l) }
+    v.stack("claude-layers", ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+        let root_st = v.style(ui.Style { bg: .Some(look.side), clip_children: true })
+        v.col("claude-side", ui.Box { w: .Fixed(width), h: .Fixed(height), style: root_st }) { mut v =>
+            let bar = v.style(ui.Style { pad: ui.Insets { left: PAD, top: 0.0, right: 8.0, bottom: 0.0 } })
+            v.row("claude-head", ui.Box { w: .Fill, h: .Fixed(HEAD_H), align: .Center, gap: 6.0, style: bar }) { mut v =>
+                let title = style(mut v, look.text, 13.0, ui.FACE_SEMIBOLD)
+                v.text_box("claude-title", conversation_title(c), .Fill, .Fixed(22.0), title)
+                icon_button(mut v, look, "claude-history", 60034u32, look.side, look.text, send(.ToggleMenu { menu: .History }))
+                icon_button(mut v, look, "claude-new", 60000u32, look.side, look.text, send(.NewChat))
             }
-        }
-        let ask_shown = std.num.min(ask.len(), ASK_LINES)
-        let ask_more = ask.len() > ask_shown
-        let ask_h: f32 = if c.asks.is_empty() { 0.0 } else {
-            let below = if question { (options.len() + 1).to_f32() * 28.0 + 8.0 } else { BAR_H }
-            (ask_shown + (if ask_more { 2 } else { 1 })).to_f32() * LINE_H + below
-        }
 
-        let lines = transcript(mut v, c, look, text_w)
-
-        let chip_h: f32 = if c.context.path.is_empty() { 0.0 } else { CHIP_H }
-        let menu: Vec<Choice> = []
-        if c.menu == .Mode { menu = modes() }
-        if c.menu == .Model {
-            for m in c.models { menu.push(Choice { value: m.value.clone(), label: m.label.clone() }) }
-        }
-        if c.menu == .History {
-            for s in c.sessions { menu.push(Choice { value: s.id.clone(), label: if s.title.is_empty() { s.id.clone() } else { s.title.clone() } }) }
-        }
-        let menu_h = if c.menu == .Closed { 0.0 } else { std.num.max(menu.len(), 1).to_f32() * LINE_H }
-        let pick_h = c.matches.len().to_f32() * LINE_H
-        let box_w = width - 16.0 - 10.0
-        let input_h = box_height(draft_rows(mut v, c.draft, std.num.max(box_w - 14.0, 40.0)).len())
-        let composer_h = input_h + TOOL_H + chip_h + 8.0
-        let list_h = std.num.max(height - HEAD_H - ask_h - pick_h - menu_h - composer_h - 16.0, 0.0)
-        let most = std.num.max(lines.len().to_f32() * LINE_H - list_h, 0.0)
-        let top = std.num.max(most - c.back, 0.0)
-        let first = (top / LINE_H).to_u64()
-        let list_st = v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(PAD, 0.0) })
-        let list = v.open_col("claude-list", ui.Box { w: .Fill, h: .Fixed(list_h), style: list_st })
-        let k = first
-        while k < lines.len() && (k - first).to_f32() * LINE_H < list_h {
-            draw_line(mut v, c, look, lines[k], k, text_w, send)
-            k += 1
-        }
-        v.end(move list)
-        v.on_input { move event => match event.kind {
-            .Wheel { dy, precise, .. } => {
-                // Some hosts report a wheel notch in points, others in lines.
-                let d = if precise { dy } else if dy >= 8.0 || dy <= -8.0 { dy * 2.5 } else { dy * LINE_H * 3.0 }
-                .Send(send(.Scroll { delta: d, max: most }))
+            let text_w = std.num.max(width - PAD * 2.0, 60.0)
+            let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+            // The pending question is measured first: the transcript gets the height that is left.
+            let ask: Vec<Line> = []
+            let question = !c.asks.is_empty() && c.answers.len() < c.asks[0].questions.len()
+            let options: Vec<str> = []
+            if question {
+                for l in move layout_plain(mut v, c.asks[0].questions[c.answers.len()].text, text_w) { ask.push(move l) }
+                options = c.asks[0].questions[c.answers.len()].options.clone()
+            } else if !c.asks.is_empty() {
+                for l in move layout_plain(mut v, c.asks[0].detail, text_w) { ask.push(move l) }
+                if !c.diff_note.is_empty() {
+                    for l in move layout_plain(mut v, c.diff_note, text_w) { ask.push(move l) }
+                }
             }
-            _ => .Pass
-        } }
+            let ask_shown = std.num.min(ask.len(), ASK_LINES)
+            let ask_more = ask.len() > ask_shown
+            let ask_h: f32 = if c.asks.is_empty() { 0.0 } else {
+                let below = if question { (options.len() + 1).to_f32() * 28.0 + 8.0 } else { BAR_H }
+                (ask_shown + (if ask_more { 2 } else { 1 })).to_f32() * LINE_H + below
+            }
 
-        if !c.asks.is_empty() {
-            let card = v.style(ui.Style { bg: .Some(look.raised), pad: ui.Insets.xy(PAD, 0.0) })
-            v.col("claude-ask", ui.Box { w: .Fill, h: .Fixed(ask_h), style: card }) { mut v =>
-                let head = style(mut v, look.accent, 13.0, ui.FACE_SEMIBOLD)
-                let title = if question { "Claude asks" } else { "Allow ${c.asks[0].tool}?" }
-                v.text_box("claude-ask-title", title, .Fill, .Fixed(LINE_H), head)
-                let body = style(mut v, look.text, 13.0, ui.FACE_REGULAR)
-                for i in 0..ask_shown {
-                    let row = v.open_col_at("claude-ask-line", i, ui.Box { w: .Fill, h: .Fixed(LINE_H) })
-                    v.text_box("claude-ask-text", line_text(ask[i]), .Fill, .Fixed(LINE_H), body)
-                    v.end(move row)
+            let lines = transcript(mut v, c, look, text_w)
+
+            let chip_h: f32 = if c.context.path.is_empty() { 0.0 } else { CHIP_H }
+            let menu: Vec<Choice> = []
+            if c.menu == .Mode { menu = modes() }
+            if c.menu == .Model {
+                for m in c.models { menu.push(Choice { value: m.value.clone(), label: m.label.clone() }) }
+            }
+            let listed = c.menu == .Mode || c.menu == .Model
+            let menu_h = if !listed { 0.0 } else { std.num.max(menu.len(), 1).to_f32() * LINE_H }
+            let pick_h = c.matches.len().to_f32() * LINE_H
+            let box_w = width - 16.0 - 10.0
+            let input_h = box_height(draft_rows(mut v, c.draft, std.num.max(box_w - 14.0, 40.0)).len())
+            let composer_h = input_h + TOOL_H + chip_h + 8.0
+            let list_h = std.num.max(height - HEAD_H - ask_h - pick_h - menu_h - composer_h - 16.0, 0.0)
+            let most = std.num.max(lines.len().to_f32() * LINE_H - list_h, 0.0)
+            let top = std.num.max(most - c.back, 0.0)
+            let first = (top / LINE_H).to_u64()
+            let list_st = v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(PAD, 0.0) })
+            let list = v.open_col("claude-list", ui.Box { w: .Fill, h: .Fixed(list_h), style: list_st })
+            let k = first
+            while k < lines.len() && (k - first).to_f32() * LINE_H < list_h {
+                draw_line(mut v, c, look, lines[k], k, text_w, send)
+                k += 1
+            }
+            v.end(move list)
+            v.on_input { move event => match event.kind {
+                .Wheel { dy, precise, .. } => {
+                    // Some hosts report a wheel notch in points, others in lines.
+                    let d = if precise { dy } else if dy >= 8.0 || dy <= -8.0 { dy * 2.5 } else { dy * LINE_H * 3.0 }
+                    .Send(send(.Scroll { delta: d, max: most }))
                 }
-                if ask_more {
-                    let warn = style(mut v, look.error, 12.0, ui.FACE_SEMIBOLD)
-                    v.text_box("claude-ask-more", "${ask.len() - ask_shown} more lines not shown", .Fill, .Fixed(LINE_H), warn)
-                }
-                if question {
-                    for i in 0..options.len() {
-                        let row = v.open_col_at("claude-option", i, ui.Box { w: .Fill, h: .Fixed(28.0) })
-                        button(mut v, look, "claude-option-pick", options[i], look.side, send(.Answer { label: options[i].clone() }))
+                _ => .Pass
+            } }
+
+            if !c.asks.is_empty() {
+                let card = v.style(ui.Style { bg: .Some(look.raised), pad: ui.Insets.xy(PAD, 0.0) })
+                v.col("claude-ask", ui.Box { w: .Fill, h: .Fixed(ask_h), style: card }) { mut v =>
+                    let head = style(mut v, look.accent, 13.0, ui.FACE_SEMIBOLD)
+                    let title = if question { "Claude asks" } else { "Allow ${c.asks[0].tool}?" }
+                    v.text_box("claude-ask-title", title, .Fill, .Fixed(LINE_H), head)
+                    let body = style(mut v, look.text, 13.0, ui.FACE_REGULAR)
+                    for i in 0..ask_shown {
+                        let row = v.open_col_at("claude-ask-line", i, ui.Box { w: .Fill, h: .Fixed(LINE_H) })
+                        v.text_box("claude-ask-text", line_text(ask[i]), .Fill, .Fixed(LINE_H), body)
                         v.end(move row)
                     }
-                    button(mut v, look, "claude-skip", "Dismiss", look.raised, send(.Deny))
-                } else {
-                    v.row("claude-ask-buttons", ui.Box { w: .Fill, h: .Fixed(BAR_H), align: .Center, gap: 8.0 }) { mut v =>
-                        button(mut v, look, "claude-allow", "Allow", look.accent, send(.Allow))
-                        button(mut v, look, "claude-deny", "Deny", look.side, send(.Deny))
+                    if ask_more {
+                        let warn = style(mut v, look.error, 12.0, ui.FACE_SEMIBOLD)
+                        v.text_box("claude-ask-more", "${ask.len() - ask_shown} more lines not shown", .Fill, .Fixed(LINE_H), warn)
                     }
-                }
-            }
-        }
-
-        if c.menu != .Closed && menu.is_empty() {
-            let none = style(mut v, look.muted, 12.0, ui.FACE_REGULAR)
-            let why = if c.menu == .History { "No earlier conversations in this folder" } else { "Available once Claude has started" }
-            v.text_box("claude-menu-none", why, .Fill, .Fixed(LINE_H), none)
-        }
-        for i in 0..menu.len() {
-            let value = menu[i].value.clone()
-            let current = (c.menu == .Mode && value == c.mode) || (c.menu == .Model && value == c.picked_model) || (c.menu == .History && value == c.session)
-            let st = v.style(ui.Style {
-                color: .Some(if current { look.accent } else { look.text }), bg: .Some(look.raised)
-                hover_bg: .Some(look.hover), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(PAD, 0.0)
-            })
-            let act: Act = match c.menu {
-                .Mode => .PickMode { value: value.clone() }
-                .Model => .PickModel { value: value.clone() }
-                .History => .Resume { id: value.clone() }
-                .Closed => .NewChat
-            }
-            let row = v.open_col_at("claude-menu", i, ui.Box { w: .Fill, h: .Fixed(LINE_H) })
-            v.button_box("claude-menu-item", menu[i].label, .Fill, .Fixed(LINE_H), st, send(move act))
-            v.end(move row)
-        }
-        for i in 0..c.matches.len() {
-            let st = v.style(ui.Style {
-                color: .Some(look.text), bg: .Some(if i == 0 { look.hover } else { look.raised })
-                hover_bg: .Some(look.hover), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(PAD, 0.0)
-            })
-            let row = v.open_col_at("claude-pick", i, ui.Box { w: .Fill, h: .Fixed(LINE_H) })
-            v.button_box("claude-pick-path", c.matches[i], .Fill, .Fixed(LINE_H), st, send(.Mention { path: c.matches[i].clone() }))
-            v.end(move row)
-        }
-        let around = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0) })
-        v.col("claude-around", ui.Box { w: .Fill, h: .Fixed(composer_h + 16.0), style: around }) { mut v =>
-            let frame = v.style(ui.Style { bg: .Some(look.bg), border: .Some(look.accent), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(4.0, 4.0) })
-            v.col("claude-composer", ui.Box { w: .Fill, h: .Fixed(composer_h), style: frame }) { mut v =>
-                if chip_h > 0.0 {
-                    let st = v.style(ui.Style {
-                        color: .Some(if c.skip_context { look.muted } else { look.accent }), bg: .Some(ui.Color.clear())
-                        hover_bg: .Some(look.hover), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(6.0, 0.0)
-                    })
-                    let label = context_label(c.context)
-                    let text = if c.skip_context { "$label (not sent)" } else { label }
-                    v.button_box("claude-chip", text, .Fill, .Fixed(CHIP_H), st, send(.ToggleContext))
-                }
-                message_box(mut v, c, look, box_w, send)
-                v.row("claude-tools", ui.Box { w: .Fill, h: .Fixed(TOOL_H), align: .Center, gap: 2.0 }) { mut v =>
-                    button(mut v, look, "claude-at", "+", look.bg, send(.Draft { text: with_at(c.draft) }))
-                    button(mut v, look, "claude-slash", "/", look.bg, send(.Draft { text: if c.draft.is_empty() { "/" } else { c.draft.clone() } }))
-                    let model = if c.picked_model.is_empty() { "Model" } else { label_of(c.models, c.picked_model) }
-                    button(mut v, look, "claude-model", model, look.raised, send(.ToggleMenu { menu: .Model }))
-                    v.spacer("claude-space", .Fill, .Fixed(1.0))
-                    let shown = if !c.mode.is_empty() { c.mode.clone() } else if !c.picked_mode.is_empty() { c.picked_mode.clone() } else { "default" }
-                    button(mut v, look, "claude-mode", label_of(modes(), shown), look.bg, send(.ToggleMenu { menu: .Mode }))
-                    if c.busy {
-                        icon_button(mut v, look, "claude-stop", 60119u32, look.raised, look.text, send(.Interrupt))
+                    if question {
+                        for i in 0..options.len() {
+                            let row = v.open_col_at("claude-option", i, ui.Box { w: .Fill, h: .Fixed(28.0) })
+                            button(mut v, look, "claude-option-pick", options[i], look.side, send(.Answer { label: options[i].clone() }))
+                            v.end(move row)
+                        }
+                        button(mut v, look, "claude-skip", "Dismiss", look.raised, send(.Deny))
                     } else {
-                        icon_button(mut v, look, "claude-send", 60065u32, look.accent, look.bg, send(.Submit))
+                        v.row("claude-ask-buttons", ui.Box { w: .Fill, h: .Fixed(BAR_H), align: .Center, gap: 8.0 }) { mut v =>
+                            button(mut v, look, "claude-allow", "Allow", look.accent, send(.Allow))
+                            button(mut v, look, "claude-deny", "Deny", look.side, send(.Deny))
+                        }
                     }
                 }
             }
+
+            if listed && menu.is_empty() {
+                let none = style(mut v, look.muted, 12.0, ui.FACE_REGULAR)
+                v.text_box("claude-menu-none", "Available once Claude has started", .Fill, .Fixed(LINE_H), none)
+            }
+            for i in 0..menu.len() {
+                let value = menu[i].value.clone()
+                let current = (c.menu == .Mode && value == c.mode) || (c.menu == .Model && value == c.picked_model)
+                let st = v.style(ui.Style {
+                    color: .Some(if current { look.accent } else { look.text }), bg: .Some(look.raised)
+                    hover_bg: .Some(look.hover), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(PAD, 0.0)
+                })
+                let act: Act = match c.menu {
+                    .Mode => .PickMode { value: value.clone() }
+                    .Model => .PickModel { value: value.clone() }
+                    .History | .Closed => .NewChat
+                }
+                let row = v.open_col_at("claude-menu", i, ui.Box { w: .Fill, h: .Fixed(LINE_H) })
+                v.button_box("claude-menu-item", menu[i].label, .Fill, .Fixed(LINE_H), st, send(move act))
+                v.end(move row)
+            }
+            for i in 0..c.matches.len() {
+                let st = v.style(ui.Style {
+                    color: .Some(look.text), bg: .Some(if i == 0 { look.hover } else { look.raised })
+                    hover_bg: .Some(look.hover), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(PAD, 0.0)
+                })
+                let row = v.open_col_at("claude-pick", i, ui.Box { w: .Fill, h: .Fixed(LINE_H) })
+                v.button_box("claude-pick-path", c.matches[i], .Fill, .Fixed(LINE_H), st, send(.Mention { path: c.matches[i].clone() }))
+                v.end(move row)
+            }
+            let around = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0) })
+            v.col("claude-around", ui.Box { w: .Fill, h: .Fixed(composer_h + 16.0), style: around }) { mut v =>
+                let frame = v.style(ui.Style { bg: .Some(look.bg), border: .Some(look.accent), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(4.0, 4.0) })
+                v.col("claude-composer", ui.Box { w: .Fill, h: .Fixed(composer_h), style: frame }) { mut v =>
+                    if chip_h > 0.0 {
+                        let st = v.style(ui.Style {
+                            color: .Some(if c.skip_context { look.muted } else { look.accent }), bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(look.hover), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(6.0, 0.0)
+                        })
+                        let label = context_label(c.context)
+                        let text = if c.skip_context { "$label (not sent)" } else { label }
+                        v.button_box("claude-chip", text, .Fill, .Fixed(CHIP_H), st, send(.ToggleContext))
+                    }
+                    message_box(mut v, c, look, box_w, send)
+                    v.row("claude-tools", ui.Box { w: .Fill, h: .Fixed(TOOL_H), align: .Center, gap: 2.0 }) { mut v =>
+                        button(mut v, look, "claude-at", "+", look.bg, send(.Draft { text: with_at(c.draft) }))
+                        button(mut v, look, "claude-slash", "/", look.bg, send(.Draft { text: if c.draft.is_empty() { "/" } else { c.draft.clone() } }))
+                        let model = if c.picked_model.is_empty() { "Model" } else { label_of(c.models, c.picked_model) }
+                        button(mut v, look, "claude-model", model, look.raised, send(.ToggleMenu { menu: .Model }))
+                        v.spacer("claude-space", .Fill, .Fixed(1.0))
+                        let shown = if !c.mode.is_empty() { c.mode.clone() } else if !c.picked_mode.is_empty() { c.picked_mode.clone() } else { "default" }
+                        button(mut v, look, "claude-mode", label_of(modes(), shown), look.bg, send(.ToggleMenu { menu: .Mode }))
+                        if c.busy {
+                            icon_button(mut v, look, "claude-stop", 60119u32, look.raised, look.text, send(.Interrupt))
+                        } else {
+                            icon_button(mut v, look, "claude-send", 60065u32, look.accent, look.bg, send(.Submit))
+                        }
+                    }
+                }
+            }
+        }
+        if c.menu == .History { history_popup(mut v, c, look, width, height, send) }
+    }
+}
+
+/// The history button's floating list: a search box over the recent conversations. Clicking
+/// anywhere outside it closes it.
+priv fn history_popup<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32, send: fn(move Act) -> M) {
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.rect("claude-history-away", ui.Box { w: .Fixed(width), h: .Fixed(height), style: clear })
+    v.on_click(send(.CloseMenu))
+
+    let found = session_matches(c.sessions, c.history_query)
+    let card_w = std.num.min(width - 24.0, 460.0)
+    // Head and padding above and below the rows.
+    let chrome = SEARCH_H + 20.0
+    let room = std.num.max(height - HEAD_H - chrome - 40.0, SESSION_H)
+    let all_h = std.num.max(found.len(), 1).to_f32() * SESSION_H
+    let list_h = std.num.min(all_h, (room / SESSION_H).to_u64().to_f32() * SESSION_H)
+    let most = std.num.max(all_h - list_h, 0.0)
+    let first = (std.num.min(c.history_down, most) / SESSION_H).to_u64()
+
+    let place = v.style(ui.Style { pad: ui.Insets { left: width - card_w - 8.0, top: HEAD_H - 2.0, right: 8.0, bottom: 0.0 } })
+    v.col("claude-history-place", ui.Box { w: .Fixed(width), h: .Fixed(height), style: place }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(look.raised), border: .Some(look.edge), border_w: 1.0, radius: 8.0
+            pad: ui.Insets.xy(8.0, 8.0), clip_children: true
+        })
+        v.col("claude-history-card", ui.Box { w: .Fixed(card_w), h: .Fixed(list_h + chrome), gap: 4.0, style: card }) { mut v =>
+            // The field sits in a bordered row so that its text is centred.
+            let frame = v.style(ui.Style {
+                bg: .Some(look.bg), border: .Some(look.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0)
+            })
+            let search = v.style(ui.Style { color: .Some(look.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed(18.0), style: search }
+            v.row("claude-history-find", ui.Box { w: .Fill, h: .Fixed(SEARCH_H), align: .Center, style: frame }) { mut v =>
+                v.field("claude-history-search", "Search sessions...", c.history_query, spec, { move text => send(.SearchHistory { text }) })
+            }
+
+            let list = v.open_col("claude-history-list", ui.Box { w: .Fill, h: .Fixed(list_h) })
+            if found.is_empty() {
+                let none = style(mut v, look.muted, 12.0, ui.FACE_REGULAR)
+                let why = if c.sessions.is_empty() { "No earlier conversations in this folder" } else { "No matching sessions" }
+                v.text_box("claude-history-none", why, .Fill, .Fixed(SESSION_H), none)
+            }
+            let k = first
+            while k < found.len() && (k - first).to_f32() * SESSION_H < list_h {
+                let at = found[k]
+                let id = c.sessions[at].id.clone()
+                let open = id == c.session
+                let font = ui.Font.sized(13.0, if open { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                let title = if c.sessions[at].title.is_empty() { id.clone() } else { c.sessions[at].title.clone() }
+                let shown = fitted(mut v, title, font, card_w - 16.0 - AGE_W - 16.0)
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if open { look.hover } else { look.raised }), hover_bg: .Some(look.hover)
+                    color: .Some(look.text), radius: 5.0, font, pad: ui.Insets.xy(8.0, 0.0)
+                })
+                v.stack_at("claude-session", k, ui.Box { w: .Fill, h: .Fixed(SESSION_H) }) { mut v =>
+                    v.button_box("claude-session-open", shown, .Fill, .Fixed(SESSION_H), row_st, send(.Resume { id }))
+                    v.row("claude-session-over", ui.Box { w: .Fill, h: .Fixed(SESSION_H), align: .Center }) { mut v =>
+                        v.spacer("claude-session-space", .Fill, .Fixed(1.0))
+                        let muted = style(mut v, look.muted, 12.0, ui.FACE_REGULAR)
+                        v.text_box("claude-session-age", c.sessions[at].age, .Fixed(AGE_W), .Fixed(18.0), muted)
+                    }
+                }
+                k += 1
+            }
+            v.end(move list)
+            v.on_input { move event => match event.kind {
+                .Wheel { dy, precise, .. } => {
+                    let d = if precise { dy } else if dy >= 8.0 || dy <= -8.0 { dy * 2.5 } else { dy * LINE_H * 3.0 }
+                    .Send(send(.ScrollHistory { delta: d, max: most }))
+                }
+                _ => .Pass
+            } }
         }
     }
+}
+
+/// `text` shortened with an ellipsis to fit `room` points.
+priv fn fitted<M>(mut v: ui.View<M>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let end = text.len()
+    while end > 0 {
+        end = text.floor_char_boundary(end - 1)
+        let cut = "${text[0..end]}…"
+        if v.measure_text(cut, font) <= room { return cut }
+    }
+    ""
 }
 
 priv fn with_at(draft: str) -> str {

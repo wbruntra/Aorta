@@ -8,7 +8,7 @@ namespace aorta.app
 /// `sidebarPart.ts` default width of the primary side bar (workbench.sideBar.defaultWidth 300).
 pub const SIDE_DEFAULT_W: f32 = 300.0
 /// `sideBar.border` 1px right edge.
-pub const SIDE_BORDER_W: f32 = 1.0
+pub const SIDE_BORDER_W: f32 = 4.0
 /// part.css `.composite.title`: height and horizontal padding (RSCode view_panes side_bar_title_shared).
 pub const SIDE_TITLE_H: f32 = 32.0
 pub const SIDE_TITLE_PAD_X: f32 = 4.0

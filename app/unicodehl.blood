@@ -31,6 +31,8 @@ pub struct UnicodeState {
     trusted: bool = false
     options: aorta.unicodehl.Options = aorta.unicodehl.Options {}
     options_ready: bool = false
+    /// Whether `options` were resolved for Markdown or plain text.
+    prose: bool = false
 }
 
 pub fn UnicodeState.new() -> UnicodeState {
@@ -48,6 +50,7 @@ pub fn UnicodeState.new() -> UnicodeState {
         trusted: false
         options: aorta.unicodehl.Options {}
         options_ready: false
+        prose: false
     }
 }
 
@@ -152,6 +155,15 @@ priv fn unicode_text_plain(line: str) -> bool {
 /// Prepare the Unicode ranges for the rows that are visible now. Runs in `settle` after scroll,
 /// wrap layout and revision changes; the per-line cache means a redraw or a selection change at
 /// the same revision scans nothing, and an edit only rescans the visible rows.
+priv fn unicode_prose_path(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".txt")
+}
+
+test "unicodehl leaves typographic characters alone in Markdown and plain text" {
+    assert unicode_prose_path("/a/plan.MD") && unicode_prose_path("notes.txt") && !unicode_prose_path("/a/main.py")
+}
+
 pub fn App.sync_unicode(mut s: App) {
     let ranges = std.mem.replace(mut s.unicode.ranges, [])
     ranges.clear()
@@ -170,10 +182,18 @@ pub fn App.sync_unicode(mut s: App) {
     }
     if s.word_wrap { s.sync_wrap() }
     let trusted = s.unicode_trusted()
-    if !s.unicode.options_ready || s.unicode.trusted != trusted || s.unicode.raw != s.prefs.unicode {
+    let prose = match s.bufs[s.active].path { .Some(path) => unicode_prose_path(path), .None => false }
+    if !s.unicode.options_ready || s.unicode.trusted != trusted || s.unicode.prose != prose || s.unicode.raw != s.prefs.unicode {
         s.unicode.raw = s.prefs.unicode.clone()
         s.unicode.trusted = trusted
         s.unicode.options = aorta.unicodehl.resolve(trusted, s.unicode.raw)
+        // VS Code's built-in Markdown and plain text defaults: writing is full of typographic
+        // characters, so look-alikes and invisible characters are not boxed there.
+        if prose {
+            s.unicode.options.ambiguous_characters = false
+            s.unicode.options.invisible_characters = false
+        }
+        s.unicode.prose = prose
         s.unicode.options_ready = true
     }
     if !aorta.unicodehl.Options.enabled(s.unicode.options) {

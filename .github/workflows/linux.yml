@@ -171,6 +171,7 @@ jobs:
             echo "pkg/ui/linux is absent; syncing from anomalyco/blood@${BLOOD_COMMIT}"
             mkdir -p pkg/ui/linux
             cp -an "$upstream/linux/." pkg/ui/linux/
+            patch -p1 < patches/linux-zoom-keeps-window-size.patch
           fi
           if [ ! -f pkg/ui/ui_icons.h ]; then
             echo "pkg/ui/ui_icons.h is absent; syncing from anomalyco/blood@${BLOOD_COMMIT}"

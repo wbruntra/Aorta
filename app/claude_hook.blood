@@ -10,7 +10,7 @@ pub fn claude_look(pal: aorta.themes.Palette) -> aorta.claude.Look {
     }
 }
 
-pub fn App.claude_act(mut s: App, move act: aorta.claude.Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+pub fn App.claude_act(mut s: App, move act: aorta.claude.Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     match move act {
         .Open { path, line } => s.claude_open(path, line, mut cmds)
         .Resume { id } => s.claude_resume(id)
@@ -122,7 +122,7 @@ pub fn App.claude_poll(mut s: App, link: aorta.claude.Link) -> bool needs { std.
     if s.claude_link_entries() { changed = true }
     if s.claude.format() { changed = true }
     // The chip follows the caret. It is only worked out while the panel is showing.
-    if s.side && s.side_view is .Claude {
+    if s.right_w() > 0.0 {
         if !s.claude.running {
             let before = s.claude.gen
             s.claude.warm(s.root.clone(), s.trust.is_trusted())
@@ -186,7 +186,7 @@ pub fn App.claude_sync_diff(mut s: App) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv const CLAUDE_SESSIONS: u64 = 12
+priv const CLAUDE_SESSIONS: u64 = 30
 /// Longest session log read into the panel, in bytes.
 priv const CLAUDE_LOG_LIMIT: u64 = 12_000_000
 
@@ -207,7 +207,7 @@ priv fn claude_log(path: str) -> str needs { std.sys.Fs } {
 }
 
 /// The folder's most recent conversations, newest first.
-pub fn claude_sessions(root: str) -> Vec<aorta.claude.Session> needs { std.sys.Fs, std.sys.Env } {
+pub fn claude_sessions(root: str) -> Vec<aorta.claude.Session> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<aorta.claude.Session> = []
     if root.is_empty() { return out }
     let dir = claude_project_dir(root)
@@ -225,9 +225,12 @@ pub fn claude_sessions(root: str) -> Vec<aorta.claude.Session> needs { std.sys.F
         ids.truncate(CLAUDE_SESSIONS)
         times.truncate(CLAUDE_SESSIONS)
     }
-    for id in ids {
+    let now = std.sys.Clock.wall().ns
+    for k in 0..ids.len() {
+        let id = ids[k].clone()
         let title = aorta.claude.session_title(claude_log("$dir/$id.jsonl"))
-        out.push(aorta.claude.Session { id: id.clone(), title })
+        let age = aorta.claude.age_label((now - times[k]) / 1_000_000_000)
+        out.push(aorta.claude.Session { id: id.clone(), title, age })
     }
     out
 }
@@ -237,6 +240,7 @@ pub fn App.claude_resume(mut s: App, id: str) needs { std.sys.Fs, std.sys.Env } 
     let dir = claude_project_dir(s.root)
     let entries = aorta.claude.session_entries(claude_log("$dir/$id.jsonl"), s.root.clone())
     s.claude.reset()
+    s.claude.menu = .Closed
     s.claude.session = id.clone()
     s.claude.root = s.root.clone()
     s.claude.entries = move entries

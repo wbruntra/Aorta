@@ -104,7 +104,6 @@ priv fn side_view_tag(view: SideView) -> u8 {
         .Git => 2u8
         .Debug => 3u8
         .Extensions => 4u8
-        .Claude => 5u8
     }
 }
 
@@ -885,7 +884,6 @@ priv fn side_view_id(view: SideView) -> str {
         .Git => "scm"
         .Debug => "debug"
         .Extensions => "extensions"
-        .Claude => "claude"
     }
 }
 
@@ -919,7 +917,7 @@ pub fn activity_act_msg(act: aorta.chrome.ActivityAct) -> Msg {
             2u64 => .Side { view: .Git }
             3u64 => .Side { view: .Debug }
             4u64 => .Side { view: .Extensions }
-            5u64 => .Side { view: .Claude }
+            5u64 => .ToggleClaude
             _ => .Nothing
         }
         .Command { index } => if index == 0u64 { .ShowPalette { prefix: ">" } } else { .Nothing }
@@ -1119,7 +1117,7 @@ pub fn title_bar(s: App) -> aorta.chrome.TitleBar {
         aorta.chrome.TitleActionItem { id: "customize", label: "Customize Layout", icon: .LayoutCustomize, active: false, tooltip: "Customize Layout" }
         aorta.chrome.TitleActionItem { id: "sidebar", label: "Toggle Primary Side Bar", icon: if s.side { .LayoutSidebar } else { .SidebarOff }, active: s.side, tooltip: "Toggle Primary Side Bar (Ctrl+B)" }
         aorta.chrome.TitleActionItem { id: "panel", label: "Toggle Panel", icon: if s.panel { .LayoutPanel } else { .PanelOff }, active: s.panel, tooltip: "Toggle Panel (Ctrl+J)" }
-        aorta.chrome.TitleActionItem { id: "auxbar", label: "Toggle Secondary Side Bar", icon: .AuxOff, active: false, tooltip: "Toggle Secondary Side Bar (Ctrl+Alt+B)" }
+        aorta.chrome.TitleActionItem { id: "auxbar", label: "Toggle Secondary Side Bar", icon: .AuxOff, active: s.claude_open, tooltip: "Toggle Secondary Side Bar (Ctrl+Alt+B)" }
         aorta.chrome.TitleActionItem { id: "fullscreen", label: "Toggle Full Screen", icon: .Fullscreen, active: s.full_screen, tooltip: "Toggle Full Screen (F11)" }
     ]
     let title = if s.root.is_empty() { "" } else { base_name(s.root) }
@@ -1134,6 +1132,7 @@ pub fn title_act_msg(act: aorta.chrome.TitleAct) -> Msg {
         .Layout(index) => match index {
             1u64 => .ToggleSide
             2u64 => .ToggleTerminal
+            3u64 => .ToggleClaude
             _ => .Nothing
         }
         .Minimize => .MinimizeWindow
@@ -2001,7 +2000,7 @@ test "activity bar reflects the sidebar view and maps clicks to side messages" {
     match activity_act_msg(.Select { index: 2 }) { .Side { view } => assert view is .Git, _ => assert false }
     match activity_act_msg(.Select { index: 3 }) { .Side { view } => assert view is .Debug, _ => assert false }
     match activity_act_msg(.Select { index: 4 }) { .Side { view } => assert view is .Extensions, _ => assert false }
-    match activity_act_msg(.Select { index: 5 }) { .Side { view } => assert view is .Claude, _ => assert false }
+    match activity_act_msg(.Select { index: 5 }) { .ToggleClaude => (), _ => assert false }
     match activity_act_msg(.Command { index: 0 }) { .ShowPalette { prefix } => assert prefix == ">", _ => assert false }
     match activity_act_msg(.Command { index: 1 }) { .Nothing => (), _ => assert false }
 }
@@ -2051,8 +2050,8 @@ test "title bar shows folder name, layout toggles and maps actions" {
     assert !bar2.actions[1].active && bar2.actions[2].active
     match title_act_msg(.Command) { .ShowPalette { prefix } => assert prefix == "", _ => assert false }
     match title_act_msg(.Layout(1)) { .ToggleSide => (), _ => assert false }
+    match title_act_msg(.Layout(3)) { .ToggleClaude => (), _ => assert false }
     match title_act_msg(.Layout(2)) { .ToggleTerminal => (), _ => assert false }
-    match title_act_msg(.Layout(3)) { .Nothing => (), _ => assert false }
     match title_act_msg(.CloseWindow) { .Quit => (), _ => assert false }
     match title_act_msg(.Back) { .Nothing => (), _ => assert false }
     match title_act_msg(.Menu(0)) { .Nothing => (), _ => assert false }

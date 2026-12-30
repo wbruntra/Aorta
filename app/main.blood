@@ -71,6 +71,23 @@ test "signature help far down a long file follows the same call across lines" {
     }
 }
 
+/// Take the measured width of one code character. Returns whether the layout changed.
+pub fn App.adopt_code_cell(mut s: App, advance: f32) -> bool {
+    if !(advance > 0.5) { return false }
+    let off = advance - s.cell
+    if off < 0.001 && off > -0.001 { return false }
+    s.cell = advance
+    s.wrap_ready = false
+    true
+}
+
+test "the measured code cell replaces the built-in placeholder" {
+    let s = App {}
+    assert s.adopt_code_cell(8.4)
+    assert s.cell == 8.4 && !s.adopt_code_cell(8.4)
+    assert !s.adopt_code_cell(0.0) && s.cell == 8.4
+}
+
 pub fn App.code(mut s: App, move ev: CodeEv, cell: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !(ev is .WheelEase) { s.wheel_motion = WheelMotion {} }
     if ev is .Release { s.selecting = false; return }
@@ -405,6 +422,8 @@ pub fn App.update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         .FileOpConfirm => s.confirm_file_op(mut cmds)
         .FileOpCancel => s.cancel_file_op(mut cmds)
         .ToggleSide => { s.side = !s.side; s.settle(false) }
+        .ToggleClaude => { s.claude_open = !s.claude_open; s.settle(false) }
+        .ClaudeResize(x) => { s.resize_claude(x); s.settle(false) }
         // viewport_extras toggles.
         .ToggleWordWrap => { s.toggle_word_wrap(); s.settle(false) }
         .ToggleMinimap => { s.toggle_minimap(); s.settle(false) }
@@ -476,6 +495,10 @@ pub fn App.update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
             s.panel_size = if h < 77.0 { 77.0 } else { h }
             s.settle(false)
         }
+        .SideResize(x) => {
+            s.resize_side(x)
+            s.settle(false)
+        }
         .TogglePanel { view } => s.toggle_panel_view(view, mut cmds)
         .OpenRecentFolder { path } => s.chores.push(.OpenFolderPath { path: path.clone() })
         .OpenRecentFile { path } => { s.open_path(path.clone()); cmds.focus(code_id()) }
@@ -493,6 +516,7 @@ pub fn App.update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
             // >>> snippets integration: close picker/choice list/session first
             if s.snippet_escape() { s.settle(false); cmds.focus(code_id()); return }
             // <<< snippets integration
+            if s.claude.menu != .Closed { s.claude.menu = .Closed; s.settle(false); return }
             if s.keyui.open {
                 let _ = s.keyui.apply(.CloseModal)
                 cmds.focus(code_id())
@@ -784,6 +808,8 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     let active_code_font = default_code_font()
     r.font(CODE_FACE, active_code_font.clone())
     let s = App { terms: aorta.term.Terms.new(aorta.term.Shell.system()), motion_pref: ui.system_motion() }
+    // The editor opens with the Claude panel beside it.
+    s.claude_open = true
     let profile = release_profile(dir, exe)
     s.release_profile = profile.clone()
     if std.os.target() is .Windows { s.session_dir = profile.data_dir.clone() }
@@ -1054,6 +1080,11 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
             let _ = ui.WindowHost.set_ui_scale(r.window_handle(ui.app.MAIN), milli)
             r.invalidate(ui.app.MAIN)
         }
+        // Columns, the caret and highlight boxes are placed by the code font's character width,
+        // so ask the window for it: it changes with the font, its size and the zoom level.
+        let advance = 0.0f32
+        let _ = r.with_window(ui.app.MAIN) { mut sh => advance = sh.measure_text("MMMMMMMMMMMMMMMMMMMM", s.code_font_size(), CODE_FACE, "") / 20.0 }
+        if s.adopt_code_cell(advance) { r.invalidate(ui.app.MAIN) }
         let pt_ux = s.perf_begin()
         let ux_changed = s.ux_tick(now / 1_000_000)
         s.perf_add(PERF_UX_TICK, pt_ux)

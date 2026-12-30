@@ -1,0 +1,104 @@
+Ctrl +/- on Wayland resized the window (past the screen when maximized) instead of
+zooming its content. Applies to pkg/ui/linux as synced from anomalyco/blood v0.0.23.
+
+Upstream report: https://github.com/anomalyco/blood/issues/2459 . The approach (hold the
+window's size, ignore rounded echoes of it) follows the fix branch posted there by ribelo.
+
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -2061,6 +2061,7 @@
+     if (h_pt > 16384u) h_pt = 16384u;
+     s->w_pt = w_pt;
+     s->h_pt = h_pt;
++    s->wl_held_w = s->wl_held_h = 0u;
+     configure_x11_window_size(s);
+     resize_gpu_for_shell(s);
+     pthread_mutex_lock(&s->mu);
+@@ -2076,8 +2077,8 @@
+     uint32_t min_w_u = s->min_w_pt > 0.0f ? (uint32_t)ceilf(s->min_w_pt) : 0u;
+     uint32_t min_h_u = s->min_h_pt > 0.0f ? (uint32_t)ceilf(s->min_h_pt) : 0u;
+     if (min_w_u > s->w_pt || min_h_u > s->h_pt) {
+-        if (min_w_u > s->w_pt) s->w_pt = min_w_u;
+-        if (min_h_u > s->h_pt) s->h_pt = min_h_u;
++        if (min_w_u > s->w_pt) { s->w_pt = min_w_u; s->wl_held_w = 0u; }
++        if (min_h_u > s->h_pt) { s->h_pt = min_h_u; s->wl_held_h = 0u; }
+         configure_x11_window_size(s);
+         resize_gpu_for_shell(s);
+         pthread_mutex_lock(&s->mu);
+@@ -2240,11 +2241,13 @@
+     if (scale_milli < 750uLL) scale_milli = 750uLL;
+     if (scale_milli > 1600uLL) scale_milli = 1600uLL;
+     float next_ui = (float)scale_milli / 1000.0f;
+-    if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1u;
++    float old_ui = ui_scale_of(s);
++    if (fabsf(next_ui - old_ui) < 0.0005f) return 1u;
+     s->ui_scale = next_ui;
+     sync_wayland_min_size(s);
+     sync_x11_min_size(s);
+     configure_x11_window_size(s);
++    wayland_zoom(s, old_ui);
+     resize_gpu_for_shell(s);
+     return 1u;
+ }
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -181,6 +181,7 @@
+     bool                  frame_skipped;
+     bool                  configured;
+     int32_t               pending_w, pending_h;
++    uint32_t              wl_held_w, wl_held_h; // window size a UI zoom keeps; 0 derives it from w_pt, h_pt
+     bool                  pending_full;
+     bool                  acked_full; // the last acked configure was fullscreen
+     double                ptr_x, ptr_y;
+@@ -316,6 +317,7 @@
+ 
+ // Wayland backend (wayland_linux.c).
+ UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
++UI_LINUX_INTERNAL void     wayland_zoom(LinuxShell *s, float old_scale);
+ UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
+ UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
+ UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, uint64_t host, int timeout);
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -739,6 +739,22 @@
+     return pt < 1L ? 1u : (pt > 16384L ? 16384u : (uint32_t)pt);
+ }
+ 
++// Records the window size the compositor names. A floating window can be told the size of its own
++// last buffer, a rounding away from the size it holds; taking that would let it creep with zooming.
++static void hold_named_size(uint32_t *held, int32_t named) {
++    int32_t off = named - (int32_t)*held;
++    if (*held == 0u || off < -2 || off > 2) *held = (uint32_t)named;
++}
++
++// The UI scale changed from old_scale: keep the window's size (it may be maximized or tiled) and
++// fit the content to it, so the number of logical points changes instead of the window.
++UI_LINUX_INTERNAL void wayland_zoom(LinuxShell *s, float old_scale) {
++    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->xdg_top) return;
++    if (s->wl_held_w == 0u) s->wl_held_w = (uint32_t)lroundf((float)s->w_pt * old_scale);
++    if (s->wl_held_h == 0u) s->wl_held_h = (uint32_t)lroundf((float)s->h_pt * old_scale);
++    set_size(s, wayland_points(s, s->wl_held_w), wayland_points(s, s->wl_held_h));
++}
++
+ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
+     LinuxShell *s = d;
+     xdg_surface_ack_configure(xs, ser);
+@@ -746,7 +762,9 @@
+     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
+     s->configured = true;
+     if (s->pending_w > 0 && s->pending_h > 0) {
+-        set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
++        hold_named_size(&s->wl_held_w, s->pending_w);
++        hold_named_size(&s->wl_held_h, s->pending_h);
++        set_size(s, wayland_points(s, s->wl_held_w), wayland_points(s, s->wl_held_h));
+     }
+ }
+ static const struct xdg_surface_listener surf_l = { .configure = surf_configure };
+@@ -988,6 +1006,7 @@
+     if (s->xdg_surf) { xdg_surface_destroy(s->xdg_surf); s->xdg_surf = NULL; }
+     s->pending_w = 0;
+     s->pending_h = 0;
++    s->wl_held_w = s->wl_held_h = 0u;
+     s->pending_full = false;
+     s->acked_full = false;
+ }

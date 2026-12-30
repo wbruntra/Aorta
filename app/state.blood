@@ -25,7 +25,7 @@ pub enum CodeEv {
 
 /// Which view fills the sidebar.
 @derive(Copy, Eq)
-pub enum SideView { Files, Search, Git, Debug, Extensions, Claude }
+pub enum SideView { Files, Search, Git, Debug, Extensions }
 
 /// Which view fills the bottom panel.
 @derive(Copy, Eq)
@@ -160,6 +160,9 @@ pub enum Msg {
     FileOpConfirm
     FileOpCancel
     ToggleSide
+    /// The Claude panel, in its own side bar right of the editor.
+    ToggleClaude
+    ClaudeResize(f32)
     // viewport_extras: word wrap and minimap toggles.
     ToggleWordWrap
     ToggleMinimap
@@ -191,6 +194,7 @@ pub enum Msg {
     PanelAction { action: DockAction }
     PanelMaximize
     PanelResize(f32)
+    SideResize(f32)
     PanelSelect(PanelView)
     TogglePanel { view: PanelView }
     OpenRecentFolder { path: str }
@@ -330,6 +334,10 @@ pub struct App {
     pub panel_max: bool = false
     pub panel_animate_resize: bool = false
     pub panel_size: f32 = 0.0
+    pub side_size: f32 = SIDE_W
+    pub claude_open: bool = false
+    /// Width the user dragged the Claude panel to; 0 means a share of the window.
+    pub claude_size: f32 = 0.0
     pub panel_view: PanelView = .Terminal
     pub problems: aorta.problems.Problems = aorta.problems.Problems.new()
     pub problems_filter: aorta.problems.Filter = aorta.problems.Filter.all()
@@ -695,6 +703,15 @@ pub struct App {
     pub ext_terminal_last: str = ""
 }
 
+/// Dragging the sidebar's right edge: `x` is where the edge should be, in window pixels.
+/// The stored width stays within what the window can show, so dragging back responds at once.
+pub fn App.resize_side(mut s: App, x: f32) {
+    let most = s.w - ACT_W - SIDE_BORDER_W - 240.0
+    let want = x - ACT_W
+    let w = if want > most { most } else { want }
+    s.side_size = if w < aorta.chrome.SIDE_MIN_W { aorta.chrome.SIDE_MIN_W } else { w }
+}
+
 pub fn App.has_file(s: App) -> bool { s.active < s.bufs.len() }
 
 /// Keep the user's sidebar preference when a narrow window temporarily hides it.
@@ -702,7 +719,7 @@ pub fn App.side_w(s: App) -> f32 {
     if !s.side { return 0.0 }
     let available = s.w - ACT_W - SIDE_BORDER_W - 240.0
     if available < aorta.chrome.SIDE_MIN_W { return 0.0 }
-    if available < SIDE_W { available } else { SIDE_W }
+    if available < s.side_size { available } else { s.side_size }
 }
 
 test "layout keeps sidebar and editor usable across narrow resizes" {
@@ -718,9 +735,67 @@ test "layout keeps sidebar and editor usable across narrow resizes" {
     assert s.side_w() == 0.0
 }
 
+test "the Claude panel takes its width from the editor, not the left sidebar" {
+    let s = App {}
+    s.side = true
+    s.w = 1280.0
+    let before = s.main_w()
+    s.claude_open = true
+    assert s.side_w() == SIDE_W && s.right_w() == 1280.0 * 0.38
+    assert s.main_w() == before - 1280.0 * 0.38 - SIDE_BORDER_W
+    s.resize_claude(s.w - SIDE_BORDER_W - 500.0)
+    assert s.right_w() == 500.0
+    s.resize_claude(0.0)
+    assert s.main_w() == 240.0
+    s.w = 600.0
+    assert s.right_w() == 0.0 && s.claude_open
+}
+
+test "dragging the sidebar edge sets its width within the window" {
+    let s = App {}
+    s.side = true
+    s.w = 1280.0
+    s.resize_side(ACT_W + 520.0)
+    assert s.side_w() == 520.0
+    s.resize_side(0.0)
+    assert s.side_w() == aorta.chrome.SIDE_MIN_W
+    s.resize_side(5000.0)
+    assert s.side_w() == s.w - ACT_W - SIDE_BORDER_W - 240.0
+}
+
+/// Width of the Claude panel on the right: 0 when closed or when the window is too narrow.
+pub fn App.right_w(s: App) -> f32 {
+    if !s.claude_open { return 0.0 }
+    let room = s.right_room()
+    if room < aorta.chrome.SIDE_MIN_W { return 0.0 }
+    let want = if s.claude_size > 0.0 { s.claude_size } else { s.w * 0.38 }
+    if room < want { room } else { want }
+}
+
+/// The widest the right panel can be while the editor keeps a usable width.
+fn App.right_room(s: App) -> f32 {
+    let left = if s.side_w() > 0.0 { s.side_w() + SIDE_BORDER_W } else { 0.0 }
+    s.w - ACT_W - left - SIDE_BORDER_W - 240.0
+}
+
+/// Dragging the right panel's left edge: `x` is where the edge should be, in window pixels.
+pub fn App.resize_claude(mut s: App, x: f32) {
+    let most = s.right_room()
+    let want = s.w - x - SIDE_BORDER_W
+    let w = if want > most { most } else { want }
+    s.claude_size = if w < aorta.chrome.SIDE_MIN_W { aorta.chrome.SIDE_MIN_W } else { w }
+}
+
+/// Width of the editor column, between the two side bars.
+pub fn App.main_w(s: App) -> f32 {
+    let right = if s.right_w() > 0.0 { s.right_w() + SIDE_BORDER_W } else { 0.0 }
+    let left = if s.side_w() > 0.0 { s.side_w() + SIDE_BORDER_W } else { 0.0 }
+    s.w - ACT_W - left - right
+}
+
 /// Width of the active code pane: the whole editor area, its split pane, or half beside the preview.
 pub fn App.code_w(s: App) -> f32 {
-    let full = s.w - ACT_W - s.side_w()
+    let full = s.main_w()
     if s.splits.len() > 1 {
         for p in s.pane_layout() { if p.group == s.splits.active() { return p.rect.w } }
     }

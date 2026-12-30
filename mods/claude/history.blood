@@ -6,6 +6,26 @@ namespace aorta.claude
 pub struct Session {
     pub id: str = ""
     pub title: str = ""
+    /// How long ago it was last written to, such as "3h".
+    pub age: str = ""
+}
+
+/// A short "how long ago", as VS Code's session list writes it.
+pub fn age_label(seconds: i64) -> str {
+    if seconds < 60 { return "now" }
+    if seconds < 3600 { return "${seconds / 60}m" }
+    if seconds < 86400 { return "${seconds / 3600}h" }
+    "${seconds / 86400}d"
+}
+
+/// Positions of the sessions whose title contains `query`, ignoring ASCII case.
+pub fn session_matches(sessions: Vec<Session>, query: str) -> Vec<u64> {
+    let want = std.text.ascii_lower_str(query.trim())
+    let out: Vec<u64> = []
+    for i in 0..sessions.len() {
+        if want.is_empty() || std.text.ascii_lower_str(sessions[i].title).contains(want) { out.push(i) }
+    }
+    out
 }
 
 /// The folder name the CLI files a project's sessions under.

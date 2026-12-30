@@ -480,7 +480,7 @@ pub fn App.trust_open_terminal(mut s: App, from_workspace_profile: bool, mut cmd
 /// Open the trust page in the editor area.
 pub fn App.draw_trust_page(s: App, mut v: ui.View<Msg>) {
     let page = match s.trust_page { .Some(p) => p, .None => return }
-    let w = s.w - ACT_W - s.side_w()
+    let w = s.main_w()
     let h = s.code_h() + TAB_H + CRUMB_H
     aorta.trust.trust_page_view(mut v, "trust-page", page, w, h, trust_look(s.pal), |act| .TrustPage { act })
 }

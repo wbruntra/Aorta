@@ -255,3 +255,12 @@ test "a message keeps its line breaks when sent" {
     assert c.draft == "" && c.caret == 0
     assert c.entries[0].text == "first\nsecond"
 }
+
+test "history ages are short and search ignores case" {
+    assert age_label(5) == "now" && age_label(125) == "2m" && age_label(7200) == "2h" && age_label(200000) == "2d"
+    let sessions: Vec<Session> = [Session { id: "a", title: "Fix the Build" }, Session { id: "b", title: "Run import" }]
+    assert session_matches(sessions, "").len() == 2
+    let found = session_matches(sessions, " build ")
+    assert found.len() == 1 && found[0] == 0
+    assert session_matches(sessions, "zzz").is_empty()
+}
