@@ -250,11 +250,9 @@ priv fn App.install_catalog(mut s: App, move cat: aorta.bindings.Catalog, source
         report.message = "Imported ${report.imported} VS Code keybindings${extra}${unsup}"
         s.binding_source = source.clone()
         s.bindings = aorta.bindings.Engine.new(move cat)
-        s.say(report.message.clone(), false)
     } else {
         let why = if cat.issues.len() > 0 { cat.issues[0].message.clone() } else { "not a keybindings list" }
         report.message = "Could not import VS Code keybindings: ${why}"
-        s.say(report.message.clone(), true)
     }
     s.sync_binding_context()
     report
@@ -266,11 +264,18 @@ pub fn App.import_keybindings_text(mut s: App, text: str, source: str) -> Import
     let report = s.install_catalog(move cat, source.clone())
     // Remember user overrides; the resolver itself is only built when first needed.
     if report.loaded { s.keymap_set_user(text, source) }
+    s.say(report.message.clone(), !report.loaded)
     report
 }
 
 /// Read and install a VS Code `keybindings.json` file.
 pub fn App.import_keybindings_file(mut s: App, path: str) -> ImportReport needs { std.sys.Fs } {
+    let report = s.read_keybindings(path)
+    s.say(report.message.clone(), !report.loaded)
+    report
+}
+
+priv fn App.read_keybindings(mut s: App, path: str) -> ImportReport needs { std.sys.Fs } {
     let cat = aorta.bindings.load_keybindings(path.clone())
     let report = s.install_catalog(move cat, path.clone())
     if report.loaded {
@@ -291,13 +296,17 @@ pub fn App.import_vscode_keybindings(mut s: App) needs { std.sys.Fs, std.sys.Env
     }
 }
 
-/// Startup hook: load the standard user keybindings file when it exists, silently otherwise.
+/// Startup hook: load the standard user keybindings file when it exists. It runs on every
+/// launch, so it only speaks up when the file cannot be read.
 pub fn App.load_keybindings_startup(mut s: App) needs { std.sys.Fs, std.sys.Env } {
     s.sync_binding_context()
     if default_keybindings_path() is .Some(path) {
         s.keymap.user_path = path.clone()
         let there = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
-        if there { let _ = s.import_keybindings_file(path) }
+        if there {
+            let report = s.read_keybindings(path)
+            if !report.loaded { s.say(report.message.clone(), true) }
+        }
     }
     // Defaults and user overrides build lazily on the first key press or shortcuts open.
 }

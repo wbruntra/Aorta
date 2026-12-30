@@ -4,16 +4,18 @@
 namespace ui.engine
 
 /// Maximum distinct `(size_pt, face, text)` entries retained in a `TextMeasureCache`.
-const MAX_MEASURE_ENTRIES: u64 = 1024u64
+/// A view that asks for more than the cache holds draws the excess at guessed widths, so this
+/// covers a long transcript measured word by word.
+const MAX_MEASURE_ENTRIES: u64 = 65536u64
 /// Maximum total UTF-8 bytes stored across all retained `TextMeasureCache` entries.
-const MAX_MEASURE_BYTES: u64 = 65536u64
+const MAX_MEASURE_BYTES: u64 = 2097152u64
 /// Maximum byte length of a single string admitted into `TextMeasureCache` (longer strings
 /// bypass the cache and return the deterministic fallback width without queuing a host lookup).
 const MAX_MEASURE_SINGLE_STR: u64 = 4096u64
 /// Maximum unique cache misses queued for host resolution during a single `draw` pass.
-const MAX_MEASURE_PENDING: u64 = 256u64
+const MAX_MEASURE_PENDING: u64 = 65536u64
 /// Maximum total UTF-8 bytes queued in `pending_bytes` during a single `draw` pass.
-const MAX_MEASURE_PENDING_BYTES: u64 = 65536u64
+const MAX_MEASURE_PENDING_BYTES: u64 = 2097152u64
 /// Maximum total `draw` passes per frame (1 initial draw plus up to 3 resolve-and-redraw passes).
 const MAX_MEASURE_PASSES: u8 = 4u8
 /// Sentinel stored in open-addressed hash buckets for an empty slot.
@@ -517,6 +519,24 @@ fn TextMeasureCache.resolve_pending(mut c: TextMeasureCache) -> u64 needs { Meas
         bump_seq(mut c)
     }
     inserted
+}
+
+/// Stands in for the window: every string is as wide as it is long.
+layer LengthMeasureTextHost: MeasureTextHost {
+    fn measure(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32 { text.len().to_f32() }
+}
+
+test "a view with thousands of distinct words measures every one of them" {
+    let c = TextMeasureCache.empty()
+    c.handle = 1u64
+    let words: Vec<str> = []
+    for i in 0u64..5000u64 { words.push("w$i") }
+    for w in words { let _ = c.lookup_or_queue(std.bytes.of_str(w).view_of(), 13.0, 1.0, 0u8) }
+    provide { LengthMeasureTextHost } { assert c.resolve_pending() == 5000u64 }
+    for w in words {
+        let (width, missed) = c.lookup_or_queue(std.bytes.of_str(w).view_of(), 13.0, 1.0, 0u8)
+        assert !missed && width == w.len().to_f32()
+    }
 }
 
 namespace ui
