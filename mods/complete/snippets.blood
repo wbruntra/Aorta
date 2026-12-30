@@ -413,7 +413,7 @@ priv fn emit_choice(mut b: Builder, number: u64, options: Vec<str>) {
 
 priv fn emit_pieces(mut b: Builder, pieces: Vec<Piece>) {
     for piece in pieces {
-        match move piece {
+        match piece.clone() {
             Piece.Text { text } => b.out.push(text)
             Piece.Stop { number } => emit_stop(mut b, number)
             Piece.Placeholder { number, body } => emit_placeholder(mut b, number, body)

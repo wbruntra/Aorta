@@ -8,6 +8,7 @@ Package {
     entry: "aorta.findbox.demo.main"
     caps: [.Env, .Fs]
     deps: [
+        Dep { name: "regex" }
         Dep { name: "aorta.icons", caps: [.Env, .Fs] }
         Dep { name: "aorta.regexfind" }
         Dep { name: "aorta.findhistory" }

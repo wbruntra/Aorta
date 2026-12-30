@@ -405,9 +405,9 @@ priv fn status_entry<M>(mut v: ui.View<M>, key: str, right: bool, place: StatusP
             }
         }
         let spoken = if item.a11y_ready { item.a11y_name } else if !item.name.is_empty() { item.name } else if !item.label.is_empty() { item.label } else { item.tooltip }
-        let value = if item.a11y_ready { item.a11y_value } else if !item.label.is_empty() && !item.name.is_empty() {
-            if item.tooltip.is_empty() { item.label } else { "${item.label}, ${item.tooltip}" }
-        } else if !item.name.is_empty() && !item.tooltip.is_empty() { item.tooltip } else { "" }
+        let value = if item.a11y_ready { item.a11y_value.clone() } else if !item.label.is_empty() && !item.name.is_empty() {
+            if item.tooltip.is_empty() { item.label.clone() } else { "${item.label}, ${item.tooltip}" }
+        } else if !item.name.is_empty() && !item.tooltip.is_empty() { item.tooltip.clone() } else { "" }
         let msg = if right { send(.Right(place.index)) } else { send(.Left(place.index)) }
         overlay_button(mut v, "hit", spoken, .Fill, .Fill, 0u8, value, move msg)
         // Window geometry of the item for the app's hover tooltip (above the 33px bar).

@@ -32,10 +32,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      BLOOD_VERSION: "0.0.23"
-      # anomalyco/blood v0.0.23 tag commit.
+      BLOOD_VERSION: "0.0.28"
+      # Source of the pkg/ui C host: the v0.0.23 tag commit, matching the vendored pkg/ui
+      # (deliberately older than BLOOD_VERSION).
       BLOOD_COMMIT: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      BLOOD_LINUX_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+      BLOOD_LINUX_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
       WGPU_VERSION: "v29.0.1.1"
       WGPU_LINUX_SHA256: "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
       APPIMAGE_TOOL_SHA256: "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03"

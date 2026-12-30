@@ -5,6 +5,7 @@ Package {
     src: "."
     caps: [.Process, .Env, .Fs, .Scheduler]
     deps: [
+        Dep { name: "ui.tokens" }
         Dep { name: "aorta" }
         Dep { name: "ui", allow_ffi: true }
     ]

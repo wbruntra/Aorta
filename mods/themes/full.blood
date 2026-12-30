@@ -190,7 +190,7 @@ pub fn ColorTable.from_kind(kind: ThemeKind) -> ColorTable {
         }
         // Move the generated key into the resolved table rather than allocating a second copy.
         if packed != 0u64 {
-            if unpack_packed(packed) is .Some(c) { entries.push((move row.0, c)) }
+            if unpack_packed(packed) is .Some(c) { entries.push((row.0.clone(), c)) }
         }
     }
     ColorTable { entries }

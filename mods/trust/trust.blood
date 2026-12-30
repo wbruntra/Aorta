@@ -613,7 +613,7 @@ fn workspace_uris(m: TrustModel, w: TrustWorkspace) -> Vec<TrustUri> {
     let out: Vec<TrustUri> = []
     for i in 0..w.folders.len() {
         let f = w.folders[i]
-        if f.scheme == "file" { out.push(TrustUri { scheme: "file", authority: f.authority, path: f.path, query: "", fragment: "" }) }
+        if f.scheme == "file" { out.push(TrustUri { scheme: "file", authority: f.authority.clone(), path: f.path.clone(), query: "", fragment: "" }) }
         else { out.push(TrustUri.of(f)) }
     }
     if w.saved_file {
@@ -660,7 +660,7 @@ fn do_get_uri_trust_info(m: TrustModel, raw: TrustUri) -> TrustInfo {
                 let len = e.path.len().to_i64()
                 if len > best {
                     best = len
-                    best_uri = TrustUri { scheme: "file", authority: "", path: e.path, query: "", fragment: "" }
+                    best_uri = TrustUri { scheme: "file", authority: "", path: e.path.clone(), query: "", fragment: "" }
                 }
             }
         }

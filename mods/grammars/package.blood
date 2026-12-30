@@ -2,4 +2,7 @@
 /// row-cached incremental highlighter for the common VS Code languages.
 Package {
     name: "aorta.grammars"
+    deps: [
+        Dep { name: "syntax" }
+    ]
 }

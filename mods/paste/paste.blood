@@ -777,7 +777,7 @@ pub fn paste_with_metadata(text: str, selections: Vec<Range>, clip: str, metadat
         return Outcome { text: text.clone(), changed: false, carets: rotate_primary(raw, primary), eol: eol }
     }
     let meta = match metadata {
-        .Some(m) => m
+        .Some(m) => m.clone()
         .None => ClipMetadata {}
     }
     let paste_on_new_line = meta.is_from_empty_selection && cfg.empty_selection_clipboard
@@ -795,7 +795,7 @@ pub fn paste_with_metadata(text: str, selections: Vec<Range>, clip: str, metadat
     }
     if has_multi {
         let list = match meta.multicursor_text {
-            .Some(l) => l
+            .Some(l) => l.clone()
             .None => []
         }
         let repls: Vec<str> = Vec.with_capacity(k)

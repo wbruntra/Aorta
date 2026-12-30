@@ -1,2 +1,2 @@
-/// `std` is pinned to the same Blood revision as `pkg`.
-Workspace { members: ["std", ".", "pkg/**", "mods/*", "app"], toolchain: "0.0.23" }
+/// `std` is at Blood v0.0.28 plus Aorta's changes; `pkg` is still the v0.0.23 copy.
+Workspace { members: ["std", ".", "pkg/**", "mods/*", "app"], toolchain: "0.0.28" }

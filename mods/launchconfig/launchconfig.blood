@@ -876,7 +876,7 @@ pub fn analyze(source: str, ctx: Context) -> Analysis {
             match root {
                 .Object { members } => {
                     for m in members {
-                        if m.key == "configurations" { configs_value = .Some(m.value) }
+                        if m.key == "configurations" { configs_value = .Some(m.value.clone()) }
                     }
                 }
                 _ => {

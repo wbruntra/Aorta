@@ -13,6 +13,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Env, .Fs, .Random, .Clock, .Process, .Stdio, .Scheduler, .Net]
     deps: [
+        Dep { name: "ui.tokens" }
         Dep { name: "aorta.colorpicker" }
         Dep { name: "aorta.term", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "aorta.termfind", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }

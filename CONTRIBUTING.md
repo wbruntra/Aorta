@@ -13,7 +13,7 @@ Ported code from Visual Studio Code (Code - OSS) remains under its upstream MIT 
 ## Development & Headless Testing
 
 - Follow the pinned toolchain setup in [`windows/toolchain/README.md`](windows/toolchain/README.md) (Blood `0.0.23`, `llvm-mingw`, Go).
-- Do not edit vendored `pkg/` or `std/` sources except as part of a reviewed compiler upgrade (currently Blood `v0.0.23`, commit `f3fc22cb`).
+- Do not edit vendored `pkg/` or `std/` sources except as part of a reviewed compiler upgrade (currently `std/` at Blood `v0.0.28` and `pkg/` at `v0.0.23`, commit `f3fc22cb`; Linux builds with the `0.0.28` compiler).
 - Keep changes focused on Blood where applicable (no JS, Electron, or webview runtime).
 - Always compile and run headless tests through `tools\hb.ps1`, which isolates each lane under `.blood\ws\<lane>` and limits concurrent compiles:
 

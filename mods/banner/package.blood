@@ -5,6 +5,7 @@ Package {
     name: "aorta.banner"
     caps: [.Env, .Fs]
     deps: [
+        Dep { name: "ui.tokens" }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.app", allow_ffi: true }
         Dep { name: "aorta.icons", caps: [.Env, .Fs] }
