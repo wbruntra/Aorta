@@ -1,0 +1,97 @@
+/// Past conversations, read from the CLI's own session logs. That format is the CLI's internal
+/// one, so anything unexpected is skipped.
+namespace aorta.claude
+
+@derive(std.Default)
+pub struct Session {
+    pub id: str = ""
+    pub title: str = ""
+}
+
+/// The folder name the CLI files a project's sessions under.
+pub fn project_dir_name(root: str) -> str {
+    let out = ""
+    for i in 0..root.len() {
+        let b = root.byte(i)
+        let plain = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        // Bytes that continue a UTF-8 character belong to the dash already written for it.
+        if plain { out.push(root[i..i + 1].clone()) } else if b < 128u8 || b >= 192u8 { out.push("-") }
+    }
+    out
+}
+
+/// A message as the person typed it, without what the panel attached.
+pub fn strip_context(text: str) -> str {
+    let at = text.find("<editor_context>") ?? text.len()
+    text[0..at].trim().clone()
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    let .Some(found) = v.get_view(key) else { return false }
+    found.as_bool() ?? false
+}
+
+/// The typed text of a logged user message, empty for tool results and the CLI's own notes.
+priv fn typed_text(v: std.json.Value) -> str {
+    if flag(v, "isMeta") || flag(v, "isSidechain") { return "" }
+    let .Some(message) = v.get_view("message") else { return "" }
+    let .Some(content) = message.get_view("content") else { return "" }
+    let text = content.as_str() ?? ""
+    if text.is_empty() {
+        for i in 0..content.len() {
+            let .Some(block) = content.at_view(i) else { continue }
+            if text_of(block, "type") == "text" { text.push(text_of(block, "text")) }
+        }
+    }
+    if text.starts_with("<") { return "" }
+    strip_context(text)
+}
+
+/// A name for the session: the CLI's title when it wrote one, else the first thing asked.
+pub fn session_title(log: str) -> str {
+    let named = ""
+    let first = ""
+    for line in log.lines() {
+        let titled = line.contains("\"ai-title\"") || line.contains("\"custom-title\"")
+        if !titled && !(first.is_empty() && line.contains("\"user\"")) { continue }
+        let v: std.json.Value = std.json.Value.parse(line.clone()) ?? .Null
+        let kind = text_of(v, "type")
+        if kind == "ai-title" { named = text_of(v, "aiTitle") }
+        if kind == "custom-title" { named = text_of(v, "customTitle") }
+        if kind == "user" && first.is_empty() { first = typed_text(v) }
+    }
+    let title = if named.is_empty() { first } else { named }
+    let end = title.find("\n") ?? title.len()
+    let cut = title.floor_char_boundary(std.num.min(end, 80))
+    title[0..cut].clone()
+}
+
+/// The conversation as panel entries.
+pub fn session_entries(log: str, root: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for line in log.lines() {
+        let v: std.json.Value = std.json.Value.parse(line.clone()) ?? .Null
+        let kind = text_of(v, "type")
+        if flag(v, "isSidechain") { continue }
+        if kind == "user" {
+            let text = typed_text(v)
+            if !text.is_empty() { out.push(Entry { who: .You, text }) }
+        } else if kind == "assistant" {
+            let .Some(message) = v.get_view("message") else { continue }
+            let .Some(content) = message.get_view("content") else { continue }
+            for i in 0..content.len() {
+                let .Some(block) = content.at_view(i) else { continue }
+                let what = text_of(block, "type")
+                if what == "text" {
+                    out.push(Entry { who: .Claude, text: text_of(block, "text") })
+                } else if what == "tool_use" {
+                    let name = text_of(block, "name")
+                    let detail = if block.get_view("input") is .Some(input) { tool_detail(name, input) } else { "" }
+                    let shown = short_path(detail, root)
+                    out.push(Entry { who: .Tool, text: "$name  $shown" })
+                }
+            }
+        }
+    }
+    out
+}

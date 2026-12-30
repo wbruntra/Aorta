@@ -228,6 +228,7 @@ pub fn App.update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         // diffmerge begin
         .Diff(msg) => s.diff_msg(move msg, mut cmds)
         // diffmerge end
+        .Claude { act } => s.claude_act(move act, mut cmds)
         .Side { view } => {
             if view is .Git { s.open_git(mut cmds) } else if view is .Debug {
                 s.show_side(view, mut cmds)
@@ -759,7 +760,8 @@ priv const MAINTENANCE_NS: u64 = 2_000_000_000u64
 priv fn default_code_font() -> str {
     if std.os.target_os() == 1u8 { "Menlo-Regular" }
     else if std.os.target() is .Windows { "Consolas" }
-    else { "monospace" }
+    // Linux registers a face only by its real family name, so the "monospace" alias would fail.
+    else { "DejaVu Sans Mono" }
 }
 
 priv fn resolve_code_font(pref: str) -> str {
@@ -836,6 +838,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     let job_limits = aorta.jobs.Limits.standard()
     // LSP features (see lsp_features.blood): task waits idle until the user starts a server.
     let lsp_link = aorta.lsp.Link.new()
+    let claude_link = aorta.claude.Link.new()
     // workspace_pro: blame worker channels
     let blame_jobs = std.sync.Channel.new<aorta.blame.Job>(0)
     let blame_replies = std.sync.Channel.new<aorta.blame.Reply>(0)
@@ -864,7 +867,8 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     let git_tool_ch = std.sync.Channel.new<Option<aorta.git.Git>>(1)
     let blame_tool_ch = std.sync.Channel.new<Option<aorta.blame.Git>>(1)
     let update_host_ch = std.sync.Channel.new<UpdaterHost>(1)
-    let workers_go = std.sync.Barrier.new(8u64)
+    // One party for the main loop and one for each parked worker below: add one when adding a worker.
+    let workers_go = std.sync.Barrier.new(9u64)
     scope {
     let update_task = fork {
         let got: Option<UpdaterHost> = try { .Some(update_host_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
@@ -872,6 +876,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     }
     let shells = fork { let _ = workers_go.wait(); link.serve() }
     let lsp_task = fork { let _ = workers_go.wait(); aorta.lsp.serve(lsp_link) }
+    let claude_task = fork { let _ = workers_go.wait(); aorta.claude.serve(claude_link) }
     let dap_task = fork { let _ = workers_go.wait(); aorta.dap.serve(dap_link) }
     let sh = search.core.share()
     let search_files = aorta.search.Files.new()
@@ -1144,6 +1149,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         let (lsp_changed, lsp_ms) = s.lsp_poll(lsp_link, now)
         s.perf_add(PERF_LSP_POLL, pt_lsp)
         if lsp_changed { r.invalidate(ui.app.MAIN) }
+        if s.claude_poll(claude_link) { r.invalidate(ui.app.MAIN) }
         let wait_ms = turn.wait_ms
         if auto_update && update_due_ms != 0u64 && now / 1_000_000u64 >= update_due_ms {
             auto_update = false
@@ -1274,6 +1280,8 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         if s.problems_running && wait_ms > 16 { wait_ms = 16 }
         if s.clone.phase is .Running && wait_ms > 50 { wait_ms = 50 }
         if s.lsp.started && lsp_ms < wait_ms { wait_ms = lsp_ms }
+        if s.claude.busy && wait_ms > 16 { wait_ms = 16 }
+        if s.claude.running && wait_ms > 250 { wait_ms = 250 }
         // workspace_pro: line blame worker sync
         s.blame_sync_folder()
         if !s.blame_outbox.is_empty() {
@@ -1629,6 +1637,8 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     if s.lsp.started { s.lsp.client.stop() }
     aorta.lsp.Link.stop(lsp_link)
     std.tasks.Task.join_ok(move lsp_task)
+    aorta.claude.Link.stop(claude_link)
+    std.tasks.Task.join_ok(move claude_task)
     aorta.search.Engine.stop(search)
     std.tasks.Task.join_ok(move search_lane)
     aorta.search.Engine.unshare(move sh)
@@ -1655,6 +1665,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     // <<< explorer integration
     link.release()
     aorta.lsp.Link.release(move lsp_link)
+    aorta.claude.Link.release(move claude_link)
     aorta.dap.Link.release(dap_link)
     0
 }

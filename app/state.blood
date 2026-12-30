@@ -25,7 +25,7 @@ pub enum CodeEv {
 
 /// Which view fills the sidebar.
 @derive(Copy, Eq)
-pub enum SideView { Files, Search, Git, Debug, Extensions }
+pub enum SideView { Files, Search, Git, Debug, Extensions, Claude }
 
 /// Which view fills the bottom panel.
 @derive(Copy, Eq)
@@ -72,6 +72,7 @@ pub enum Msg {
     // --- end search integration ---
     Git { act: aorta.git.Act }
     Ext { act: aorta.extview.Act }
+    Claude { act: aorta.claude.Act }
     // >>> scm_more: gutter, inline diff and branch picker messages
     Scm { act: ScmMsg }
     // <<< scm_more
@@ -421,6 +422,7 @@ pub struct App {
     pub tree_top: f32 = 0.0
     pub side: bool = true
     pub side_view: SideView = .Files
+    pub claude: aorta.claude.Chat = aorta.claude.Chat {}
     /// --- look: Explorer list holds focus (selected row outline, unfocused tab.activeBorderTop).
     /// Starts false: a new window focuses the editor (`code_id()`). ---
     pub look_side_focus: bool = false

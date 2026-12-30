@@ -1,0 +1,88 @@
+/// Permission modes, models, slash commands and multiple-choice questions.
+namespace aorta.claude
+
+@derive(std.Default)
+pub struct Choice {
+    pub value: str = ""
+    pub label: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Menu { Closed, Mode, Model, History }
+
+/// The modes offered. Skipping every check is deliberately not among them.
+pub fn modes() -> Vec<Choice> {
+    [
+        Choice { value: "default", label: "Ask before edits" },
+        Choice { value: "acceptEdits", label: "Edit automatically" },
+        Choice { value: "plan", label: "Plan mode" },
+        Choice { value: "auto", label: "Auto mode" },
+    ]
+}
+
+pub fn label_of(choices: Vec<Choice>, value: str) -> str {
+    for c in choices {
+        if c.value == value { return c.label.clone() }
+    }
+    value.clone()
+}
+
+/// The slash command being typed, without the slash.
+pub fn command_query(draft: str) -> Option<str> {
+    if !draft.starts_with("/") || draft.contains(" ") { return .None }
+    .Some(draft[1..draft.len()].clone())
+}
+
+/// Commands starting with `query`, written as they are typed.
+pub fn command_matches(commands: Vec<str>, query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in commands {
+        if name.starts_with(query) {
+            out.push("/$name")
+            if out.len() >= MENTION_LIMIT { break }
+        }
+    }
+    out
+}
+
+/// The draft with a suggestion taken.
+pub fn complete(draft: str, pick: str) -> str {
+    if pick.starts_with("/") && command_query(draft) is .Some(_) { return "$pick " }
+    with_mention(draft, pick)
+}
+
+@derive(std.Default)
+pub struct Question {
+    pub text: str = ""
+    pub options: Vec<str> = []
+}
+
+pub fn questions_of(input: std.json.Value) -> Vec<Question> {
+    let out: Vec<Question> = []
+    let .Some(list) = input.get_view("questions") else { return out }
+    for i in 0..list.len() {
+        let .Some(q) = list.at_view(i) else { continue }
+        let options: Vec<str> = []
+        if q.get_view("options") is .Some(found) {
+            for k in 0..found.len() {
+                if found.at_view(k) is .Some(option) { options.push(text_of(option, "label")) }
+            }
+        }
+        out.push(Question { text: text_of(q, "question"), options })
+    }
+    out
+}
+
+/// The tool's input with the answers added, the form the CLI expects back.
+pub fn with_answers(input: str, questions: Vec<Question>, answers: Vec<str>) -> str {
+    let pairs = ""
+    for i in 0..std.num.min(questions.len(), answers.len()) {
+        if i > 0 { pairs.push(",") }
+        let q = quote(questions[i].text)
+        let a = quote(answers[i])
+        pairs.push("$q:$a")
+    }
+    if !input.ends_with("}") || input.len() < 3 { return input.clone() }
+    let head = input[0..input.len() - 1].clone()
+    "$head,\"answers\":{$pairs}}"
+}

@@ -1,0 +1,169 @@
+namespace aorta.claude
+
+fn parse(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+fn chat_with(text: str) -> Chat {
+    let c = Chat {}
+    c.act(.Draft { text: text.clone() }, "/tmp/w", true)
+    c.act(.Submit, "/tmp/w", true)
+    c
+}
+
+test "first submit starts the process, initializes and sends the message" {
+    let c = chat_with("hello")
+    assert c.outbox.len() == 3
+    assert c.busy && c.running && c.draft.is_empty()
+    assert c.entries.len() == 1 && c.entries[0].text == "hello"
+}
+
+test "an untrusted folder or no folder never starts the process" {
+    let c = Chat {}
+    c.act(.Draft { text: "hello" }, "/tmp/w", false)
+    c.act(.Submit, "/tmp/w", false)
+    c.act(.Submit, "", true)
+    assert c.outbox.is_empty() && !c.running && c.draft == "hello"
+}
+
+test "reply deltas build one entry and a result ends the turn" {
+    let c = chat_with("hi")
+    for line in [
+        r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"lo"}}}"#,
+        r#"{"type":"result","subtype":"success"}"#,
+    ] {
+        let _ = c.hear(.Message { gen: c.gen, body: parse(line) })
+    }
+    assert c.entries.len() == 2 && c.entries[1].text == "Hello"
+    assert !c.busy
+}
+
+test "a permission request is answered with the same input on allow" {
+    let c = chat_with("write it")
+    let _ = c.hear(.Message { gen: c.gen, body: parse(r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/tmp/w/a.txt","content":"hi"}}}"#) })
+    assert c.asks.len() == 1 && c.asks[0].detail == "a.txt"
+    c.outbox.clear()
+    c.act(.Allow, "/tmp/w", true)
+    assert c.asks.is_empty() && c.outbox.len() == 1
+    match c.outbox[0] {
+        .Send { line, .. } => assert line.contains("\"behavior\":\"allow\"") && line.contains("\"content\":\"hi\"")
+        _ => assert false
+    }
+}
+
+test "notes from an earlier process are ignored" {
+    let c = chat_with("hi")
+    let old = c.gen
+    c.act(.NewChat, "/tmp/w", true)
+    assert !c.hear(.Down { gen: old, why: "gone" })
+    assert c.entries.is_empty()
+}
+
+test "an edit is applied to the current text the way the tool would" {
+    let once = Change { path: "/w/a", old: "a", new: "bb" }
+    assert proposed("xaxa", once) == .Some("xbbxa")
+    let every = Change { path: "/w/a", old: "a", new: "bb", replace_all: true }
+    assert proposed("xaxa", every) == .Some("xbbxbb")
+    assert proposed("zzz", once) == .None
+    assert proposed("old", Change { path: "/w/a", new: "fresh", whole: true }) == .Some("fresh")
+}
+
+test "an edit request keeps its change and shows a relative path" {
+    let c = chat_with("edit it")
+    let _ = c.hear(.Message { gen: c.gen, body: parse(r#"{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"/tmp/w/a.txt","old_string":"one","new_string":"two"}}}"#) })
+    assert c.asks[0].detail == "a.txt"
+    assert c.asks[0].change.old == "one" && c.asks[0].change.new == "two" && !c.asks[0].change.whole
+}
+
+test "an unfamiliar tool shows its whole input" {
+    let input = parse(r#"{"path":"/x","delete_everything":true}"#)
+    assert tool_detail("mcp__x__y", input).contains("delete_everything")
+}
+
+test "a long change is previewed with a count of the rest" {
+    assert preview("1\n2\n3\n4\n5\n6\n7\n8\n9\n10", "+").ends_with("2 more lines")
+}
+
+test "a submitted message carries the selection unless turned off" {
+    let c = Chat {}
+    c.context = EditorContext { path: "a.py", first: 2, last: 3, text: "x = 1" }
+    c.act(.Draft { text: "why" }, "/tmp/w", true)
+    c.act(.Submit, "/tmp/w", true)
+    match c.outbox[2] {
+        .Send { line, .. } => assert line.contains("lines 2 to 3 of a.py") && line.contains("x = 1")
+        _ => assert false
+    }
+    assert c.entries[0].text == "why"
+    c.busy = false
+    c.outbox.clear()
+    c.act(.ToggleContext, "/tmp/w", true)
+    c.act(.Draft { text: "again" }, "/tmp/w", true)
+    c.act(.Submit, "/tmp/w", true)
+    match c.outbox[0] {
+        .Send { line, .. } => assert !line.contains("editor_context")
+        _ => assert false
+    }
+}
+
+test "a mention is offered, and Enter takes it before sending" {
+    assert mention_query("look at @gre") == .Some("gre")
+    assert mention_query("mail a@b") == .None
+    assert mention_query("@done now") == .None
+    let paths: Vec<str> = ["docs/regret.md", "src/greet.py"]
+    let found = mention_matches(paths, "gre")
+    assert found.len() == 2 && found[0] == "src/greet.py"
+    let c = Chat {}
+    c.act(.Draft { text: "look at @gre" }, "/tmp/w", true)
+    c.matches = move found
+    c.act(.Submit, "/tmp/w", true)
+    assert c.draft == "look at @src/greet.py " && c.outbox.is_empty()
+}
+
+test "file references are found with their line numbers" {
+    let refs = file_refs("See `src/app.py:12`, and (README.md). Not a word")
+    assert refs.len() == 2
+    assert refs[0].path == "src/app.py" && refs[0].line == 12
+    assert refs[1].path == "README.md" && refs[1].line == 0
+}
+
+test "session logs give a title and the typed messages" {
+    let log = "{\"type\":\"user\",\"message\":{\"content\":\"fix it\\n\\n<editor_context>\\nx\\n</editor_context>\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"z\"}]}}"
+    assert session_title(log) == "fix it"
+    let entries = session_entries(log, "/tmp/w")
+    assert entries.len() == 2 && entries[0].text == "fix it" && entries[1].text == "done"
+    assert project_dir_name("/home/a/my.proj_1") == "-home-a-my-proj-1"
+}
+
+test "slash commands complete, then send" {
+    let commands: Vec<str> = ["compact", "context"]
+    assert command_matches(commands, "com").len() == 1
+    let c = Chat {}
+    c.act(.Draft { text: "/com" }, "/tmp/w", true)
+    c.matches = ["/compact"]
+    c.act(.Submit, "/tmp/w", true)
+    assert c.draft == "/compact " && c.outbox.is_empty()
+}
+
+test "a multiple-choice question is answered inside the tool's input" {
+    let c = chat_with("ask me")
+    let _ = c.hear(.Message { gen: c.gen, body: parse(r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which?","options":[{"label":"A"},{"label":"B"}]}]}}}"#) })
+    assert c.asks[0].questions.len() == 1
+    c.outbox.clear()
+    c.act(.Answer { label: "B" }, "/tmp/w", true)
+    match c.outbox[0] {
+        .Send { line, .. } => assert line.contains("\"answers\":{\"Which?\":\"B\"}") && line.contains("\"behavior\":\"allow\"")
+        _ => assert false
+    }
+}
+
+test "a mode picked before the process starts is passed to it" {
+    let c = Chat {}
+    c.act(.PickMode { value: "plan" }, "/tmp/w", true)
+    c.warm("/tmp/w", true)
+    match c.outbox[0] {
+        .Start { args, .. } => assert args.len() > 2 && args[args.len() - 2] == "--permission-mode" && args[args.len() - 1] == "plan"
+        _ => assert false
+    }
+    c.warm("/tmp/w", true)
+    assert c.outbox.len() == 2
+}

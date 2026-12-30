@@ -140,6 +140,7 @@ Package {
         // <<< explorer integration dep
         // --- extensions view (mods/extview; data-only local extensions) ---
         Dep { name: "aorta.extview", caps: [.Env, .Fs] }
+        Dep { name: "aorta.claude", caps: [.Clock, .Env, .Fs, .Process, .Scheduler], allow_ffi: true }
         Dep { name: "aorta.extensions", caps: [.Env, .Fs] }
         // --- semantic tokens + incremental Blood highlight (see semantic.blood) ---
         Dep { name: "aorta.highlight" }

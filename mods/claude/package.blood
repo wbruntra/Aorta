@@ -1,0 +1,10 @@
+/// Claude Code chat panel: runs the user's `claude` CLI and speaks its stream-json protocol.
+Package {
+    name: "aorta.claude"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+}

@@ -258,6 +258,8 @@ priv fn draw_side(s: App, base_colors: aorta.chrome.Colors, mut v: ui.View<Msg>)
             let body_h = s.h - TITLE_H - STATUS_H - s.banner.height()
             if s.side_view is .Files {
                 draw_explorer(s, base_colors, mut v, body_h)
+            } else if s.side_view is .Claude {
+                aorta.claude.panel(mut v, s.claude, claude_look(s.pal), side_width, body_h, |move act| .Claude { act: move act })
             } else if s.side_view is .Extensions {
                 aorta.extview.sidebar(mut v, s.extview, ext_look(s.pal), side_width, body_h, |move act| .Ext { act: move act })
             } else if s.side_view is .Git {
@@ -271,6 +273,7 @@ priv fn draw_side(s: App, base_colors: aorta.chrome.Colors, mut v: ui.View<Msg>)
                     .Git => "Source Control"
                     .Debug => match s.debug.state { .Idle => if !s.debug.has_launch_json && s.debug.configs.is_empty() { "Run And Debug: Run" } else { "Run and Debug" }, _ => "Run and Debug" }
                     .Extensions => "Extensions"
+                    .Claude => "Claude"
                 }
                 let head = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 } })
                 let title_st = ink(mut v, col(s.pal.text), 12.0)

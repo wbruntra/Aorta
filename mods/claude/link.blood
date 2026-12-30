@@ -1,0 +1,217 @@
+/// The task that owns the `claude` process, and the queues between it and the UI thread.
+///
+/// Every blocking call (spawn, pipe reads and writes, exit) happens in [[serve]]. The UI side only
+/// uses `try_send` and `try_recv`. Adapted from `aorta.lsp`'s link, with newline framing.
+namespace aorta.claude
+
+pub enum Cmd {
+    Start { gen: u64, program: str, args: Vec<str>, root: str }
+    Send { gen: u64, line: str }
+    Stop
+}
+
+pub enum Note {
+    Message { gen: u64, body: std.json.Value }
+    /// The process is gone and has been reaped. `why` is empty when it was asked to stop.
+    Down { gen: u64, why: str }
+}
+
+pub struct Link {
+    pub cmds: std.sync.Channel<Cmd>
+    pub notes: std.sync.Channel<Note>
+    priv after: std.sync.Channel<Cmd>
+    priv quit: std.sync.Atomic<bool>
+    priv done: std.sync.WaitFlag
+}
+
+pub fn Link.new() -> Link {
+    Link {
+        cmds: std.sync.Channel.new<Cmd>(64)
+        notes: std.sync.Channel.new<Note>(1024)
+        after: std.sync.Channel.new<Cmd>(4)
+        quit: std.sync.Atomic.new(false)
+        done: std.sync.WaitFlag.new()
+    }
+}
+
+/// Ask the task to shut the process down and return. Never blocks.
+pub fn Link.stop(l: Link) {
+    l.quit.store(true, .Release)
+    std.sync.Channel.close(l.notes)
+    std.sync.Channel.close(l.cmds)
+}
+
+/// Wait for the task to end. For exit only, after the window has closed.
+pub fn Link.wait(l: Link, timeout_ns: u64) -> bool { l.done.wait_timeout(timeout_ns) }
+
+pub fn Link.release(move l: Link) {
+    let Link { cmds, notes, after, quit: _, done } = move l
+    std.sync.Channel.release(move cmds)
+    std.sync.Channel.release(move notes)
+    std.sync.Channel.release(move after)
+    std.sync.WaitFlag.close(move done)
+}
+
+pub fn serve(l: Link) needs { std.sys.Clock, std.sys.Process } {
+    while !l.quit.load(.Acquire) {
+        let cmd: Option<Cmd> = .None
+        match l.after.try_recv() {
+            .Ok(x) => cmd = .Some(x.clone())
+            .Err(_) => {
+                match l.cmds.recv_timeout(250_000_000) {
+                    .Ok(x) => cmd = .Some(x.clone())
+                    .Err(.Timeout) => ()
+                    .Err(.Closed) => break
+                }
+            }
+        }
+        if move cmd is .Some(.Start { gen, program, args, root }) { run(l, gen, program, args, root) }
+    }
+    l.done.notify_all()
+}
+
+priv fn tell(l: Link, move n: Note) { let _ = l.notes.send(move n) }
+
+priv fn run(l: Link, gen: u64, program: str, args: Vec<str>, root: str) needs { std.sys.Clock, std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, root.clone())
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    match move started {
+        .Err(e) => tell(l, .Down { gen, why: "Could not start $program: ${e.kind.message()}" })
+        .Ok(child) => {
+            let c = move child
+            let err = std.bytes.Bytes.new()
+            let why = talk(l, gen, mut c, mut err)
+            c.close_stdin()
+            let _ = c.wait_within(500_000_000) ?? .None
+            if !why.is_empty() {
+                let _ = c.read_stderr_within(mut err, 0) ?? 0
+                let tail = last_line(err)
+                if tail.len() > 0 { why = "$why: $tail" }
+            }
+            c.abort()
+            tell(l, .Down { gen, why })
+        }
+    }
+}
+
+priv fn write(mut c: std.sys.IoChild, line: str) -> bool {
+    let bytes = std.bytes.Bytes.with_capacity(line.len() + 1)
+    bytes.push_str(line)
+    bytes.push_str("\n")
+    try {
+        c.write_all(bytes.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Returns why the conversation ended: empty when it was asked to.
+priv fn talk(l: Link, gen: u64, mut c: std.sys.IoChild, mut err: std.bytes.Bytes) -> str needs { std.sys.Clock } {
+    let pending: Vec<u8> = []
+    let chunk = std.bytes.Bytes.new()
+    let quiet: u64 = 0
+    loop {
+        if l.quit.load(.Acquire) { return "" }
+        for _ in 0..32 {
+            match l.cmds.try_recv() {
+                .Ok(.Send { gen: g, line }) => {
+                    if g == gen {
+                        quiet = 0
+                        if !write(mut c, line) { return "Claude stopped reading" }
+                    }
+                }
+                .Ok(.Stop) => return ""
+                .Ok(.Start { gen: g, program, args, root }) => {
+                    let _ = l.after.try_send(.Start { gen: g, program: program.clone(), args: args.clone(), root: root.clone() })
+                    return ""
+                }
+                .Err(_) => break
+            }
+        }
+        chunk.clear()
+        let wait: u64 = if quiet < 8 { 2_000_000 } else if quiet < 32 { 8_000_000 } else { 25_000_000 }
+        let got: Option<u64> = try { .Some(c.read_stdout_within(mut chunk, wait)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None
+            std.sys.IoError { .. } => return "Claude stopped"
+        }
+        let .Some(n) = got else {
+            quiet += 1
+            if quiet % 16 == 0 { drain_err(mut c, mut err) }
+            continue
+        }
+        if n == 0 { return "Claude stopped" }
+        quiet = 0
+        drain_err(mut c, mut err)
+        for b in chunk.view_of() {
+            if b != 10u8 {
+                pending.push(b)
+                continue
+            }
+            let text = std.sys.decode_utf8_lossy(pending.clone())
+            pending.clear()
+            let v: std.json.Value = std.json.Value.parse(text) ?? .Null
+            if v.is_object() { tell(l, .Message { gen, body: move v }) }
+        }
+        if pending.len() > 32_000_000 { return "Claude sent an oversized message" }
+    }
+}
+
+priv fn drain_err(mut c: std.sys.IoChild, mut err: std.bytes.Bytes) {
+    let _ = c.read_stderr_within(mut err, 0) ?? 0
+    if err.len() > 8192 {
+        let tail = err.view_of()[err.len() - 2048..err.len()].to_vec()
+        err.clear()
+        err.push_bytes(tail)
+    }
+}
+
+/// Last non-empty line written to stderr, at most 300 bytes of it.
+priv fn last_line(err: std.bytes.Bytes) -> str {
+    let all = std.sys.decode_utf8_lossy(err.view_of().to_vec())
+    let out = ""
+    for line in all.lines() {
+        let t = line.trim()
+        if t.len() > 0 { out = t.clone() }
+    }
+    out[0..out.floor_char_boundary(if out.len() > 300 { 300 } else { out.len() })].clone()
+}
+
+test "link task reports a missing program and ends on stop" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = Link.new()
+        defer Link.release(move l)
+        scope {
+            let task = fork { serve(l) }
+            defer std.tasks.Task.join_ok(move task)
+            let _ = l.cmds.send(.Start { gen: 3, program: "aorta-no-such-claude-9c1d", args: [], root: "." })
+            let got = l.notes.recv_timeout(10_000_000_000)
+            match move got {
+                .Ok(.Down { gen, why }) => assert gen == 3 && why.contains("aorta-no-such-claude-9c1d")
+                _ => assert false
+            }
+            Link.stop(l)
+        }
+        assert Link.wait(l, 1_000_000_000)
+    }
+}
+
+test "link task splits a process's output into one message per line" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = Link.new()
+        defer Link.release(move l)
+        scope {
+            let task = fork { serve(l) }
+            defer std.tasks.Task.join_ok(move task)
+            // `cat` answers each line with itself, standing in for the CLI.
+            let _ = l.cmds.send(.Start { gen: 1, program: "cat", args: [], root: "." })
+            let _ = l.cmds.send(.Send { gen: 1, line: user_line("two\nlines \"quoted\"") })
+            let got = l.notes.recv_timeout(10_000_000_000)
+            match move got {
+                .Ok(.Message { gen, body }) => assert gen == 1 && body.is_object()
+                _ => assert false
+            }
+            Link.stop(l)
+        }
+    }
+}

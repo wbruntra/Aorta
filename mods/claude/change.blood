@@ -1,0 +1,71 @@
+/// A file change a tool wants to make, and what the file would hold afterwards.
+namespace aorta.claude
+
+@derive(std.Default)
+pub struct Change {
+    pub path: str = ""
+    pub old: str = ""
+    pub new: str = ""
+    pub replace_all: bool = false
+    /// True when `new` is the whole file (Write), false when it replaces `old` (Edit).
+    pub whole: bool = false
+}
+
+/// The change a tool call describes. Empty `path` when the tool does not edit a file this way.
+pub fn change_of(tool: str, input: std.json.Value) -> Change {
+    let path = text_of(input, "file_path")
+    if tool == "Write" { return Change { path, new: text_of(input, "content"), whole: true } }
+    if tool == "Edit" {
+        let all = if input.get_view("replace_all") is .Some(flag) { flag.as_bool() ?? false } else { false }
+        return Change { path, old: text_of(input, "old_string"), new: text_of(input, "new_string"), replace_all: all }
+    }
+    Change {}
+}
+
+priv fn index_from(text: str, part: str, at: u64) -> Option<u64> {
+    try { .Some(text.find_from(part, at)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// The file's text after the change, or `.None` when `old` is not in `current`.
+pub fn proposed(current: str, c: Change) -> Option<str> {
+    if c.whole { return .Some(c.new.clone()) }
+    if c.old.is_empty() {
+        return if current.is_empty() { .Some(c.new.clone()) } else { .None }
+    }
+    let out = ""
+    let at: u64 = 0
+    let found = false
+    while at <= current.len() {
+        let .Some(hit) = index_from(current, c.old, at) else { break }
+        out.push(current[at..hit].clone())
+        out.push(c.new)
+        at = hit + c.old.len()
+        found = true
+        if !c.replace_all { break }
+    }
+    if !found { return .None }
+    out.push(current[at..current.len()].clone())
+    .Some(out)
+}
+
+/// `path` as shown in the panel: relative to the open folder when it is inside it.
+pub fn short_path(path: str, root: str) -> str {
+    let prefix = "$root/"
+    if !root.is_empty() && path.starts_with(prefix) { path[prefix.len()..path.len()].clone() } else { path.clone() }
+}
+
+pub const PREVIEW_LINES: u64 = 8
+
+/// The first few lines of `text`, each behind `mark`, with a count of what is left out.
+pub fn preview(text: str, mark: str) -> str {
+    let out = ""
+    let total: u64 = 0
+    for line in text.lines() {
+        total += 1
+        if total > PREVIEW_LINES { continue }
+        if total > 1 { out.push("\n") }
+        out.push("$mark $line")
+    }
+    if total > PREVIEW_LINES { out.push("\n… ${total - PREVIEW_LINES} more lines") }
+    out
+}

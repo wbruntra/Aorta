@@ -1,0 +1,242 @@
+/// Claude panel wiring: the chat model lives in `App`; the linear `aorta.claude.Link` and its
+/// task stay beside the runner in `main.blood`.
+namespace aorta.app
+
+pub fn claude_look(pal: aorta.themes.Palette) -> aorta.claude.Look {
+    aorta.claude.Look {
+        side: col(pal.side), bg: col(pal.bg), raised: col(pal.raised), hover: col(pal.hover)
+        edge: col(pal.edge), text: col(pal.text), muted: col(pal.muted), accent: col(pal.accent)
+        error: col(pal.error), added: ui.Color.from_rgb(0x4EC07A, 1.0)
+    }
+}
+
+pub fn App.claude_act(mut s: App, move act: aorta.claude.Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+    match move act {
+        .Open { path, line } => s.claude_open(path, line, mut cmds)
+        .Resume { id } => s.claude_resume(id)
+        .ToggleMenu { menu } => {
+            if menu == .History { s.claude.sessions = claude_sessions(s.root.clone()) }
+            s.claude.act(.ToggleMenu { menu }, s.root.clone(), s.trust.is_trusted())
+        }
+        .Submit => {
+            s.claude.context = s.claude_context(true)
+            s.claude.act(.Submit, s.root.clone(), s.trust.is_trusted())
+            s.claude_suggest()
+        }
+        other => {
+            s.claude.act(move other, s.root.clone(), s.trust.is_trusted())
+            s.claude_suggest()
+        }
+    }
+}
+
+/// The active file and selection. Files outside the open folder are never attached. The selected
+/// text is copied only when `with_text`, which is when a message is being sent.
+pub fn App.claude_context(s: App, with_text: bool) -> aorta.claude.EditorContext {
+    let none = aorta.claude.EditorContext {}
+    if s.root.is_empty() || !s.has_file() { return none }
+    let i = s.active
+    let .Some(path) = s.bufs[i].path.clone() else { return none }
+    let prefix = "${s.root}/"
+    if !path.starts_with(prefix) { return none }
+    let rel = path[prefix.len()..path.len()].clone()
+    let (lo, hi) = s.bufs[i].sel()
+    if lo == hi { return aorta.claude.EditorContext { path: rel } }
+    let first = s.bufs[i].row_of(lo) + 1
+    // A selection ending at the start of a line does not include that line.
+    let last = s.bufs[i].row_of(hi - 1) + 1
+    let text = if with_text { s.bufs[i].selected() } else { "…" }
+    aorta.claude.EditorContext { path: rel, first, last, text }
+}
+
+/// Refresh the `@` suggestions for the draft.
+pub fn App.claude_suggest(mut s: App) {
+    let found: Vec<str> = []
+    if aorta.claude.command_query(s.claude.draft) is .Some(query) {
+        found = aorta.claude.command_matches(s.claude.commands, query)
+    }
+    if aorta.claude.mention_query(s.claude.draft) is .Some(query) {
+        if s.file_index.is_idle() && !s.root.is_empty() { s.file_index.start(s.root.clone()) }
+        found = aorta.claude.mention_matches(s.file_index.paths, query)
+    }
+    s.claude.matches = move found
+}
+
+priv fn claude_full_path(root: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { "$root/$path" }
+}
+
+/// Open a file named in the chat, at `line` when one was given.
+pub fn App.claude_open(mut s: App, path: str, line: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let full = claude_full_path(s.root, path)
+    if !(std.sys.Fs.exists(full.clone()) ?? false) { return }
+    s.open_path(full)
+    if line > 0 { s.goto_pos(line - 1, 0) }
+    cmds.focus(code_id())
+}
+
+/// Find the file each finished entry names, so the panel can make it clickable.
+pub fn App.claude_link_entries(mut s: App) -> bool needs { std.sys.Fs } {
+    let changed = false
+    let n = s.claude.entries.len()
+    for i in 0..n {
+        if s.claude.entries[i].linked { continue }
+        // A reply still arriving is looked at once the turn ends.
+        if s.claude.busy && s.claude.entries[i].who == .Claude && i + 1 == n { continue }
+        s.claude.entries[i].linked = true
+        let who = s.claude.entries[i].who
+        if who != .Claude && who != .Tool { continue }
+        for r in aorta.claude.file_refs(s.claude.entries[i].text) {
+            let full = claude_full_path(s.root, r.path)
+            if (try { std.sys.Fs.stat(full)?.kind != .Dir } catch { std.sys.IoError { .. } => false }) {
+                s.claude.entries[i].link = r.path.clone()
+                s.claude.entries[i].link_line = r.line
+                changed = true
+                break
+            }
+        }
+    }
+    changed
+}
+
+/// Move queued commands to the task and apply what it sent. Returns whether to repaint.
+pub fn App.claude_poll(mut s: App, link: aorta.claude.Link) -> bool needs { std.sys.Fs } {
+    let changed = false
+    // A conversation belongs to the folder, and the trust, it was started with.
+    if s.claude.running && (s.claude.root != s.root || !s.trust.is_trusted()) {
+        s.claude.reset()
+        changed = true
+    }
+    if !s.claude.outbox.is_empty() {
+        let queued = std.mem.take(mut s.claude.outbox)
+        for cmd in move queued { let _ = link.cmds.try_send(move cmd) }
+    }
+    for _ in 0..256 {
+        let got = link.notes.try_recv()
+        match move got {
+            .Ok(note) => if s.claude.hear(move note) { changed = true }
+            .Err(_) => break
+        }
+    }
+    if s.claude_sync_diff() { changed = true }
+    if s.claude_link_entries() { changed = true }
+    // The chip follows the caret. It is only worked out while the panel is showing.
+    if s.side && s.side_view is .Claude {
+        if !s.claude.running {
+            let before = s.claude.gen
+            s.claude.warm(s.root.clone(), s.trust.is_trusted())
+            if s.claude.gen != before { changed = true }
+        }
+        let now = s.claude_context(false)
+        if now.path != s.claude.context.path || now.first != s.claude.context.first || now.last != s.claude.context.last || now.text.is_empty() != s.claude.context.text.is_empty() {
+            s.claude.context = move now
+            changed = true
+        }
+        // The file index may still be filling when the mention is typed.
+        if s.claude.matches.is_empty() && aorta.claude.mention_query(s.claude.draft) is .Some(_) {
+            s.claude_suggest()
+            if !s.claude.matches.is_empty() { changed = true }
+        }
+    }
+    changed
+}
+
+/// Keep a diff tab open for the edit that is waiting for an answer, and close it once answered.
+/// Returns whether the tabs changed.
+pub fn App.claude_sync_diff(mut s: App) -> bool needs { std.sys.Fs } {
+    let want = if !s.claude.asks.is_empty() && !s.claude.asks[0].change.path.is_empty() {
+        s.claude.asks[0].request_id.clone()
+    } else {
+        ""
+    }
+    if want == s.claude.shown { return false }
+    if s.claude.diff_tab != 0 {
+        if s.index_of(s.claude.diff_tab) is .Some(_) { s.drop_tab(s.claude.diff_tab) }
+        s.claude.diff_tab = 0
+    }
+    s.claude.shown = want.clone()
+    s.claude.diff_note = ""
+    if want.is_empty() { return true }
+
+    let path = s.claude.asks[0].change.path.clone()
+    let current = ""
+    if std.sys.Fs.exists(path.clone()) ?? true {
+        let .Some(file) = read_decoded_file(path.clone()) else {
+            s.claude.diff_note = "No preview: this file could not be read as text."
+            return true
+        }
+        current = file.decoded.text.clone()
+    }
+    let .Some(next) = aorta.claude.proposed(current, s.claude.asks[0].change) else {
+        s.claude.diff_note = "No preview: the text to replace was not found in the file."
+        return true
+    }
+    let name = base_name(path.clone())
+    let title = "$name (Claude's proposed change)"
+    let opened = s.open_diff(DiffRequest {
+        original: .Text { text: current.clone(), name: name.clone(), path: "", lang: "" }
+        modified: .Text { text: next, name: name.clone(), path: "", lang: "" }
+        title, original_name: name.clone(), modified_name: name.clone(), editable: false
+    })
+    if opened {
+        s.claude.diff_tab = s.diff.buffer
+        s.claude.diff_note = "The change is open in the editor."
+    }
+    true
+}
+
+priv const CLAUDE_SESSIONS: u64 = 12
+/// Longest session log read into the panel, in bytes.
+priv const CLAUDE_LOG_LIMIT: u64 = 12_000_000
+
+priv fn claude_project_dir(root: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    if base.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        base = "$home/.claude"
+    }
+    let name = aorta.claude.project_dir_name(root)
+    "$base/projects/$name"
+}
+
+priv fn claude_log(path: str) -> str needs { std.sys.Fs } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => return "" }
+    if size > CLAUDE_LOG_LIMIT { return "" }
+    try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+}
+
+/// The folder's most recent conversations, newest first.
+pub fn claude_sessions(root: str) -> Vec<aorta.claude.Session> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<aorta.claude.Session> = []
+    if root.is_empty() { return out }
+    let dir = claude_project_dir(root)
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    let ids: Vec<str> = []
+    let times: Vec<i64> = []
+    for e in entries {
+        if !e.name.ends_with(".jsonl") { continue }
+        let at = try { std.sys.Fs.stat("$dir/${e.name}")?.modified.ns } catch { std.sys.IoError { .. } => continue }
+        let k: u64 = 0
+        while k < times.len() && times[k] >= at { k += 1 }
+        if k >= CLAUDE_SESSIONS { continue }
+        let _ = try ids.insert(k, e.name[0..e.name.len() - 6].clone())
+        let _ = try times.insert(k, at)
+        ids.truncate(CLAUDE_SESSIONS)
+        times.truncate(CLAUDE_SESSIONS)
+    }
+    for id in ids {
+        let title = aorta.claude.session_title(claude_log("$dir/$id.jsonl"))
+        out.push(aorta.claude.Session { id: id.clone(), title })
+    }
+    out
+}
+
+/// Show an earlier conversation; the next message continues it.
+pub fn App.claude_resume(mut s: App, id: str) needs { std.sys.Fs, std.sys.Env } {
+    let dir = claude_project_dir(s.root)
+    let entries = aorta.claude.session_entries(claude_log("$dir/$id.jsonl"), s.root.clone())
+    s.claude.reset()
+    s.claude.session = id.clone()
+    s.claude.root = s.root.clone()
+    s.claude.entries = move entries
+}

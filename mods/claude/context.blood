@@ -1,0 +1,131 @@
+/// What the editor adds to a message, `@` file mentions, and file references in the chat.
+namespace aorta.claude
+
+/// The file in front of the user. `path` is relative to the open folder, empty when there is none.
+/// Lines count from 1; `text` is empty when nothing is selected.
+@derive(std.Default)
+pub struct EditorContext {
+    pub path: str = ""
+    pub first: u64 = 0
+    pub last: u64 = 0
+    pub text: str = ""
+}
+
+/// Longest selection sent along with a message, in bytes.
+pub const SELECTION_LIMIT: u64 = 20_000
+
+/// Short description for the chip above the input.
+pub fn context_label(c: EditorContext) -> str {
+    let path = c.path.clone()
+    if c.text.is_empty() { return path }
+    if c.first == c.last { return "$path · line ${c.first}" }
+    "$path · lines ${c.first}-${c.last}"
+}
+
+/// The block appended to the message the CLI receives.
+pub fn context_block(c: EditorContext) -> str {
+    let path = c.path.clone()
+    if c.text.is_empty() { return "<editor_context>\nThe user has $path open in their editor.\n</editor_context>" }
+    let cut = c.text.floor_char_boundary(std.num.min(c.text.len(), SELECTION_LIMIT))
+    let body = c.text[0..cut].clone()
+    let more = if cut < c.text.len() { "\n(selection truncated)" } else { "" }
+    "<editor_context>\nThe user selected lines ${c.first} to ${c.last} of $path:\n$body$more\n</editor_context>"
+}
+
+/// The text after a trailing `@`, when the draft ends in a mention being typed.
+pub fn mention_query(draft: str) -> Option<str> {
+    let at = draft.len()
+    while at > 0 {
+        let b = draft.byte(at - 1)
+        if b == 32u8 { return .None }
+        if b == 64u8 {
+            // An address such as a@b is not a mention.
+            if at > 1 && draft.byte(at - 2) != 32u8 { return .None }
+            return .Some(draft[at..draft.len()].clone())
+        }
+        at -= 1
+    }
+    .None
+}
+
+pub const MENTION_LIMIT: u64 = 6
+
+/// Paths containing `query`, ignoring case; those whose file name starts with it come first.
+pub fn mention_matches(paths: Vec<str>, query: str) -> Vec<str> {
+    let want = query.lower()
+    let first: Vec<str> = []
+    let rest: Vec<str> = []
+    for path in paths {
+        let low = path.lower()
+        if !low.contains(want) { continue }
+        let name_at = after_last_slash(low)
+        if low[name_at..low.len()].starts_with(want) {
+            first.push(path.clone())
+            if first.len() >= MENTION_LIMIT { break }
+        } else if rest.len() < MENTION_LIMIT {
+            rest.push(path.clone())
+        }
+    }
+    for path in move rest {
+        if first.len() >= MENTION_LIMIT { break }
+        first.push(move path)
+    }
+    first
+}
+
+priv fn after_last_slash(path: str) -> u64 {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != 47u8 { at -= 1 }
+    at
+}
+
+/// The draft with the mention being typed replaced by `path`.
+pub fn with_mention(draft: str, path: str) -> str {
+    let .Some(query) = mention_query(draft) else { return draft.clone() }
+    let keep = draft[0..draft.len() - query.len()].clone()
+    "$keep$path "
+}
+
+/// A file named in chat text: `path` as written and a line number, 0 when none was given.
+@derive(std.Default)
+pub struct FileRef {
+    pub path: str = ""
+    pub line: u64 = 0
+}
+
+priv fn is_edge(b: u8) -> bool {
+    // Quotes, brackets and punctuation that surround a name in prose.
+    b == 96u8 || b == 39u8 || b == 34u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8
+        || b == 44u8 || b == 59u8 || b == 42u8 || b == 58u8 || b == 46u8 || b == 63u8 || b == 33u8
+}
+
+priv fn number(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        if n < 100_000_000 { n = n * 10 + (b - 48u8).to_u64() }
+    }
+    n
+}
+
+/// Words in `text` shaped like a file name. Whether each exists is for the caller to find out.
+pub fn file_refs(text: str) -> Vec<FileRef> {
+    let out: Vec<FileRef> = []
+    for raw in text.lines() {
+        for word in std.text.split_views(raw, " ") {
+            let lo: u64 = 0
+            let hi = word.len()
+            // A leading dot belongs to the name, as in `.gitignore`.
+            while lo < hi && is_edge(word.byte(lo)) && word.byte(lo) != 46u8 { lo += 1 }
+            while hi > lo && is_edge(word.byte(hi - 1)) { hi -= 1 }
+            if hi <= lo { continue }
+            let token = word[lo..hi].clone()
+            let colon = token.find(":") ?? token.len()
+            let path = token[0..colon].clone()
+            let line = if colon < token.len() { number(token[colon + 1..token.len()].clone()) } else { 0 }
+            if path.contains(".") || path.contains("/") { out.push(FileRef { path, line }) }
+        }
+    }
+    out
+}

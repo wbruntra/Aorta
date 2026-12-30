@@ -1,0 +1,191 @@
+/// The JSON lines exchanged with `claude -p --input-format stream-json --output-format stream-json`.
+/// Pure functions: nothing here touches a process.
+namespace aorta.claude
+
+/// One thing the CLI said that the panel cares about.
+pub enum Event {
+    /// A new block of reply text begins.
+    TextStart
+    Text { delta: str }
+    Tool { name: str, detail: str, change: Change }
+    /// A tool reported failure.
+    ToolError { text: str }
+    /// The CLI is waiting for a yes or no before running a tool. `input` is echoed back on yes.
+    Permission { request_id: str, tool: str, detail: str, input: str, change: Change }
+    /// A request this panel does not implement. It still needs an answer or the CLI waits.
+    Unsupported { request_id: str }
+    Session { id: str }
+    /// The answer to `initialize`.
+    Ready { models: Vec<Choice>, commands: Vec<str> }
+    Mode { mode: str }
+    Refused { why: str }
+    TurnDone { error: str, text: str }
+}
+
+fn quote(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+pub fn init_line() -> str {
+    "{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\"}}"
+}
+
+pub fn user_line(text: str) -> str {
+    let q = quote(text)
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":$q}}"
+}
+
+fn response_line(request_id: str, body: str) -> str {
+    let id = quote(request_id)
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$id,\"response\":$body}}"
+}
+
+/// `input` is the request's own input, already encoded JSON.
+pub fn allow_line(request_id: str, input: str) -> str {
+    response_line(request_id, "{\"behavior\":\"allow\",\"updatedInput\":$input}")
+}
+
+pub fn deny_line(request_id: str) -> str {
+    response_line(request_id, "{\"behavior\":\"deny\",\"message\":\"The user denied this in Aorta.\"}")
+}
+
+pub fn unsupported_line(request_id: str) -> str {
+    let id = quote(request_id)
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$id,\"error\":\"Not supported by Aorta\"}}"
+}
+
+pub fn mode_line(n: u64, mode: str) -> str {
+    let m = quote(mode)
+    "{\"type\":\"control_request\",\"request_id\":\"mode-$n\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":$m}}"
+}
+
+pub fn model_line(n: u64, model: str) -> str {
+    let m = quote(model)
+    "{\"type\":\"control_request\",\"request_id\":\"model-$n\",\"request\":{\"subtype\":\"set_model\",\"model\":$m}}"
+}
+
+pub fn interrupt_line(n: u64) -> str {
+    "{\"type\":\"control_request\",\"request_id\":\"int-$n\",\"request\":{\"subtype\":\"interrupt\"}}"
+}
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+/// The part of a tool's input a person needs to judge it. A tool not listed here shows its whole
+/// input, so that nothing it was asked to do is hidden behind one familiar-looking field.
+pub fn tool_detail(tool: str, input: std.json.Value) -> str {
+    let key = match tool {
+        "Bash" => "command"
+        "Read" | "Write" | "Edit" => "file_path"
+        "Glob" | "Grep" => "pattern"
+        "WebFetch" => "url"
+        "WebSearch" => "query"
+        "Agent" | "Task" => "description"
+        "ExitPlanMode" => "plan"
+        _ => ""
+    }
+    if !key.is_empty() {
+        let found = text_of(input, key)
+        if !found.is_empty() { return found }
+    }
+    input.encode()
+}
+
+pub fn events_from(v: std.json.Value) -> Vec<Event> {
+    let out: Vec<Event> = []
+    let kind = text_of(v, "type")
+    // Messages from subagents carry the id of the tool call that started them.
+    let nested = !text_of(v, "parent_tool_use_id").is_empty()
+    if kind == "stream_event" && !nested {
+        if v.get_view("event") is .Some(event) {
+            let what = text_of(event, "type")
+            if what == "content_block_start" {
+                if event.get_view("content_block") is .Some(block) {
+                    if text_of(block, "type") == "text" { out.push(.TextStart) }
+                }
+            } else if what == "content_block_delta" {
+                if event.get_view("delta") is .Some(delta) {
+                    if text_of(delta, "type") == "text_delta" { out.push(.Text { delta: text_of(delta, "text") }) }
+                }
+            }
+        }
+    } else if kind == "assistant" && !nested {
+        // Text already arrived as deltas; only the tool calls are taken from the whole message.
+        if v.get_view("message") is .Some(message) {
+            if message.get_view("content") is .Some(content) {
+                for i in 0..content.len() {
+                    let .Some(block) = content.at_view(i) else { continue }
+                    if text_of(block, "type") != "tool_use" { continue }
+                    let name = text_of(block, "name")
+                    let detail = if block.get_view("input") is .Some(input) { tool_detail(name, input) } else { "" }
+                    let change = if block.get_view("input") is .Some(input) { change_of(name, input) } else { Change {} }
+                    out.push(.Tool { name, detail, change })
+                }
+            }
+        }
+    } else if kind == "user" && !nested {
+        if v.get_view("message") is .Some(message) {
+            if message.get_view("content") is .Some(content) {
+                for i in 0..content.len() {
+                    let .Some(block) = content.at_view(i) else { continue }
+                    if text_of(block, "type") != "tool_result" { continue }
+                    let failed = if block.get_view("is_error") is .Some(flag) { flag.as_bool() ?? false } else { false }
+                    if failed { out.push(.ToolError { text: text_of(block, "content") }) }
+                }
+            }
+        }
+    } else if kind == "control_request" {
+        let request_id = text_of(v, "request_id")
+        if v.get_view("request") is .Some(request) {
+            if text_of(request, "subtype") == "can_use_tool" {
+                let tool = text_of(request, "tool_name")
+                let detail = if request.get_view("input") is .Some(input) { tool_detail(tool, input) } else { "" }
+                let change = if request.get_view("input") is .Some(input) { change_of(tool, input) } else { Change {} }
+                let input = if request.get_view("input") is .Some(input) { input.encode() } else { "{}" }
+                out.push(.Permission { request_id, tool, detail, input, change })
+            } else {
+                out.push(.Unsupported { request_id })
+            }
+        }
+    } else if kind == "control_response" {
+        if v.get_view("response") is .Some(response) {
+            if text_of(response, "subtype") == "error" {
+                out.push(.Refused { why: text_of(response, "error") })
+            } else if response.get_view("response") is .Some(body) {
+                if text_of(response, "request_id") == "init" {
+                    out.push(ready(body))
+                    let current = text_of(body, "current_permission_mode")
+                    if !current.is_empty() { out.push(.Mode { mode: current }) }
+                }
+                let mode = text_of(body, "mode")
+                if !mode.is_empty() { out.push(.Mode { mode }) }
+            }
+        }
+    } else if kind == "system" {
+        if text_of(v, "subtype") == "init" { out.push(.Session { id: text_of(v, "session_id") }) }
+        let mode = text_of(v, "permissionMode")
+        if !mode.is_empty() { out.push(.Mode { mode }) }
+    } else if kind == "result" {
+        let subtype = text_of(v, "subtype")
+        let error = if subtype == "success" { "" } else { subtype }
+        out.push(.TurnDone { error, text: text_of(v, "result") })
+    }
+    out
+}
+
+priv fn ready(body: std.json.Value) -> Event {
+    let models: Vec<Choice> = []
+    if body.get_view("models") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(m) { models.push(Choice { value: text_of(m, "value"), label: text_of(m, "displayName") }) }
+        }
+    }
+    // The panel handles /clear itself, so it is offered even when the list leaves it out.
+    let commands: Vec<str> = []
+    if body.get_view("commands") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(c) { commands.push(text_of(c, "name")) }
+        }
+    }
+    .Ready { models, commands }
+}

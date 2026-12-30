@@ -1,0 +1,351 @@
+/// The chat as plain data: the app applies input and process notes to it, and drains `outbox`
+/// into the [[Link]] each frame.
+namespace aorta.claude
+
+@derive(Copy, Eq, Show)
+pub enum Who { You, Claude, Tool, Notice, Added, Removed }
+
+pub struct Entry {
+    pub who: Who
+    pub text: str = ""
+    /// The first file this entry names that exists, filled in by the app once `linked` is set.
+    pub link: str = ""
+    pub link_line: u64 = 0
+    pub linked: bool = false
+}
+
+pub struct Ask {
+    pub request_id: str
+    pub tool: str
+    pub detail: str
+    pub input: str
+    pub change: Change
+    pub questions: Vec<Question>
+}
+
+/// Input from the panel.
+pub enum Act {
+    Draft { text: str }
+    Submit
+    Allow
+    Deny
+    Interrupt
+    NewChat
+    Scroll { delta: f32, max: f32 }
+    ToggleContext
+    Mention { path: str }
+    ToggleMenu { menu: Menu }
+    PickMode { value: str }
+    PickModel { value: str }
+    /// Handled by the app, which reads the session log.
+    Resume { id: str }
+    Answer { label: str }
+    /// Handled by the app, which opens files.
+    Open { path: str, line: u64 }
+}
+
+/// Plain-data chat state kept inside `App`.
+pub struct Chat {
+    pub entries: Vec<Entry> = []
+    pub draft: str = ""
+    pub asks: Vec<Ask> = []
+    pub busy: bool = false
+    pub running: bool = false
+    pub root: str = ""
+    pub session: str = ""
+    pub gen: u64 = 0
+    pub interrupts: u64 = 0
+    /// Distance scrolled up from the newest line, in points. Zero follows the reply.
+    pub back: f32 = 0.0
+    /// The request whose diff the editor is showing, the tab it opened, and what the card says
+    /// about it. Kept by the app, which can read files.
+    pub shown: str = ""
+    pub diff_tab: u64 = 0
+    pub diff_note: str = ""
+    pub outbox: Vec<Cmd> = []
+    /// Kept up to date by the app.
+    pub context: EditorContext = EditorContext {}
+    pub skip_context: bool = false
+    pub matches: Vec<str> = []
+    pub menu: Menu = .Closed
+    pub models: Vec<Choice> = []
+    pub commands: Vec<str> = []
+    pub sessions: Vec<Session> = []
+    /// What the CLI reports, empty until it has.
+    pub mode: str = ""
+    /// What was picked here; passed again whenever the process is restarted.
+    pub picked_mode: str = ""
+    pub picked_model: str = ""
+    pub answers: Vec<str> = []
+    pub asks_text: Vec<str> = []
+    pub warmed: str = ""
+    pub replied: bool = false
+    pub requests: u64 = 0
+}
+
+/// Flags for the CLI. The user's own settings, permission mode and login apply as usual.
+pub fn cli_args(session: str, mode: str, model: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages", "--permission-prompt-tool", "stdio",
+    ]
+    if !session.is_empty() {
+        args.push("--resume")
+        args.push(session.clone())
+    }
+    if !model.is_empty() {
+        args.push("--model")
+        args.push(model.clone())
+    }
+    if !mode.is_empty() {
+        args.push("--permission-mode")
+        args.push(mode.clone())
+    }
+    args
+}
+
+fn Chat.add(mut c: Chat, who: Who, move text: str) {
+    c.entries.push(Entry { who, text })
+    c.back = 0.0
+}
+
+fn Chat.say(mut c: Chat, move line: str) {
+    c.outbox.push(.Send { gen: c.gen, line })
+}
+
+fn Chat.start(mut c: Chat, root: str) {
+    if c.running { return }
+    c.gen += 1
+    c.outbox.push(.Start { gen: c.gen, program: "claude", args: cli_args(c.session, c.picked_mode, c.picked_model), root: root.clone() })
+    c.say(init_line())
+    c.running = true
+}
+
+/// Start the process ahead of the first message, so models and commands are known. Once per
+/// folder: a CLI that fails to start is not retried until something is sent.
+pub fn Chat.warm(mut c: Chat, root: str, trusted: bool) {
+    if root.is_empty() || !trusted || c.warmed == root { return }
+    if c.root != root {
+        c.reset()
+        c.root = root.clone()
+    }
+    c.warmed = root.clone()
+    c.start(root)
+}
+
+/// Forget the conversation and end its process.
+pub fn Chat.reset(mut c: Chat) {
+    if c.running { c.outbox.push(.Stop) }
+    c.running = false
+    c.busy = false
+    c.session = ""
+    c.entries.clear()
+    c.asks.clear()
+    c.answers.clear()
+    c.asks_text.clear()
+    c.menu = .Closed
+    c.mode = ""
+    c.warmed = ""
+    c.back = 0.0
+    c.gen += 1
+}
+
+/// Apply one input. `root` is the open folder. `trusted` is Workspace Trust: the CLI runs hooks and
+/// settings from the folder without asking when driven this way, so an untrusted folder never starts it.
+pub fn Chat.act(mut c: Chat, move act: Act, root: str, trusted: bool) {
+    match move act {
+        .Draft { text } => c.draft = move text
+        .ToggleContext => c.skip_context = !c.skip_context
+        .Mention { path } => {
+            c.draft = complete(c.draft, path)
+            c.matches.clear()
+        }
+        .ToggleMenu { menu } => c.menu = if c.menu == menu { .Closed } else { menu }
+        .PickMode { value } => {
+            c.picked_mode = value.clone()
+            c.menu = .Closed
+            if c.running {
+                c.requests += 1
+                c.say(mode_line(c.requests, value))
+            }
+        }
+        .PickModel { value } => {
+            c.picked_model = value.clone()
+            c.menu = .Closed
+            if c.running {
+                c.requests += 1
+                c.say(model_line(c.requests, value))
+            }
+        }
+        .Answer { label } => c.choose(label)
+        .Resume { .. } => ()
+        .Open { .. } => ()
+        .Submit => c.submit(root, trusted)
+        .Allow => c.answer(true)
+        .Deny => c.answer(false)
+        .Interrupt => if c.busy {
+            c.interrupts += 1
+            c.say(interrupt_line(c.interrupts))
+        }
+        .NewChat => c.reset()
+        .Scroll { delta, max } => {
+            let next = c.back - delta
+            c.back = if next < 0.0 { 0.0 } else if next > max { max } else { next }
+        }
+    }
+}
+
+fn Chat.submit(mut c: Chat, root: str, trusted: bool) {
+    // While a mention is being typed, Enter completes it.
+    let typing = mention_query(c.draft) is .Some(_) || command_query(c.draft) is .Some(_)
+    if !c.matches.is_empty() && typing && c.matches[0] != c.draft {
+        c.draft = complete(c.draft, c.matches[0])
+        c.matches.clear()
+        return
+    }
+    if c.draft.trim() == "/clear" {
+        c.draft = ""
+        c.reset()
+        return
+    }
+    let text = c.draft.trim().clone()
+    if text.is_empty() || c.busy { return }
+    if root.is_empty() {
+        c.add(.Notice, "Open a folder first: Claude works inside it.")
+        return
+    }
+    if !trusted {
+        c.add(.Notice, "This folder is not trusted. Trust the workspace before starting Claude in it.")
+        return
+    }
+    if c.root != root {
+        c.reset()
+        c.root = root.clone()
+    }
+    c.start(root)
+    c.replied = false
+    c.menu = .Closed
+    c.matches.clear()
+    // Slash commands must reach the CLI exactly as typed.
+    let attach = !c.skip_context && !c.context.path.is_empty() && !text.starts_with("/")
+    if attach {
+        let block = context_block(c.context)
+        c.say(user_line("$text\n\n$block"))
+    } else {
+        c.say(user_line(text))
+    }
+    c.add(.You, move text)
+    if attach {
+        let label = context_label(c.context)
+        c.add(.Tool, "with $label")
+    }
+    c.draft = ""
+    c.busy = true
+}
+
+/// Take one option of the question in front. The CLI is answered once all have one.
+fn Chat.choose(mut c: Chat, label: str) {
+    if c.asks.is_empty() || c.asks[0].questions.is_empty() { return }
+    c.asks_text.push(c.asks[0].questions[c.answers.len()].text.clone())
+    c.answers.push(label.clone())
+    if c.answers.len() < c.asks[0].questions.len() { return }
+    let request_id = c.asks[0].request_id.clone()
+    let input = with_answers(c.asks[0].input, c.asks[0].questions, c.answers)
+    let _ = try c.asks.remove(0)
+    c.say(allow_line(request_id, input))
+    for i in 0..c.answers.len() {
+        let asked = if i < c.asks_text.len() { c.asks_text[i].clone() } else { "" }
+        if !asked.is_empty() { c.add(.Tool, asked) }
+    }
+    c.asks_text.clear()
+    let chosen = std.text.join(c.answers.clone(), ", ")
+    c.add(.You, chosen)
+    c.answers.clear()
+    c.asks_text.clear()
+}
+
+fn Chat.answer(mut c: Chat, yes: bool) {
+    if c.asks.is_empty() { return }
+    let request_id = c.asks[0].request_id.clone()
+    let tool = c.asks[0].tool.clone()
+    let input = c.asks[0].input.clone()
+    let _ = try c.asks.remove(0)
+    c.answers.clear()
+    c.asks_text.clear()
+    if yes {
+        c.say(allow_line(request_id, input))
+    } else {
+        c.say(deny_line(request_id))
+        c.add(.Notice, "Denied $tool")
+    }
+}
+
+/// Apply one note from the process task. Returns whether anything on screen changed.
+pub fn Chat.hear(mut c: Chat, move note: Note) -> bool {
+    match move note {
+        .Message { gen, body } => {
+            if gen != c.gen { return false }
+            let events = events_from(body)
+            let changed = !events.is_empty()
+            for e in move events { c.apply(move e) }
+            changed
+        }
+        .Down { gen, why } => {
+            if gen != c.gen { return false }
+            c.running = false
+            c.busy = false
+            c.asks.clear()
+            if !why.is_empty() { c.add(.Notice, why.clone()) }
+            true
+        }
+    }
+}
+
+pub fn Chat.apply(mut c: Chat, move event: Event) {
+    match move event {
+        .TextStart => {
+            c.replied = true
+            c.add(.Claude, "")
+        }
+        .Text { delta } => {
+            let n = c.entries.len()
+            if n == 0 || c.entries[n - 1].who != .Claude { c.add(.Claude, "") }
+            let last = c.entries.len() - 1
+            c.entries[last].text.push(delta)
+        }
+        .Tool { name, detail, change } => {
+            // A plan is something to read, not a one-line tool call.
+            if name == "ExitPlanMode" {
+                c.add(.Claude, detail.clone())
+                return
+            }
+            // The questions themselves appear in the card and the answer below it.
+            if name == "AskUserQuestion" { return }
+            let shown = short_path(detail, c.root)
+            c.add(.Tool, "$name  $shown")
+            if !change.old.is_empty() { c.add(.Removed, preview(change.old, "-")) }
+            if !change.new.is_empty() { c.add(.Added, preview(change.new, "+")) }
+        }
+        .ToolError { text } => c.add(.Notice, preview(text, " "))
+        .Permission { request_id, tool, detail, input, change } => c.asks.push(Ask {
+            questions: if tool == "AskUserQuestion" { questions_of(std.json.Value.parse(input.clone()) ?? .Null) } else { [] }
+            request_id: request_id.clone(), tool: tool.clone(), detail: short_path(detail, c.root), input: input.clone()
+            change: Change { path: change.path.clone(), old: change.old.clone(), new: change.new.clone(), replace_all: change.replace_all, whole: change.whole }
+        })
+        .Unsupported { request_id } => c.say(unsupported_line(request_id))
+        .Session { id } => c.session = id.clone()
+        .Ready { models, commands } => {
+            c.models = models.clone()
+            c.commands = commands.clone()
+        }
+        .Mode { mode } => c.mode = mode.clone()
+        .Refused { why } => c.add(.Notice, why.clone())
+        .TurnDone { error, text } => {
+            // Some slash commands answer only in the result.
+            if c.busy && !c.replied && error.is_empty() && !text.is_empty() { c.add(.Claude, text.clone()) }
+            c.busy = false
+            c.asks.clear()
+            if !error.is_empty() { c.add(.Notice, "The turn ended: $error") }
+        }
+    }
+}
