@@ -7,9 +7,10 @@ pub enum Event {
     /// A new block of reply text begins.
     TextStart
     Text { delta: str }
-    Tool { name: str, detail: str, change: Change }
+    Tool { id: str, name: str, detail: str, about: str, change: Change }
     /// A tool reported failure.
-    ToolError { text: str }
+    ToolOutput { id: str, text: str, failed: bool }
+    Thinking
     /// The CLI is waiting for a yes or no before running a tool. `input` is echoed back on yes.
     Permission { request_id: str, tool: str, detail: str, input: str, change: Change }
     /// A request this panel does not implement. It still needs an answer or the CLI waits.
@@ -102,6 +103,7 @@ pub fn events_from(v: std.json.Value) -> Vec<Event> {
             if what == "content_block_start" {
                 if event.get_view("content_block") is .Some(block) {
                     if text_of(block, "type") == "text" { out.push(.TextStart) }
+                    if text_of(block, "type") == "thinking" { out.push(.Thinking) }
                 }
             } else if what == "content_block_delta" {
                 if event.get_view("delta") is .Some(delta) {
@@ -119,7 +121,8 @@ pub fn events_from(v: std.json.Value) -> Vec<Event> {
                     let name = text_of(block, "name")
                     let detail = if block.get_view("input") is .Some(input) { tool_detail(name, input) } else { "" }
                     let change = if block.get_view("input") is .Some(input) { change_of(name, input) } else { Change {} }
-                    out.push(.Tool { name, detail, change })
+                    let about = if block.get_view("input") is .Some(input) { text_of(input, "description") } else { "" }
+                    out.push(.Tool { id: text_of(block, "id"), name, detail, about, change })
                 }
             }
         }
@@ -130,7 +133,7 @@ pub fn events_from(v: std.json.Value) -> Vec<Event> {
                     let .Some(block) = content.at_view(i) else { continue }
                     if text_of(block, "type") != "tool_result" { continue }
                     let failed = if block.get_view("is_error") is .Some(flag) { flag.as_bool() ?? false } else { false }
-                    if failed { out.push(.ToolError { text: text_of(block, "content") }) }
+                    out.push(.ToolOutput { id: text_of(block, "tool_use_id"), text: result_text(block), failed })
                 }
             }
         }
@@ -188,4 +191,16 @@ priv fn ready(body: std.json.Value) -> Event {
         }
     }
     .Ready { models, commands }
+}
+
+/// A tool result's words: a plain string, or a list of text blocks.
+pub fn result_text(block: std.json.Value) -> str {
+    let .Some(content) = block.get_view("content") else { return "" }
+    let text = content.as_str() ?? ""
+    if text.is_empty() {
+        for i in 0..content.len() {
+            if content.at_view(i) is .Some(part) { text.push(text_of(part, "text")) }
+        }
+    }
+    text
 }

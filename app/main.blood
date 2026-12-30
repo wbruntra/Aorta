@@ -1150,6 +1150,13 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         s.perf_add(PERF_LSP_POLL, pt_lsp)
         if lsp_changed { r.invalidate(ui.app.MAIN) }
         if s.claude_poll(claude_link) { r.invalidate(ui.app.MAIN) }
+        // A web link clicked in the Claude panel; the Markdown parser allows only safe schemes.
+        if !s.claude.open_url.is_empty() {
+            let url = std.mem.take(mut s.claude.open_url)
+            if url.starts_with("http:") || url.starts_with("https:") || url.starts_with("mailto:") {
+                let _ = try { ui.desktop.open_url(url.clone())? } catch { _ => s.say("The link could not be opened.", true) }
+            }
+        }
         let wait_ms = turn.wait_ms
         if auto_update && update_due_ms != 0u64 && now / 1_000_000u64 >= update_due_ms {
             auto_update = false

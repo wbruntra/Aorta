@@ -4,6 +4,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
     deps: [
+        Dep { name: "aorta.preview" }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.app", allow_ffi: true }
     ]

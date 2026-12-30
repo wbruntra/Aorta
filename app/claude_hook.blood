@@ -6,7 +6,7 @@ pub fn claude_look(pal: aorta.themes.Palette) -> aorta.claude.Look {
     aorta.claude.Look {
         side: col(pal.side), bg: col(pal.bg), raised: col(pal.raised), hover: col(pal.hover)
         edge: col(pal.edge), text: col(pal.text), muted: col(pal.muted), accent: col(pal.accent)
-        error: col(pal.error), added: ui.Color.from_rgb(0x4EC07A, 1.0)
+        error: col(pal.error), added: ui.Color.from_rgb(0x4EC07A, 1.0), icons: aorta.icons.FACE_CODICON
     }
 }
 
@@ -120,6 +120,7 @@ pub fn App.claude_poll(mut s: App, link: aorta.claude.Link) -> bool needs { std.
     }
     if s.claude_sync_diff() { changed = true }
     if s.claude_link_entries() { changed = true }
+    if s.claude.format() { changed = true }
     // The chip follows the caret. It is only worked out while the panel is showing.
     if s.side && s.side_view is .Claude {
         if !s.claude.running {

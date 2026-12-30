@@ -167,3 +167,55 @@ test "a mode picked before the process starts is passed to it" {
     c.warm("/tmp/w", true)
     assert c.outbox.len() == 2
 }
+
+test "markdown becomes headings, list items, code and styled text" {
+    let paras = flatten("## Title\n\nSome **bold** and `code`.\n\n- one\n- two\n  1. deep\n\n```py\nx = 1\n```\n> said")
+    assert paras[0].kind == .Heading && paras[0].level == 2u8
+    assert paras[1].spans.len() == 5 && paras[1].spans[1].face == .Strong && paras[1].spans[3].face == .Code
+    assert paras[2].marker == "•" && paras[2].indent == 1 && paras[3].marker == "•" && !paras[3].gap
+    assert paras[4].marker == "1." && paras[4].indent == 2
+    assert paras[5].kind == .Code && paras[5].code[0] == "x = 1"
+    assert paras[6].quote
+}
+
+test "a table is read with its alignments, and pipes in code stay text" {
+    let paras = flatten("Before\n\n| Name | Count |\n|:-----|------:|\n| `a|b` | **2** |\n| c \\| d |\n\nAfter")
+    assert paras.len() == 3 && paras[1].kind == .Table
+    assert paras[1].rows.len() == 3 && paras[1].aligns[1] == .Right
+    assert paras[1].rows[1].cells[0].spans[0].text == "a|b" && paras[1].rows[1].cells[1].spans[0].face == .Strong
+    assert paras[1].rows[2].cells[0].spans[0].text == "c | d" && paras[1].rows[2].cells[1].spans.is_empty()
+}
+
+test "a table inside a code fence stays code" {
+    let paras = flatten("```\n| a |\n|---|\n```")
+    assert paras.len() == 1 && paras[0].kind == .Code && paras[0].code.len() == 2
+}
+
+test "narrow columns keep their width and wide ones share the rest" {
+    let fits = column_widths([50.0, 60.0], 300.0)
+    assert fits[0] == 50.0 && fits[1] == 60.0
+    let tight = column_widths([50.0, 500.0, 500.0], 328.0)
+    assert tight[0] == 50.0 && tight[1] == 125.0 && tight[2] == 125.0
+    assert column_widths([50.0, 50.0, 50.0, 50.0, 50.0, 50.0], 200.0).is_empty()
+}
+
+test "a link whose words hide its address shows the address" {
+    let paras = flatten("[docs](https://example.com/x)")
+    assert paras[0].spans.len() == 2 && paras[0].spans[1].text == " (https://example.com/x)"
+}
+
+test "a file name is not found inside a longer one" {
+    assert mentions("see greet.py now", "greet.py") && mentions("a/greet.py", "greet.py")
+    assert !mentions("test_greet.py", "greet.py")
+    assert mentions("test_greet.py and greet.py", "greet.py")
+}
+
+test "a command and its output sit together" {
+    let c = chat_with("run it")
+    c.apply(.Tool { id: "t1", name: "Bash", detail: "ls", about: "List files", change: Change {} })
+    c.apply(.Tool { id: "t2", name: "Bash", detail: "pwd", about: "Where", change: Change {} })
+    c.apply(.ToolOutput { id: "t1", text: "a\nb", failed: false })
+    let n = c.entries.len()
+    assert c.entries[n - 4].who == .Input && c.entries[n - 3].who == .Output && c.entries[n - 3].text == "a\nb"
+    assert c.entries[n - 1].text == "pwd"
+}

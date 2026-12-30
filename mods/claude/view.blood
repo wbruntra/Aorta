@@ -13,102 +13,20 @@ pub struct Look {
     pub accent: ui.Color
     pub error: ui.Color
     pub added: ui.Color
+    /// The icon font's face.
+    pub icons: u8
 }
 
 priv const HEAD_H: f32 = 35.0
 priv const LINE_H: f32 = 19.0
 priv const PAD: f32 = 12.0
 priv const INPUT_H: f32 = 30.0
+priv const TOOL_H: f32 = 30.0
+priv const RAIL_W: f32 = 18.0
+priv const LABEL_W: f32 = 36.0
 priv const BAR_H: f32 = 44.0
 priv const ASK_LINES: u64 = 12
 priv const CHIP_H: f32 = 22.0
-priv const FOOT_H: f32 = 24.0
-
-priv struct Line {
-    text: str
-    who: Who
-    /// Entry this line belongs to, for its file link.
-    entry: u64 = 0
-    /// Inside a fenced code block.
-    code: bool = false
-}
-
-/// Greedy word wrap by measured width. A word wider than the line is cut between characters.
-priv fn wrap<M>(mut v: ui.View<M>, text: str, font: ui.Font, width: f32, who: Who, mut out: Vec<Line>) {
-    let space = v.measure_text(" ", font)
-    let fenced = false
-    for source in text.lines() {
-        // Only replies are Markdown: the fences are hidden and what they hold is set as code.
-        if who == .Claude && source.trim().starts_with("```") {
-            fenced = !fenced
-            continue
-        }
-        if fenced {
-            // Code keeps its spacing and is cut, not reflowed, where it is too long.
-            let mono = ui.Font.sized(12.0, ui.FACE_MONO)
-            let rest = source.clone()
-            while true {
-                let cut = rest.len()
-                while cut > 1 && v.measure_text(rest[0..cut].clone(), mono) > width {
-                    cut = rest.floor_char_boundary(cut - 1)
-                }
-                out.push(Line { text: rest[0..cut].clone(), who, code: true })
-                if cut >= rest.len() { break }
-                rest = rest[cut..rest.len()].clone()
-            }
-            continue
-        }
-        let raw = if who == .Claude { plain_markdown(source.clone()) } else { source.clone() }
-        let line = ""
-        let used: f32 = 0.0
-        let first = true
-        for word in std.text.split_views(raw, " ") {
-            let w = v.measure_text(word.to_owned(), font)
-            if !first && used + space + w > width {
-                out.push(Line { text: line.clone(), who })
-                line = ""
-                used = 0.0
-                first = true
-            }
-            if !first {
-                line.push(" ")
-                used += space
-            }
-            if w <= width {
-                line.push(word)
-                used += w
-            } else {
-                let at: u64 = 0
-                while at < word.len() {
-                    let next = at + 1
-                    while next < word.len() && word.floor_char_boundary(next) != next { next += 1 }
-                    let piece = word[at..next].clone()
-                    at = next
-                    let cw = v.measure_text(piece.clone(), font)
-                    if used + cw > width && !line.is_empty() {
-                        out.push(Line { text: line.clone(), who })
-                        line = ""
-                        used = 0.0
-                    }
-                    line.push(piece)
-                    used += cw
-                }
-            }
-            first = false
-        }
-        out.push(Line { text: line.clone(), who })
-    }
-}
-
-/// Drop the Markdown marks that only add noise as plain text.
-priv fn plain_markdown(line: str) -> str {
-    let at: u64 = 0
-    while at < line.len() && line.byte(at) == 35u8 { at += 1 }
-    let body = if at > 0 && at < line.len() && line.byte(at) == 32u8 { line[at + 1..line.len()].clone() } else { line.clone() }
-    let out = ""
-    for piece in std.text.split_views(body, "**") { out.push(piece) }
-    out
-}
 
 priv fn style<M>(mut v: ui.View<M>, color: ui.Color, pt: f32, face: u8) -> ui.StyleId {
     v.style(ui.Style { color: .Some(color), font: ui.Font.sized(pt, face) })
@@ -122,15 +40,140 @@ priv fn button<M>(mut v: ui.View<M>, look: Look, key: str, label: str, fill: ui.
     v.button_box(key, label, .Hug, .Fixed(26.0), st, move msg)
 }
 
+priv fn icon_button<M>(mut v: ui.View<M>, look: Look, key: str, code: u32, fill: ui.Color, tint: ui.Color, move msg: M) {
+    let st = v.style(ui.Style {
+        bg: .Some(fill), hover_bg: .Some(look.hover), color: .Some(tint), radius: 4.0
+        pad: ui.Insets.zero(), font: ui.Font.aligned(15.0, look.icons, .Center)
+    })
+    v.button_box(key, std.text.from_scalar(code), .Fixed(26.0), .Fixed(26.0), st, move msg)
+}
+
+priv fn block<M>(mut v: ui.View<M>, key: str, w: f32, h: f32, fill: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(fill) })
+    v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+}
+
+/// The timeline beside replies and tool calls: a line that joins their dots.
+priv fn draw_rail<M>(mut v: ui.View<M>, look: Look, line: Line) {
+    v.col("claude-rail", ui.Box { w: .Fixed(RAIL_W), h: .Fixed(LINE_H) }) { mut v =>
+        let top: f32 = if line.dot { 7.0 } else { LINE_H }
+        let upper = if line.above { look.edge } else { ui.Color.clear() }
+        v.row("claude-rail-top", ui.Box { w: .Fill, h: .Fixed(top) }) { mut v =>
+            block(mut v, "gap", 5.0, top, ui.Color.clear())
+            block(mut v, "line", 1.0, top, upper)
+        }
+        if line.dot {
+            v.row("claude-rail-dot", ui.Box { w: .Fill, h: .Fixed(5.0) }) { mut v =>
+                block(mut v, "gap", 3.0, 5.0, ui.Color.clear())
+                let st = v.style(ui.Style { bg: .Some(if line.who == .Notice { look.error } else { look.muted }), radius: 2.5 })
+                v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: st })
+            }
+            v.row("claude-rail-low", ui.Box { w: .Fill, h: .Fixed(LINE_H - 12.0) }) { mut v =>
+                block(mut v, "gap", 5.0, LINE_H - 12.0, ui.Color.clear())
+                block(mut v, "line", 1.0, LINE_H - 12.0, if line.below { look.edge } else { ui.Color.clear() })
+            }
+        }
+    }
+}
+
+/// Part of a box between its strokes: the side borders, and the fill if there is one.
+priv fn draw_sides<M>(mut v: ui.View<M>, look: Look, key: str, width: f32, h: f32, fill: ui.Color, open: bool) {
+    v.row(key, ui.Box { w: .Fixed(width), h: .Fixed(h) }) { mut v =>
+        block(mut v, "left", 1.0, h, if open { ui.Color.clear() } else { look.edge })
+        block(mut v, "fill", width - 2.0, h, fill)
+        block(mut v, "right", 1.0, h, if open { ui.Color.clear() } else { look.edge })
+    }
+}
+
+/// The top, bottom or divider row of a box.
+priv fn draw_edge<M>(mut v: ui.View<M>, look: Look, line: Line, width: f32) {
+    let fill = if line.boxed == 1u8 { look.raised } else { look.bg }
+    let above: f32 = if line.edge == 1u8 { LINE_H - 6.0 } else if line.edge == 2u8 { 5.0 } else { 9.0 }
+    v.col("claude-edge", ui.Box { w: .Fixed(width), h: .Fixed(LINE_H) }) { mut v =>
+        let outside = line.edge == 1u8
+        draw_sides(mut v, look, "over", width, above, if outside { ui.Color.clear() } else { fill }, outside)
+        block(mut v, "stroke", width, 1.0, look.edge)
+        let after = line.edge == 2u8
+        draw_sides(mut v, look, "under", width, LINE_H - above - 1.0, if after { ui.Color.clear() } else { fill }, after)
+    }
+}
+
+priv fn draw_line<M>(mut v: ui.View<M>, c: Chat, look: Look, line: Line, k: u64, width: f32, send: fn(move Act) -> M) {
+    let who = line.who
+    let color = match who {
+        .You => look.text
+        .Claude => look.text
+        .Tool => look.muted
+        .Notice => look.error
+        .Added => look.added
+        .Removed => look.error
+        .Thinking => look.muted
+        .Context => look.muted
+        .Input => look.text
+        .Output => look.muted
+    }
+    let fill = if line.boxed == 1u8 { look.raised } else if line.boxed == 2u8 || line.code { look.bg } else { ui.Color.clear() }
+    // A line is clickable when it shows the linked file's name; a tool line that names a file
+    // links all of its wrapped rows.
+    let n = line.entry
+    let linked = n < c.entries.len() && !c.entries[n].link.is_empty() && !line.segs.is_empty()
+        && (who == .Tool || mentions(line_text(line), c.entries[n].link))
+    let outer = v.open_row_at("claude-line", k, ui.Box { w: .Fill, h: .Fixed(LINE_H) })
+    if line.rail { draw_rail(mut v, look, line) }
+    let span = width - (if line.rail { RAIL_W } else { 0.0 })
+    if line.edge != 0u8 {
+        draw_edge(mut v, look, line, span)
+        v.end(move outer)
+        return
+    }
+    if line.boxed != 0u8 { block(mut v, "claude-left", 1.0, LINE_H, look.edge) }
+    let row_st = v.style(ui.Style { bg: .Some(fill), pad: ui.Insets.xy(if line.boxed != 0u8 { 8.0 } else { 0.0 }, 0.0) })
+    let inner: f32 = if line.boxed != 0u8 { span - 2.0 } else { span }
+    let row = v.open_row("claude-body", ui.Box { w: .Fixed(inner), h: .Fixed(LINE_H), style: row_st })
+    if linked { v.on_click(send(.Open { path: c.entries[n].link.clone(), line: c.entries[n].link_line })) }
+    let at: f32 = 0.0
+    if line.quote {
+        let bar = v.style(ui.Style { bg: .Some(look.edge) })
+        v.rect("claude-quote", ui.Box { w: .Fixed(3.0), h: .Fill, style: bar })
+        at = 3.0
+    }
+    if line.rule {
+        let rule = v.style(ui.Style { bg: .Some(look.edge) })
+        v.rect("claude-rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule })
+    }
+    for i in 0..line.segs.len() {
+        let x = line.segs[i].x
+        if x > at + 0.25 {
+            let gap = v.open_col_at("claude-gap", i, ui.Box { w: .Fixed(x - at), h: .Fixed(LINE_H) })
+            v.end(move gap)
+            at = x
+        }
+        let face = line.segs[i].face
+        let shade = if !line.segs[i].url.is_empty() || (linked && (who == .Tool || mentions(line.segs[i].text, c.entries[n].link))) {
+            look.accent
+        } else if line.quote { look.muted } else { color }
+        let back = if face == .Code && !line.code { look.raised } else { ui.Color.clear() }
+        let st = v.style(ui.Style { color: .Some(shade), bg: .Some(back), font: font_of(face, line.segs[i].pt), radius: 3.0 })
+        let cell = v.open_col_at("claude-seg", i, ui.Box { w: .Fixed(line.segs[i].w), h: .Fixed(LINE_H) })
+        v.text_box("claude-text", line.segs[i].text, .Fill, .Fixed(LINE_H), st)
+        if !line.segs[i].url.is_empty() { v.on_click(send(.Url { url: line.segs[i].url.clone() })) }
+        v.end(move cell)
+        at += line.segs[i].w
+    }
+    v.end(move row)
+    if line.boxed != 0u8 { block(mut v, "claude-right", 1.0, LINE_H, look.edge) }
+    v.end(move outer)
+}
+
 pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32, send: fn(move Act) -> M) {
     let root_st = v.style(ui.Style { bg: .Some(look.side), clip_children: true })
     v.col("claude-side", ui.Box { w: .Fixed(width), h: .Fixed(height), style: root_st }) { mut v =>
         let bar = v.style(ui.Style { pad: ui.Insets { left: PAD, top: 0.0, right: 8.0, bottom: 0.0 } })
         v.row("claude-head", ui.Box { w: .Fill, h: .Fixed(HEAD_H), align: .Center, gap: 6.0, style: bar }) { mut v =>
             let title = style(mut v, look.text, 13.0, ui.FACE_SEMIBOLD)
-            v.text_box("claude-title", "Claude", .Fill, .Fixed(22.0), title)
-            button(mut v, look, "claude-history", "History", look.side, send(.ToggleMenu { menu: .History }))
-            button(mut v, look, "claude-new", "New chat", look.side, send(.NewChat))
+            v.text_box("claude-title", conversation_title(c), .Fill, .Fixed(22.0), title)
+            icon_button(mut v, look, "claude-history", 60034u32, look.side, look.text, send(.ToggleMenu { menu: .History }))
+            icon_button(mut v, look, "claude-new", 60000u32, look.side, look.text, send(.NewChat))
         }
 
         let text_w = std.num.max(width - PAD * 2.0, 60.0)
@@ -140,11 +183,13 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
         let question = !c.asks.is_empty() && c.answers.len() < c.asks[0].questions.len()
         let options: Vec<str> = []
         if question {
-            wrap(mut v, c.asks[0].questions[c.answers.len()].text, font, text_w, .Tool, mut ask)
+            for l in move layout_plain(mut v, c.asks[0].questions[c.answers.len()].text, text_w) { ask.push(move l) }
             options = c.asks[0].questions[c.answers.len()].options.clone()
         } else if !c.asks.is_empty() {
-            wrap(mut v, c.asks[0].detail, font, text_w, .Tool, mut ask)
-            if !c.diff_note.is_empty() { wrap(mut v, c.diff_note, font, text_w, .Tool, mut ask) }
+            for l in move layout_plain(mut v, c.asks[0].detail, text_w) { ask.push(move l) }
+            if !c.diff_note.is_empty() {
+                for l in move layout_plain(mut v, c.diff_note, text_w) { ask.push(move l) }
+            }
         }
         let ask_shown = std.num.min(ask.len(), ASK_LINES)
         let ask_more = ask.len() > ask_shown
@@ -153,18 +198,7 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
             (ask_shown + (if ask_more { 2 } else { 1 })).to_f32() * LINE_H + below
         }
 
-        let lines: Vec<Line> = []
-        for n in 0..c.entries.len() {
-            let who = c.entries[n].who
-            if !lines.is_empty() { lines.push(Line { text: "", who, entry: n }) }
-            let from = lines.len()
-            wrap(mut v, c.entries[n].text, font, text_w - 12.0, who, mut lines)
-            for i in from..lines.len() { lines[i].entry = n }
-        }
-        if c.busy && c.asks.is_empty() {
-            lines.push(Line { text: "", who: .Notice })
-            lines.push(Line { text: "Working…", who: .Tool })
-        }
+        let lines = transcript(mut v, c, look, text_w)
 
         let chip_h: f32 = if c.context.path.is_empty() { 0.0 } else { CHIP_H }
         let menu: Vec<Choice> = []
@@ -177,46 +211,27 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
         }
         let menu_h = if c.menu == .Closed { 0.0 } else { std.num.max(menu.len(), 1).to_f32() * LINE_H }
         let pick_h = c.matches.len().to_f32() * LINE_H
-        let list_h = std.num.max(height - HEAD_H - ask_h - pick_h - menu_h - chip_h - BAR_H - FOOT_H - 6.0, 0.0)
+        let composer_h = INPUT_H + TOOL_H + chip_h + 8.0
+        let list_h = std.num.max(height - HEAD_H - ask_h - pick_h - menu_h - composer_h - 16.0, 0.0)
         let most = std.num.max(lines.len().to_f32() * LINE_H - list_h, 0.0)
         let top = std.num.max(most - c.back, 0.0)
         let first = (top / LINE_H).to_u64()
         let list_st = v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(PAD, 0.0) })
         let list = v.open_col("claude-list", ui.Box { w: .Fill, h: .Fixed(list_h), style: list_st })
+        let k = first
+        while k < lines.len() && (k - first).to_f32() * LINE_H < list_h {
+            draw_line(mut v, c, look, lines[k], k, text_w, send)
+            k += 1
+        }
+        v.end(move list)
         v.on_input { move event => match event.kind {
             .Wheel { dy, precise, .. } => {
-                let d = if precise { dy } else { dy * LINE_H * 3.0 }
+                // Some hosts report a wheel notch in points, others in lines.
+                let d = if precise { dy } else if dy >= 8.0 || dy <= -8.0 { dy * 2.5 } else { dy * LINE_H * 3.0 }
                 .Send(send(.Scroll { delta: d, max: most }))
             }
             _ => .Pass
         } }
-        let k = first
-        while k < lines.len() && (k - first).to_f32() * LINE_H < list_h {
-            let who = lines[k].who
-            let color = match who {
-                .You => look.text
-                .Claude => look.text
-                .Tool => look.muted
-                .Notice => look.error
-                .Added => look.added
-                .Removed => look.error
-            }
-            let code = lines[k].code
-            let fill = if code { look.bg } else if who == .You && !lines[k].text.is_empty() { look.raised } else { ui.Color.clear() }
-            // A line is clickable when it shows the linked file's name; a tool line that names a
-            // file links all of its wrapped rows.
-            let n = lines[k].entry
-            let linked = n < c.entries.len() && !c.entries[n].link.is_empty() && !lines[k].text.is_empty()
-                && (who == .Tool || lines[k].text.contains(c.entries[n].link))
-            let shade = if linked { look.accent } else { color }
-            let line_st = v.style(ui.Style { color: .Some(shade), bg: .Some(fill), font: if code { ui.Font.sized(12.0, ui.FACE_MONO) } else { font }, pad: ui.Insets.xy(6.0, 0.0) })
-            let row = v.open_col_at("claude-line", k, ui.Box { w: .Fill, h: .Fixed(LINE_H) })
-            if linked { v.on_click(send(.Open { path: c.entries[n].link.clone(), line: c.entries[n].link_line })) }
-            v.text_box("claude-text", lines[k].text, .Fill, .Fixed(LINE_H), line_st)
-            v.end(move row)
-            k += 1
-        }
-        v.end(move list)
 
         if !c.asks.is_empty() {
             let card = v.style(ui.Style { bg: .Some(look.raised), pad: ui.Insets.xy(PAD, 0.0) })
@@ -227,7 +242,7 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
                 let body = style(mut v, look.text, 13.0, ui.FACE_REGULAR)
                 for i in 0..ask_shown {
                     let row = v.open_col_at("claude-ask-line", i, ui.Box { w: .Fill, h: .Fixed(LINE_H) })
-                    v.text_box("claude-ask-text", ask[i].text, .Fill, .Fixed(LINE_H), body)
+                    v.text_box("claude-ask-text", line_text(ask[i]), .Fill, .Fixed(LINE_H), body)
                     v.end(move row)
                 }
                 if ask_more {
@@ -281,37 +296,142 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
             v.button_box("claude-pick-path", c.matches[i], .Fill, .Fixed(LINE_H), st, send(.Mention { path: c.matches[i].clone() }))
             v.end(move row)
         }
-        if chip_h > 0.0 {
-            let st = v.style(ui.Style {
-                color: .Some(if c.skip_context { look.muted } else { look.accent }), bg: .Some(ui.Color.clear())
-                hover_bg: .Some(look.hover), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(PAD, 0.0)
-            })
-            let label = context_label(c.context)
-            let text = if c.skip_context { "Not sending $label (click to include)" } else { "Sending $label (click to leave out)" }
-            v.button_box("claude-chip", text, .Fill, .Fixed(CHIP_H), st, send(.ToggleContext))
-        }
-
-        let input_pad = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
-        v.row("claude-bar", ui.Box { w: .Fill, h: .Fixed(BAR_H), align: .Center, gap: 6.0, style: input_pad }) { mut v =>
-            let field_st = v.style(ui.Style {
-                bg: .Some(look.bg), border: .Some(look.edge), border_w: 1.0, radius: 4.0
-                color: .Some(look.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(8.0, 0.0)
-            })
-            let spec = ui.FieldSpec { w: .Fill, h: .Fixed(INPUT_H), style: field_st }
-            v.field("claude-input", "Message Claude", c.draft, spec, |move text| send(.Draft { text }))
-            v.on_key(.Enter, ui.Mods {}, send(.Submit))
-            if !c.matches.is_empty() { v.on_key(.Tab, ui.Mods {}, send(.Mention { path: c.matches[0].clone() })) }
-            if c.busy {
-                button(mut v, look, "claude-stop", "Stop", look.raised, send(.Interrupt))
-            } else {
-                button(mut v, look, "claude-send", "Send", look.accent, send(.Submit))
+        let around = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0) })
+        v.col("claude-around", ui.Box { w: .Fill, h: .Fixed(composer_h + 16.0), style: around }) { mut v =>
+            let frame = v.style(ui.Style { bg: .Some(look.bg), border: .Some(look.accent), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(4.0, 4.0) })
+            v.col("claude-composer", ui.Box { w: .Fill, h: .Fixed(composer_h), style: frame }) { mut v =>
+                if chip_h > 0.0 {
+                    let st = v.style(ui.Style {
+                        color: .Some(if c.skip_context { look.muted } else { look.accent }), bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(look.hover), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(6.0, 0.0)
+                    })
+                    let label = context_label(c.context)
+                    let text = if c.skip_context { "$label (not sent)" } else { label }
+                    v.button_box("claude-chip", text, .Fill, .Fixed(CHIP_H), st, send(.ToggleContext))
+                }
+                let field_st = v.style(ui.Style {
+                    bg: .Some(look.bg), color: .Some(look.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(6.0, 0.0)
+                })
+                let spec = ui.FieldSpec { w: .Fill, h: .Fixed(INPUT_H), style: field_st }
+                v.field("claude-input", "Message Claude", c.draft, spec, |move text| send(.Draft { text }))
+                v.on_key(.Enter, ui.Mods {}, send(.Submit))
+                if !c.matches.is_empty() { v.on_key(.Tab, ui.Mods {}, send(.Mention { path: c.matches[0].clone() })) }
+                v.row("claude-tools", ui.Box { w: .Fill, h: .Fixed(TOOL_H), align: .Center, gap: 2.0 }) { mut v =>
+                    button(mut v, look, "claude-at", "+", look.bg, send(.Draft { text: with_at(c.draft) }))
+                    button(mut v, look, "claude-slash", "/", look.bg, send(.Draft { text: if c.draft.is_empty() { "/" } else { c.draft.clone() } }))
+                    let model = if c.picked_model.is_empty() { "Model" } else { label_of(c.models, c.picked_model) }
+                    button(mut v, look, "claude-model", model, look.raised, send(.ToggleMenu { menu: .Model }))
+                    v.spacer("claude-space", .Fill, .Fixed(1.0))
+                    let shown = if !c.mode.is_empty() { c.mode.clone() } else if !c.picked_mode.is_empty() { c.picked_mode.clone() } else { "default" }
+                    button(mut v, look, "claude-mode", label_of(modes(), shown), look.bg, send(.ToggleMenu { menu: .Mode }))
+                    if c.busy {
+                        icon_button(mut v, look, "claude-stop", 60119u32, look.raised, look.text, send(.Interrupt))
+                    } else {
+                        icon_button(mut v, look, "claude-send", 60065u32, look.accent, look.bg, send(.Submit))
+                    }
+                }
             }
         }
-        v.row("claude-foot", ui.Box { w: .Fill, h: .Fixed(FOOT_H), align: .Center, gap: 6.0, style: input_pad }) { mut v =>
-            let shown = if !c.mode.is_empty() { c.mode.clone() } else if !c.picked_mode.is_empty() { c.picked_mode.clone() } else { "default" }
-            button(mut v, look, "claude-mode", label_of(modes(), shown), look.side, send(.ToggleMenu { menu: .Mode }))
-            let model = if c.picked_model.is_empty() { "Model" } else { label_of(c.models, c.picked_model) }
-            button(mut v, look, "claude-model", model, look.side, send(.ToggleMenu { menu: .Model }))
-        }
     }
+}
+
+priv fn with_at(draft: str) -> str {
+    if draft.is_empty() || draft.ends_with(" ") { "$draft@" } else { "$draft @" }
+}
+
+/// The first thing asked names the conversation.
+priv fn conversation_title(c: Chat) -> str {
+    for i in 0..c.entries.len() {
+        if c.entries[i].who != .You { continue }
+        let text = c.entries[i].text.clone()
+        let end = text.find("\n") ?? text.len()
+        if end <= 30 { return text[0..end].clone() }
+        let cut = text.floor_char_boundary(30)
+        return "${text[0..cut]}…"
+    }
+    "Claude"
+}
+
+priv fn on_rail(who: Who) -> bool { who != .You && who != .Context }
+
+/// The whole conversation as rows of equal height.
+priv fn transcript<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32) -> Vec<Line> {
+    let blocks: Vec<Vec<Line>> = []
+    let whos: Vec<Who> = []
+    let ids: Vec<u64> = []
+    for n in 0..c.entries.len() {
+        let who = c.entries[n].who
+        let room = width - (if on_rail(who) { RAIL_W } else { 0.0 })
+        let made: Vec<Line> = []
+        if who == .Claude && c.entries[n].parsed > 0 {
+            made = layout_reply(mut v, c.entries[n].paras, room)
+        } else if who == .You {
+            made = layout_plain(mut v, c.entries[n].text, room - 18.0)
+        } else if who == .Input || who == .Output {
+            for l in move layout_plain(mut v, c.entries[n].text, room - 18.0 - LABEL_W) {
+                let segs: Vec<Seg> = []
+                if made.is_empty() {
+                    let label = if who == .Input { "IN" } else { "OUT" }
+                    segs.push(Seg { text: label, w: measure(mut v, label, .Code, 11.0), face: .Code, pt: 11.0 })
+                }
+                for s in l.segs { segs.push(Seg { text: s.text.clone(), x: LABEL_W + s.x, w: s.w, face: s.face, pt: s.pt }) }
+                made.push(Line { segs: move segs })
+            }
+        } else if who == .Tool {
+            // The tool's name stands out from what it was given.
+            let text = c.entries[n].text.clone()
+            let at = text.find("  ") ?? text.len()
+            let spans: Vec<Span> = [Span { text: text[0..at].clone(), face: .Strong }]
+            if at < text.len() { spans.push(Span { text: " ${text[at + 2..text.len()]}" }) }
+            for segs in wrap_spans(mut v, spans, 13.0, room) { made.push(Line { segs: segs.clone() }) }
+        } else {
+            made = layout_plain(mut v, c.entries[n].text, room)
+        }
+        if made.is_empty() { continue }
+        blocks.push(move made)
+        whos.push(who)
+        ids.push(n)
+    }
+    if c.busy && c.asks.is_empty() {
+        let word = measure(mut v, "Working…", .Plain, 13.0)
+        blocks.push([Line { segs: [Seg { text: "Working…", w: word }] }])
+        whos.push(.Thinking)
+        ids.push(c.entries.len())
+    }
+
+    let lines: Vec<Line> = []
+    let count = blocks.len()
+    for b in 0..count {
+        let who = whos[b]
+        let rail = on_rail(who)
+        let joined_above = rail && b > 0 && on_rail(whos[b - 1])
+        let joined_below = rail && b + 1 < count && on_rail(whos[b + 1])
+        let boxed: u8 = if who == .You { 1u8 } else if who == .Input || who == .Output { 2u8 } else { 0u8 }
+        let continues = who == .Output && b > 0 && whos[b - 1] == .Input
+        let held = who == .Input && b + 1 < count && whos[b + 1] == .Output
+        let n = ids[b]
+        if continues {
+            lines.push(Line { who, entry: n, boxed, edge: 3u8, rail, above: true })
+            lines[lines.len() - 1].above = joined_below
+        } else {
+            // A box's own top row spaces it; so does the line under a message's attachment.
+            if boxed != 1u8 && who != .Context && !lines.is_empty() {
+                lines.push(Line { who, entry: n, rail, above: joined_above })
+            }
+            if boxed != 0u8 { lines.push(Line { who, entry: n, boxed, edge: 1u8, rail, above: joined_above }) }
+        }
+        let dotted = rail && boxed == 0u8 && who != .Added && who != .Removed
+        for i in 0..blocks[b].len() {
+            let source = blocks[b][i]
+            let segs: Vec<Seg> = []
+            for s in source.segs { segs.push(Seg { text: s.text.clone(), x: s.x, w: s.w, face: s.face, pt: s.pt, url: s.url.clone() }) }
+            let dot = dotted && i == 0
+            lines.push(Line {
+                segs: move segs, who, entry: n, code: source.code, quote: source.quote, rule: source.rule, boxed, rail, dot
+                above: if dot { joined_above } else { joined_below }, below: joined_below
+            })
+        }
+        if boxed != 0u8 && !held { lines.push(Line { who, entry: n, boxed, edge: 2u8, rail, above: joined_below }) }
+    }
+    lines
 }

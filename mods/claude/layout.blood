@@ -1,0 +1,344 @@
+/// Turns transcript entries into fixed-height lines of positioned text, so the view can draw
+/// only the ones on screen.
+namespace aorta.claude
+
+pub const INDENT_W: f32 = 16.0
+pub const CELL_GAP: f32 = 14.0
+pub const MIN_COLUMN: f32 = 44.0
+
+@derive(std.Default)
+pub struct Seg {
+    pub text: str = ""
+    pub x: f32 = 0.0
+    pub w: f32 = 0.0
+    pub face: Face = .Plain
+    pub pt: f32 = 13.0
+    pub url: str = ""
+}
+
+@derive(std.Default)
+pub struct Line {
+    pub segs: Vec<Seg> = []
+    pub who: Who = .Claude
+    /// Entry this line belongs to, for its file link.
+    pub entry: u64 = 0
+    pub code: bool = false
+    pub quote: bool = false
+    /// A horizontal line instead of text.
+    pub rule: bool = false
+    /// 0 none, 1 the box around a typed message, 2 a tool card.
+    pub boxed: u8 = 0
+    /// For box rows: 1 the top border, 2 the bottom, 3 a divider inside.
+    pub edge: u8 = 0
+    /// Room is left on the left for the timeline; `dot`, `above` and `below` are what it shows.
+    pub rail: bool = false
+    pub dot: bool = false
+    pub above: bool = false
+    pub below: bool = false
+}
+
+/// The words on a line, for matching a file name against it.
+pub fn line_text(l: Line) -> str {
+    let out = ""
+    for s in l.segs { out.push(s.text) }
+    out
+}
+
+fn font_of(face: Face, pt: f32) -> ui.Font {
+    let weight = match face {
+        .Plain => ui.FACE_REGULAR
+        .Medium => ui.FACE_MEDIUM
+        .Strong => ui.FACE_SEMIBOLD
+        .Code => ui.FACE_MONO
+        .Link => ui.FACE_MEDIUM
+    }
+    ui.Font.sized(if face == .Code { pt - 1.0 } else { pt }, weight)
+}
+
+/// How wide `text` is when drawn.
+pub fn measure<M>(mut v: ui.View<M>, text: str, face: Face, pt: f32) -> f32 {
+    v.measure_text(text.clone(), font_of(face, pt))
+}
+
+priv struct Atom {
+    text: str
+    face: Face
+    url: str
+    /// Whether a space, and so a possible line break, comes before it.
+    spaced: bool
+    brk: bool = false
+}
+
+priv fn atoms(spans: Vec<Span>) -> Vec<Atom> {
+    let out: Vec<Atom> = []
+    let space = false
+    for i in 0..spans.len() {
+        if spans[i].line_break {
+            out.push(Atom { text: "", face: .Plain, url: "", spaced: false, brk: true })
+            space = false
+            continue
+        }
+        let first = true
+        for word in std.text.split_views(spans[i].text, " ") {
+            if !first { space = true }
+            first = false
+            if word.is_empty() { continue }
+            out.push(Atom { text: word.to_owned(), face: spans[i].face, url: spans[i].url.clone(), spaced: space })
+            space = false
+        }
+    }
+    out
+}
+
+priv fn push_seg<M>(mut v: ui.View<M>, mut line: Vec<Seg>, text: str, x: f32, face: Face, pt: f32, url: str) -> f32 {
+    let w = measure(mut v, text, face, pt)
+    line.push(Seg { text: text.clone(), x, w, face, pt, url: url.clone() })
+    w
+}
+
+/// Greedy wrap of styled text into `width`. Words that touch stay on one line, and a word too
+/// long for any line is cut between characters.
+pub fn wrap_spans<M>(mut v: ui.View<M>, spans: Vec<Span>, pt: f32, width: f32) -> Vec<Vec<Seg>> {
+    let all = atoms(spans)
+    let out: Vec<Vec<Seg>> = []
+    let line: Vec<Seg> = []
+    let used: f32 = 0.0
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].brk {
+            out.push(std.mem.take(mut line))
+            used = 0.0
+            i += 1
+            continue
+        }
+        // Atoms with no space between them move together.
+        let end = i + 1
+        while end < all.len() && !all[end].spaced && !all[end].brk { end += 1 }
+        let group: f32 = 0.0
+        for k in i..end { group += measure(mut v, all[k].text, all[k].face, pt) }
+        let gap: f32 = if used > 0.0 && all[i].spaced { measure(mut v, " ", all[i].face, pt) } else { 0.0 }
+        if used > 0.0 && used + gap + group > width {
+            out.push(std.mem.take(mut line))
+            used = 0.0
+            gap = 0.0
+        }
+        used += gap
+        for k in i..end {
+            let w = measure(mut v, all[k].text, all[k].face, pt)
+            if w <= width {
+                if used > 0.0 && used + w > width {
+                    out.push(std.mem.take(mut line))
+                    used = 0.0
+                }
+                used += push_seg(mut v, mut line, all[k].text, used, all[k].face, pt, all[k].url)
+                continue
+            }
+            let text = all[k].text.clone()
+            let at: u64 = 0
+            while at < text.len() {
+                let cut = text.len()
+                while measure(mut v, text[at..cut].clone(), all[k].face, pt) > width - used {
+                    let shorter = text.floor_char_boundary(cut - 1)
+                    if shorter <= at { break }
+                    cut = shorter
+                }
+                used += push_seg(mut v, mut line, text[at..cut].clone(), used, all[k].face, pt, all[k].url)
+                at = cut
+                if at < text.len() {
+                    out.push(std.mem.take(mut line))
+                    used = 0.0
+                }
+            }
+        }
+        i = end
+    }
+    if !line.is_empty() || out.is_empty() { out.push(move line) }
+    out
+}
+
+/// Width of each table column: the widest cell where everything fits, otherwise the narrow
+/// columns keep their width and the wide ones share the rest. Empty when even that is too tight.
+pub fn column_widths(natural: Vec<f32>, width: f32) -> Vec<f32> {
+    let n = natural.len()
+    let out: Vec<f32> = []
+    if n == 0 { return out }
+    let room = width - (n - 1).to_f32() * CELL_GAP
+    if n.to_f32() * MIN_COLUMN > room { return out }
+    for w in natural { out.push(w) }
+    let fixed: Vec<bool> = []
+    for _ in 0..n { fixed.push(false) }
+    let left = room
+    let open = n
+    while open > 0 {
+        let share = left / open.to_f32()
+        let settled = false
+        for i in 0..n {
+            if fixed[i] || natural[i] > share { continue }
+            fixed[i] = true
+            left -= natural[i]
+            open -= 1
+            settled = true
+        }
+        if !settled {
+            for i in 0..n {
+                if !fixed[i] { out[i] = share }
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn text_line(segs: Vec<Seg>, who: Who, quote: bool) -> Line {
+    Line { segs: segs.clone(), who, quote }
+}
+
+priv fn layout_table<M>(mut v: ui.View<M>, p: Para, width: f32, mut out: Vec<Line>) {
+    let natural: Vec<f32> = []
+    for _ in 0..p.aligns.len() { natural.push(8.0) }
+    for r in 0..p.rows.len() {
+        for c in 0..p.rows[r].cells.len() {
+            let w: f32 = 0.0
+            for k in 0..p.rows[r].cells[c].spans.len() {
+                let face = if r == 0 { Face.Strong } else { p.rows[r].cells[c].spans[k].face }
+                w += measure(mut v, p.rows[r].cells[c].spans[k].text, face, 13.0)
+            }
+            // A point to spare, so rounding never wraps a cell that fits.
+            if w + 1.0 > natural[c] { natural[c] = w + 1.0 }
+        }
+    }
+    let widths = column_widths(natural, width)
+    if widths.is_empty() {
+        // Too many columns for the panel: one "header: value" line per cell, row by row.
+        for r in 1..p.rows.len() {
+            if r > 1 { out.push(Line {}) }
+            for c in 0..p.rows[r].cells.len() {
+                let spans: Vec<Span> = []
+                for s in p.rows[0].cells[c].spans { spans.push(Span { text: s.text.clone(), face: .Strong }) }
+                spans.push(Span { text: ": " })
+                for s in p.rows[r].cells[c].spans { spans.push(Span { text: s.text.clone(), face: s.face, url: s.url.clone() }) }
+                for segs in wrap_spans(mut v, spans, 13.0, width) { out.push(text_line(segs, .Claude, false)) }
+            }
+        }
+        return
+    }
+    for r in 0..p.rows.len() {
+        let cells: Vec<Vec<Vec<Seg>>> = []
+        let tall: u64 = 1
+        for c in 0..p.rows[r].cells.len() {
+            let spans: Vec<Span> = []
+            for s in p.rows[r].cells[c].spans {
+                spans.push(Span { text: s.text.clone(), face: if r == 0 { Face.Strong } else { s.face }, url: s.url.clone() })
+            }
+            let wrapped = wrap_spans(mut v, spans, 13.0, widths[c])
+            tall = std.num.max(tall, wrapped.len())
+            cells.push(move wrapped)
+        }
+        for row in 0..tall {
+            let segs: Vec<Seg> = []
+            let left: f32 = 0.0
+            for c in 0..cells.len() {
+                if row < cells[c].len() {
+                    let used: f32 = 0.0
+                    for s in cells[c][row] { used = s.x + s.w }
+                    let free = std.num.max(widths[c] - used, 0.0)
+                    let shift = match p.aligns[c] {
+                        .Left => 0.0
+                        .Center => free / 2.0
+                        .Right => free
+                    }
+                    for s in cells[c][row] {
+                        segs.push(Seg { text: s.text.clone(), x: left + shift + s.x, w: s.w, face: s.face, pt: s.pt, url: s.url.clone() })
+                    }
+                }
+                left += widths[c] + CELL_GAP
+            }
+            out.push(Line { segs: move segs })
+        }
+        if r == 0 { out.push(Line { rule: true }) }
+    }
+}
+
+/// A reply's paragraphs as lines.
+pub fn layout_reply<M>(mut v: ui.View<M>, paras: Vec<Para>, width: f32) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for i in 0..paras.len() {
+        let quote = paras[i].quote
+        if i > 0 && paras[i].gap { out.push(Line {}) }
+        let left = paras[i].indent.to_f32() * INDENT_W + (if quote { 10.0 } else { 0.0 })
+        let room = std.num.max(width - left, 40.0)
+        match paras[i].kind {
+            .Rule => out.push(Line { rule: true, quote })
+            .Table => layout_table(mut v, paras[i], width, mut out)
+            .Code => {
+                // Code keeps its spacing and is cut, not reflowed, where it is too long.
+                for source in paras[i].code {
+                    let rest = source.clone()
+                    while true {
+                        let cut = rest.len()
+                        while cut > 1 && measure(mut v, rest[0..cut].clone(), .Code, 13.0) > room - 8.0 {
+                            cut = rest.floor_char_boundary(cut - 1)
+                        }
+                        let text = rest[0..cut].clone()
+                        let w = measure(mut v, text, .Code, 13.0)
+                        out.push(Line { segs: [Seg { text: move text, x: left + 4.0, w, face: .Code }], code: true, quote })
+                        if cut >= rest.len() { break }
+                        rest = rest[cut..rest.len()].clone()
+                    }
+                }
+            }
+            _ => {
+                let heading = paras[i].kind == .Heading
+                let pt: f32 = if heading && paras[i].level <= 2u8 { 15.0 } else { 13.0 }
+                let spans: Vec<Span> = []
+                for s in paras[i].spans {
+                    let face = if heading && s.face != .Code { Face.Strong } else { s.face }
+                    spans.push(Span { text: s.text.clone(), face, url: s.url.clone(), line_break: s.line_break })
+                }
+                let wrapped = wrap_spans(mut v, spans, pt, room)
+                for k in 0..wrapped.len() {
+                    let segs: Vec<Seg> = []
+                    if k == 0 && !paras[i].marker.is_empty() {
+                        let marker = paras[i].marker.clone()
+                        let w = measure(mut v, marker, .Plain, pt)
+                        segs.push(Seg { text: move marker, x: std.num.max(left - w - 5.0, 0.0), w, pt })
+                    }
+                    for s in wrapped[k] {
+                        segs.push(Seg { text: s.text.clone(), x: left + s.x, w: s.w, face: s.face, pt: s.pt, url: s.url.clone() })
+                    }
+                    out.push(Line { segs: move segs, quote })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Text shown as written: what was typed, tool calls and notices.
+pub fn layout_plain<M>(mut v: ui.View<M>, text: str, width: f32) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for raw in text.lines() {
+        for segs in wrap_spans(mut v, [Span { text: raw.clone() }], 13.0, width) {
+            out.push(Line { segs: segs.clone() })
+        }
+    }
+    out
+}
+
+/// Whether `text` names `file` itself, not a longer name that ends the same way.
+pub fn mentions(text: str, file: str) -> bool {
+    if file.is_empty() { return false }
+    let from: u64 = 0
+    while from + file.len() <= text.len() {
+        let found = text[from..text.len()].find(file) ?? text.len()
+        if found + file.len() > text.len() - from { return false }
+        let at = from + found
+        if at == 0 { return true }
+        let b = text.byte(at - 1)
+        let part = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8 || b >= 128u8
+        if !part { return true }
+        from = text.floor_char_boundary(at + 1)
+        if from <= at { from = at + 1 }
+    }
+    false
+}

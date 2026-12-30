@@ -76,6 +76,7 @@ pub fn session_entries(log: str, root: str) -> Vec<Entry> {
         if kind == "user" {
             let text = typed_text(v)
             if !text.is_empty() { out.push(Entry { who: .You, text }) }
+            logged_outputs(v, mut out)
         } else if kind == "assistant" {
             let .Some(message) = v.get_view("message") else { continue }
             let .Some(content) = message.get_view("content") else { continue }
@@ -87,11 +88,35 @@ pub fn session_entries(log: str, root: str) -> Vec<Entry> {
                 } else if what == "tool_use" {
                     let name = text_of(block, "name")
                     let detail = if block.get_view("input") is .Some(input) { tool_detail(name, input) } else { "" }
-                    let shown = short_path(detail, root)
-                    out.push(Entry { who: .Tool, text: "$name  $shown" })
+                    if name == "Bash" {
+                        let about = if block.get_view("input") is .Some(input) { text_of(input, "description") } else { "" }
+                        out.push(Entry { who: .Tool, text: "$name  $about" })
+                        out.push(Entry { who: .Input, text: preview_lines(detail, 6), call: text_of(block, "id") })
+                    } else {
+                        let shown = short_path(detail, root)
+                        out.push(Entry { who: .Tool, text: "$name  $shown" })
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// Command output recorded in a user line, placed under its command.
+priv fn logged_outputs(v: std.json.Value, mut out: Vec<Entry>) {
+    let .Some(message) = v.get_view("message") else { return }
+    let .Some(content) = message.get_view("content") else { return }
+    for i in 0..content.len() {
+        let .Some(block) = content.at_view(i) else { continue }
+        if text_of(block, "type") != "tool_result" { continue }
+        let id = text_of(block, "tool_use_id")
+        for k in 0..out.len() {
+            if out[k].who == .Input && !id.is_empty() && out[k].call == id {
+                let entry = Entry { who: .Output, text: preview_lines(result_text(block), 6), call: id.clone() }
+                let _ = try out.insert(k + 1, move entry)
+                break
+            }
+        }
+    }
 }

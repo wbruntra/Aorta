@@ -3,7 +3,13 @@
 namespace aorta.claude
 
 @derive(Copy, Eq, Show)
-pub enum Who { You, Claude, Tool, Notice, Added, Removed }
+pub enum Who {
+    You, Claude, Tool, Notice, Added, Removed, Thinking
+    /// What was attached to the message above.
+    Context
+    /// A command and what it printed, drawn together as a card.
+    Input, Output
+}
 
 pub struct Entry {
     pub who: Who
@@ -12,6 +18,11 @@ pub struct Entry {
     pub link: str = ""
     pub link_line: u64 = 0
     pub linked: bool = false
+    /// The tool call this belongs to, to place its output.
+    pub call: str = ""
+    /// A reply's Markdown, parsed from the first `parsed` bytes of `text`.
+    pub paras: Vec<Para> = []
+    pub parsed: u64 = 0
 }
 
 pub struct Ask {
@@ -40,6 +51,8 @@ pub enum Act {
     /// Handled by the app, which reads the session log.
     Resume { id: str }
     Answer { label: str }
+    /// Handled by the app, which opens web links.
+    Url { url: str }
     /// Handled by the app, which opens files.
     Open { path: str, line: u64 }
 }
@@ -81,6 +94,8 @@ pub struct Chat {
     pub warmed: str = ""
     pub replied: bool = false
     pub requests: u64 = 0
+    /// A clicked link waiting for the app to open it.
+    pub open_url: str = ""
 }
 
 /// Flags for the CLI. The user's own settings, permission mode and login apply as usual.
@@ -180,6 +195,7 @@ pub fn Chat.act(mut c: Chat, move act: Act, root: str, trusted: bool) {
         .Answer { label } => c.choose(label)
         .Resume { .. } => ()
         .Open { .. } => ()
+        .Url { url } => c.open_url = url.clone()
         .Submit => c.submit(root, trusted)
         .Allow => c.answer(true)
         .Deny => c.answer(false)
@@ -237,7 +253,7 @@ fn Chat.submit(mut c: Chat, root: str, trusted: bool) {
     c.add(.You, move text)
     if attach {
         let label = context_label(c.context)
-        c.add(.Tool, "with $label")
+        c.add(.Context, "with $label")
     }
     c.draft = ""
     c.busy = true
@@ -280,6 +296,19 @@ fn Chat.answer(mut c: Chat, yes: bool) {
     }
 }
 
+/// Parse the replies that changed since the last frame. Returns whether any did.
+pub fn Chat.format(mut c: Chat) -> bool {
+    let changed = false
+    for i in 0..c.entries.len() {
+        if c.entries[i].who != .Claude || c.entries[i].parsed == c.entries[i].text.len() { continue }
+        let paras = flatten(c.entries[i].text)
+        c.entries[i].paras = move paras
+        c.entries[i].parsed = c.entries[i].text.len()
+        changed = true
+    }
+    changed
+}
+
 /// Apply one note from the process task. Returns whether anything on screen changed.
 pub fn Chat.hear(mut c: Chat, move note: Note) -> bool {
     match move note {
@@ -301,6 +330,19 @@ pub fn Chat.hear(mut c: Chat, move note: Note) -> bool {
     }
 }
 
+/// Put a command's output under it. Other tools only say something when they fail.
+fn Chat.output(mut c: Chat, id: str, text: str, failed: bool) {
+    for i in 0..c.entries.len() {
+        if c.entries[i].who == .Input && !id.is_empty() && c.entries[i].call == id {
+            let shown = if text.trim().is_empty() { "(no output)" } else { preview_lines(text, 6) }
+            let entry = Entry { who: .Output, text: move shown, call: id.clone() }
+            let _ = try c.entries.insert(i + 1, move entry)
+            return
+        }
+    }
+    if failed { c.add(.Notice, preview_lines(text, 8)) }
+}
+
 pub fn Chat.apply(mut c: Chat, move event: Event) {
     match move event {
         .TextStart => {
@@ -313,7 +355,11 @@ pub fn Chat.apply(mut c: Chat, move event: Event) {
             let last = c.entries.len() - 1
             c.entries[last].text.push(delta)
         }
-        .Tool { name, detail, change } => {
+        .Thinking => {
+            let n = c.entries.len()
+            if n == 0 || c.entries[n - 1].who != .Thinking { c.add(.Thinking, "Thinking") }
+        }
+        .Tool { id, name, detail, about, change } => {
             // A plan is something to read, not a one-line tool call.
             if name == "ExitPlanMode" {
                 c.add(.Claude, detail.clone())
@@ -321,12 +367,17 @@ pub fn Chat.apply(mut c: Chat, move event: Event) {
             }
             // The questions themselves appear in the card and the answer below it.
             if name == "AskUserQuestion" { return }
+            if name == "Bash" {
+                c.add(.Tool, "$name  $about")
+                c.entries.push(Entry { who: .Input, text: preview_lines(detail, 6), call: id.clone() })
+                return
+            }
             let shown = short_path(detail, c.root)
             c.add(.Tool, "$name  $shown")
             if !change.old.is_empty() { c.add(.Removed, preview(change.old, "-")) }
             if !change.new.is_empty() { c.add(.Added, preview(change.new, "+")) }
         }
-        .ToolError { text } => c.add(.Notice, preview(text, " "))
+        .ToolOutput { id, text, failed } => c.output(id, text, failed)
         .Permission { request_id, tool, detail, input, change } => c.asks.push(Ask {
             questions: if tool == "AskUserQuestion" { questions_of(std.json.Value.parse(input.clone()) ?? .Null) } else { [] }
             request_id: request_id.clone(), tool: tool.clone(), detail: short_path(detail, c.root), input: input.clone()
@@ -348,4 +399,22 @@ pub fn Chat.apply(mut c: Chat, move event: Event) {
             if !error.is_empty() { c.add(.Notice, "The turn ended: $error") }
         }
     }
+}
+
+/// The first `most` lines, saying how many were left out.
+pub fn preview_lines(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for line in text.trim().lines() {
+        if n < most {
+            if n > 0 { out.push("\n") }
+            out.push(line.clone())
+        }
+        n += 1
+    }
+    if n > most {
+        let left = n - most
+        out.push("\n… $left more lines")
+    }
+    out
 }
