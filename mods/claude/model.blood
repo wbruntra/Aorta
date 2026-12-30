@@ -72,10 +72,26 @@ pub enum Act {
     Url { url: str }
     /// Handled by the app, which opens files.
     Open { path: str, line: u64 }
+    /// Change between Claude Code and OpenCode.
+    SwitchAgent
+    /// The message box gained or lost the keyboard.
+    Focused { on: bool }
+    /// The cursor's timer.
+    Blink
 }
 
 /// Plain-data chat state kept inside `App`.
 pub struct Chat {
+    pub agent: AgentKind = .Claude
+    /// Whether the message box has the keyboard, and whether the blinking cursor is in its
+    /// hidden half.
+    pub focused: bool = false
+    pub caret_off: bool = false
+    pub acp: AcpState = AcpState {}
+    /// The model the session says it is using, when none was picked here.
+    pub model_now: str = ""
+    /// The time, in seconds since 1970, for the ages in the history list.
+    pub now: i64 = 0
     pub entries: Vec<Entry> = []
     pub draft: str = ""
     pub caret: u64 = 0
@@ -158,9 +174,34 @@ fn Chat.say(mut c: Chat, move line: str) {
     c.outbox.push(.Send { gen: c.gen, line })
 }
 
+pub fn Chat.agent_name(c: Chat) -> str {
+    if c.agent == .OpenCode { "OpenCode" } else { "Claude" }
+}
+
+/// Talk to `agent` from now on, with a new conversation.
+pub fn Chat.use_agent(mut c: Chat, agent: AgentKind) {
+    if c.agent == agent { return }
+    c.reset()
+    c.agent = agent
+    c.sessions.clear()
+    c.models.clear()
+    c.commands.clear()
+    c.matches.clear()
+    c.picked_model = ""
+    // Claude starts in auto mode; OpenCode follows the permissions in its own settings.
+    c.picked_mode = if agent == .Claude { "auto" } else { "" }
+}
+
 fn Chat.start(mut c: Chat, root: str) {
     if c.running { return }
     c.gen += 1
+    if c.agent == .OpenCode {
+        c.acp_lost()
+        c.outbox.push(.Start { gen: c.gen, program: "opencode", args: ["acp"], root: root.clone() })
+        c.say(acp_initialize_line())
+        c.running = true
+        return
+    }
     c.outbox.push(.Start { gen: c.gen, program: "claude", args: cli_args(c.session, c.picked_mode, c.picked_model), root: root.clone() })
     c.say(init_line())
     c.running = true
@@ -180,7 +221,12 @@ pub fn Chat.warm(mut c: Chat, root: str, trusted: bool) {
 
 /// Forget the conversation and end its process.
 pub fn Chat.reset(mut c: Chat) {
-    if c.running { c.outbox.push(.Stop) }
+    if c.running {
+        c.acp_discard()
+        c.outbox.push(.Stop)
+    }
+    c.acp = AcpState {}
+    c.model_now = ""
     c.running = false
     c.busy = false
     c.session = ""
@@ -198,7 +244,15 @@ pub fn Chat.reset(mut c: Chat) {
 /// Apply one input. `root` is the open folder. `trusted` is Workspace Trust: the CLI runs hooks and
 /// settings from the folder without asking when driven this way, so an untrusted folder never starts it.
 pub fn Chat.act(mut c: Chat, move act: Act, root: str, trusted: bool) {
+    if act is .Blink {
+        c.caret_off = !c.caret_off
+        return
+    }
+    // The cursor shows solid while something is being done.
+    c.caret_off = false
     match move act {
+        .Blink => ()
+        .Focused { on } => c.focused = on
         .Draft { text } => c.set_draft(move text)
         .Type { text } => c.insert(typed(text))
         .Delete { how } => c.remove(how)
@@ -241,7 +295,18 @@ pub fn Chat.act(mut c: Chat, move act: Act, root: str, trusted: bool) {
             c.menu = if c.menu == menu { .Closed } else { menu }
             c.history_query = ""
             c.history_down = 0.0
+            // OpenCode's lists come from the process, which may still have to be asked.
+            if c.agent == .OpenCode && c.menu != .Closed && trusted && !root.is_empty() {
+                if c.root != root {
+                    c.reset()
+                    c.root = root.clone()
+                    c.menu = menu
+                }
+                c.start(root)
+                if menu == .History { c.acp_want_list() } else { c.acp_want_session() }
+            }
         }
+        .SwitchAgent => c.use_agent(if c.agent == .Claude { .OpenCode } else { .Claude })
         .CloseMenu => c.menu = .Closed
         .SearchHistory { text } => {
             c.history_query = text.clone()
@@ -255,7 +320,9 @@ pub fn Chat.act(mut c: Chat, move act: Act, root: str, trusted: bool) {
         .PickMode { value } => {
             c.picked_mode = value.clone()
             c.menu = .Closed
-            if c.running {
+            if c.agent == .OpenCode {
+                c.acp_configure("mode", value)
+            } else if c.running {
                 c.requests += 1
                 c.say(mode_line(c.requests, value))
             }
@@ -263,7 +330,9 @@ pub fn Chat.act(mut c: Chat, move act: Act, root: str, trusted: bool) {
         .PickModel { value } => {
             c.picked_model = value.clone()
             c.menu = .Closed
-            if c.running {
+            if c.agent == .OpenCode {
+                c.acp_configure("model", value)
+            } else if c.running {
                 c.requests += 1
                 c.say(model_line(c.requests, value))
             }
@@ -276,8 +345,12 @@ pub fn Chat.act(mut c: Chat, move act: Act, root: str, trusted: bool) {
         .Allow => c.answer(true)
         .Deny => c.answer(false)
         .Interrupt => if c.busy {
-            c.interrupts += 1
-            c.say(interrupt_line(c.interrupts))
+            if c.agent == .OpenCode {
+                c.acp_cancel()
+            } else {
+                c.interrupts += 1
+                c.say(interrupt_line(c.interrupts))
+            }
         }
         .NewChat => c.reset()
         .Scroll { delta, max } => {
@@ -304,11 +377,13 @@ fn Chat.submit(mut c: Chat, root: str, trusted: bool) {
     let text = c.draft.trim().clone()
     if text.is_empty() || c.busy { return }
     if root.is_empty() {
-        c.add(.Notice, "Open a folder first: Claude works inside it.")
+        let name = c.agent_name()
+        c.add(.Notice, "Open a folder first: $name works inside it.")
         return
     }
     if !trusted {
-        c.add(.Notice, "This folder is not trusted. Trust the workspace before starting Claude in it.")
+        let name = c.agent_name()
+        c.add(.Notice, "This folder is not trusted. Trust the workspace before starting $name in it.")
         return
     }
     if c.root != root {
@@ -321,12 +396,13 @@ fn Chat.submit(mut c: Chat, root: str, trusted: bool) {
     c.matches.clear()
     // Slash commands must reach the CLI exactly as typed.
     let attach = !c.skip_context && !c.context.path.is_empty() && !text.starts_with("/")
-    if attach {
+    let sent = if attach {
         let block = context_block(c.context)
-        c.say(user_line("$text\n\n$block"))
+        "$text\n\n$block"
     } else {
-        c.say(user_line(text))
+        text.clone()
     }
+    if c.agent == .OpenCode { c.acp_prompt(move sent) } else { c.say(user_line(sent)) }
     c.add(.You, move text)
     if attach {
         let label = context_label(c.context)
@@ -365,7 +441,10 @@ fn Chat.answer(mut c: Chat, yes: bool) {
     let _ = try c.asks.remove(0)
     c.answers.clear()
     c.asks_text.clear()
-    if yes {
+    if c.agent == .OpenCode {
+        c.say(acp_permission_line(request_id, input, yes))
+        if !yes { c.add(.Notice, "Denied $tool") }
+    } else if yes {
         c.say(allow_line(request_id, input))
     } else {
         c.say(deny_line(request_id))
@@ -391,6 +470,7 @@ pub fn Chat.hear(mut c: Chat, move note: Note) -> bool {
     match move note {
         .Message { gen, body } => {
             if gen != c.gen { return false }
+            if c.agent == .OpenCode { return c.acp_hear(body) }
             let events = events_from(body)
             let changed = !events.is_empty()
             for e in move events { c.apply(move e) }
@@ -401,6 +481,8 @@ pub fn Chat.hear(mut c: Chat, move note: Note) -> bool {
             c.running = false
             c.busy = false
             c.asks.clear()
+            c.acp_lost()
+            c.acp.queued.clear()
             if !why.is_empty() { c.add(.Notice, why.clone()) }
             true
         }

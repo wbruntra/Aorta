@@ -118,7 +118,7 @@ priv fn talk(l: Link, gen: u64, mut c: std.sys.IoChild, mut err: std.bytes.Bytes
                 .Ok(.Send { gen: g, line }) => {
                     if g == gen {
                         quiet = 0
-                        if !write(mut c, line) { return "Claude stopped reading" }
+                        if !write(mut c, line) { return "The agent stopped reading" }
                     }
                 }
                 .Ok(.Stop) => return ""
@@ -133,14 +133,14 @@ priv fn talk(l: Link, gen: u64, mut c: std.sys.IoChild, mut err: std.bytes.Bytes
         let wait: u64 = if quiet < 8 { 2_000_000 } else if quiet < 32 { 8_000_000 } else { 25_000_000 }
         let got: Option<u64> = try { .Some(c.read_stdout_within(mut chunk, wait)?) } catch {
             std.sys.IoError { kind: .TimedOut, .. } => .None
-            std.sys.IoError { .. } => return "Claude stopped"
+            std.sys.IoError { .. } => return "The agent stopped"
         }
         let .Some(n) = got else {
             quiet += 1
             if quiet % 16 == 0 { drain_err(mut c, mut err) }
             continue
         }
-        if n == 0 { return "Claude stopped" }
+        if n == 0 { return "The agent stopped" }
         quiet = 0
         drain_err(mut c, mut err)
         for b in chunk.view_of() {
@@ -153,7 +153,7 @@ priv fn talk(l: Link, gen: u64, mut c: std.sys.IoChild, mut err: std.bytes.Bytes
             let v: std.json.Value = std.json.Value.parse(text) ?? .Null
             if v.is_object() { tell(l, .Message { gen, body: move v }) }
         }
-        if pending.len() > 32_000_000 { return "Claude sent an oversized message" }
+        if pending.len() > 32_000_000 { return "The agent sent an oversized message" }
     }
 }
 

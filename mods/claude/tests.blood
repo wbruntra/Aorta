@@ -264,3 +264,103 @@ test "history ages are short and search ignores case" {
     assert found.len() == 1 && found[0] == 0
     assert session_matches(sessions, "zzz").is_empty()
 }
+
+fn sent(c: Chat) -> str {
+    let out = ""
+    for i in 0..c.outbox.len() {
+        if c.outbox[i] is .Send { line, .. } {
+            out.push(line.clone())
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn hear(mut c: Chat, text: str) {
+    let body: std.json.Value = std.json.Value.parse(text.clone()) ?? .Null
+    let gen = c.gen
+    let _ = c.hear(.Message { gen, body: move body })
+}
+
+fn update(mut c: Chat, body: str) {
+    hear(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ses_1\",\"update\":$body}}")
+}
+
+test "OpenCode: a first message opens a session, then is sent to it" {
+    let c = Chat {}
+    c.use_agent(.OpenCode)
+    c.warm("/tmp/w", true)
+    assert sent(c).contains("\"initialize\"") && !sent(c).contains("session/new")
+    hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
+    // Nothing has been said, so no session is made yet.
+    assert !sent(c).contains("session/new")
+    c.outbox.clear()
+    c.act(.Draft { text: "hello" }, "/tmp/w", true)
+    c.act(.Submit, "/tmp/w", true)
+    assert c.busy && sent(c).contains("session/new") && !sent(c).contains("session/prompt")
+    hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"ses_1\",\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"a/b\",\"options\":[{\"value\":\"a/b\",\"name\":\"B\"}]},{\"id\":\"mode\",\"currentValue\":\"build\",\"options\":[{\"value\":\"build\",\"name\":\"Build\"}]}]}}")
+    assert c.session == "ses_1" && c.models.len() == 1 && c.mode == "build"
+    assert sent(c).contains("session/prompt") && sent(c).contains("hello")
+}
+
+fn opened() -> Chat {
+    let c = Chat {}
+    c.use_agent(.OpenCode)
+    c.root = "/tmp/w"
+    c.act(.Draft { text: "go" }, "/tmp/w", true)
+    c.act(.Submit, "/tmp/w", true)
+    hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
+    hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"ses_1\"}}")
+    c.outbox.clear()
+    c
+}
+
+test "OpenCode: replies, commands and their output reach the transcript" {
+    let c = opened()
+    update(mut c, "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"Look\"}}")
+    update(mut c, "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"ing\"}}")
+    update(mut c, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"name\":\"shell\",\"title\":\"shell\",\"kind\":\"execute\",\"status\":\"pending\",\"rawInput\":{}}")
+    assert c.entries.len() == 2 && c.entries[1].text == "Looking"
+    update(mut c, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t1\",\"status\":\"in_progress\",\"kind\":\"execute\",\"title\":\"ls\",\"rawInput\":{\"command\":\"ls\"}}")
+    update(mut c, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t1\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"note.txt\"}}]}")
+    assert c.entries.len() == 5
+    assert c.entries[2].who == .Tool && c.entries[2].text == "Bash  ls"
+    assert c.entries[3].who == .Input && c.entries[4].who == .Output && c.entries[4].text == "note.txt"
+    hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1001,\"result\":{\"stopReason\":\"end_turn\"}}")
+    assert !c.busy
+}
+
+test "OpenCode: a permission request is answered with the option picked" {
+    let c = opened()
+    hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"ses_1\",\"toolCall\":{\"toolCallId\":\"t2\",\"name\":\"edit\",\"title\":\"n.txt\",\"kind\":\"edit\",\"status\":\"pending\",\"rawInput\":{\"path\":\"n.txt\",\"oldString\":\"a\",\"newString\":\"b\"},\"content\":[{\"type\":\"diff\",\"path\":\"/tmp/w/n.txt\",\"oldText\":\"a\",\"newText\":\"b\"}]},\"options\":[{\"optionId\":\"once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject\",\"kind\":\"reject_once\"}]}}")
+    assert c.asks.len() == 1 && c.asks[0].tool == "Edit" && c.asks[0].change.path == "/tmp/w/n.txt" && c.asks[0].change.whole
+    c.act(.Deny, "/tmp/w", true)
+    assert c.asks.is_empty() && sent(c).contains("\"id\":0") && sent(c).contains("\"optionId\":\"reject\"")
+}
+
+test "OpenCode: the history leaves out unused sessions and shows ages" {
+    let c = opened()
+    c.now = (stamp_seconds("2026-12-30T16:00:00.000Z") ?? 0)
+    hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"sessions\":[{\"sessionId\":\"s1\",\"title\":\"Fix it\",\"updatedAt\":\"2026-12-30T14:00:00.000Z\"},{\"sessionId\":\"s2\",\"title\":\"New session - x\",\"updatedAt\":\"2026-12-30T14:00:00.000Z\"}]}}")
+    assert c.sessions.len() == 1 && c.sessions[0].age == "2h"
+    assert stamp_seconds("1970-01-02T00:00:00Z") == .Some(86400i64)
+}
+
+test "switching agents starts over, with each agent's own starting mode" {
+    let c = Chat {}
+    c.act(.SwitchAgent, "/tmp/w", true)
+    assert c.agent == .OpenCode && c.picked_mode == "" && c.agent_name() == "OpenCode"
+    c.act(.SwitchAgent, "/tmp/w", true)
+    assert c.agent == .Claude && c.picked_mode == "auto"
+}
+
+test "the message box cursor blinks, and shows solid as soon as something is typed" {
+    let c = Chat {}
+    c.act(.Focused { on: true }, "/tmp/w", true)
+    c.act(.Blink, "/tmp/w", true)
+    assert c.focused && c.caret_off
+    c.act(.Type { text: "a" }, "/tmp/w", true)
+    assert !c.caret_off
+    c.act(.Focused { on: false }, "/tmp/w", true)
+    assert !c.focused
+}

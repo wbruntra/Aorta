@@ -97,6 +97,7 @@ pub fn message_box<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, send: 
     let line_end = rows[here].end
     let pick = if c.matches.is_empty() { "" } else { c.matches[0].clone() }
     let dragging = c.dragging
+    let lit = c.focused && !c.caret_off
 
     let st = v.style(ui.Style { bg: .Some(look.bg), clip_children: true, pad: ui.Insets.xy(PAD_X, PAD_Y) })
     let area = v.open_col("claude-input", ui.Box { w: .Fill, h: .Fixed(box_height(rows.len())), style: st })
@@ -104,9 +105,8 @@ pub fn message_box<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, send: 
     v.on_click(send(.Focus))
     if text.is_empty() {
         let row = v.open_row("claude-placeholder", ui.Box { w: .Fill, h: .Fixed(BOX_LINE) })
-        let caret_st = v.style(ui.Style { bg: .Some(look.text) })
-        v.rect("claude-caret", ui.Box { w: .Fixed(1.0), h: .Fixed(BOX_LINE), style: caret_st })
-        piece(mut v, "hint", "Message Claude (Shift+Enter for a new line)", look.muted, ui.Color.clear())
+        draw_caret(mut v, look, lit)
+        piece(mut v, "hint", "Message ${c.agent_name()} (Shift+Enter for a new line)", look.muted, ui.Color.clear())
         v.end(move row)
     }
     let n = first
@@ -118,9 +118,9 @@ pub fn message_box<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, send: 
         let row = v.open_row_at("claude-draft", n, ui.Box { w: .Fill, h: .Fixed(BOX_LINE) })
         let cursor = n == here
         piece(mut v, "before", text[from..a].clone(), look.text, ui.Color.clear())
-        if cursor && caret == a { draw_caret(mut v, look) }
+        if cursor && caret == a { draw_caret(mut v, look, lit) }
         piece(mut v, "selected", text[a..b].clone(), look.text, look.accent.with_alpha(0.45))
-        if cursor && caret == b && b != a { draw_caret(mut v, look) }
+        if cursor && caret == b && b != a { draw_caret(mut v, look, lit) }
         piece(mut v, "after", text[b..to].clone(), look.text, ui.Color.clear())
         v.end(move row)
         n += 1
@@ -132,6 +132,8 @@ pub fn message_box<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, send: 
         let command = e.mods.cmd || e.mods.ctrl
         let word = command || e.mods.opt
         match e.kind {
+            .Focus => .Send(send(.Focused { on: true }))
+            .Blur => .Send(send(.Focused { on: false }))
             .Down { button, clicks } => if button is .Left {
                 let y = e.y - PAD_Y
                 let r = if y > 0.0 { (y / BOX_LINE).to_u64() } else { 0 }
@@ -176,7 +178,8 @@ pub fn message_box<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, send: 
     }
 }
 
-priv fn draw_caret<M>(mut v: ui.View<M>, look: Look) {
-    let st = v.style(ui.Style { bg: .Some(look.text) })
+/// The cursor keeps its place while dark, so that the text does not shift as it blinks.
+priv fn draw_caret<M>(mut v: ui.View<M>, look: Look, lit: bool) {
+    let st = v.style(ui.Style { bg: .Some(if lit { look.text } else { ui.Color.clear() }) })
     v.rect("claude-caret", ui.Box { w: .Fixed(1.0), h: .Fixed(BOX_LINE), style: st })
 }

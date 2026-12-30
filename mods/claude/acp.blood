@@ -1,0 +1,431 @@
+/// OpenCode, spoken to over the Agent Client Protocol (`opencode acp`): JSON-RPC lines that are
+/// turned into the same [[Event]]s the Claude CLI produces.
+///
+/// A session is only created once it is needed (a message, or a menu that lists what the session
+/// offers), because an unused one would sit in OpenCode's history.
+namespace aorta.claude
+
+@derive(Copy, Eq, Show)
+pub enum AgentKind { Claude, OpenCode }
+
+/// Request ids. Prompts count up from `ACP_PROMPT`.
+priv const ACP_INIT: str = "1"
+priv const ACP_OPEN: str = "2"
+priv const ACP_LIST: str = "3"
+priv const ACP_CONFIG: u64 = 100
+priv const ACP_PROMPT: u64 = 1000
+
+pub struct AcpState {
+    /// `initialize` has been answered.
+    pub ready: bool = false
+    pub opening: bool = false
+    /// The session is live and takes prompts.
+    pub open: bool = false
+    /// A prompt has been sent to it.
+    pub used: bool = false
+    pub want_session: bool = false
+    pub want_list: bool = false
+    /// Open the session with its earlier messages replayed, for one picked from the history.
+    pub replay: bool = false
+    pub queued: Vec<str> = []
+    pub modes: Vec<Choice> = []
+    pub message: str = ""
+    pub tool_ids: Vec<str> = []
+    pub tool_names: Vec<str> = []
+    pub shown: Vec<str> = []
+    pub next: u64 = 0
+}
+
+fn request(id: str, method: str, params: str) -> str {
+    let m = quote(method)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":$m,\"params\":$params}"
+}
+
+fn reply(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+
+pub fn acp_initialize_line() -> str {
+    request(ACP_INIT, "initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{}}")
+}
+
+priv fn Chat.acp_open(mut c: Chat) {
+    if !c.acp.ready || c.acp.open || c.acp.opening { return }
+    c.acp.opening = true
+    let cwd = quote(c.root)
+    if c.session.is_empty() {
+        c.say(request(ACP_OPEN, "session/new", "{\"cwd\":$cwd,\"mcpServers\":[]}"))
+    } else {
+        let id = quote(c.session)
+        let method = if c.acp.replay { "session/load" } else { "session/resume" }
+        c.say(request(ACP_OPEN, method, "{\"sessionId\":$id,\"cwd\":$cwd,\"mcpServers\":[]}"))
+    }
+}
+
+/// Ask for a session, now or as soon as the process answers.
+pub fn Chat.acp_want_session(mut c: Chat) {
+    c.acp.want_session = true
+    c.acp_open()
+}
+
+pub fn Chat.acp_want_list(mut c: Chat) {
+    c.acp.want_list = true
+    if c.acp.ready { c.acp_list() }
+}
+
+priv fn Chat.acp_list(mut c: Chat) {
+    c.acp.want_list = false
+    let cwd = quote(c.root)
+    c.say(request(ACP_LIST, "session/list", "{\"cwd\":$cwd}"))
+}
+
+/// Send `text`, holding it until the session is open.
+pub fn Chat.acp_prompt(mut c: Chat, move text: str) {
+    c.acp.queued.push(move text)
+    c.acp_want_session()
+    c.acp_flush()
+}
+
+priv fn Chat.acp_flush(mut c: Chat) {
+    if !c.acp.open || c.acp.queued.is_empty() { return }
+    let sid = quote(c.session)
+    for text in std.mem.take(mut c.acp.queued) {
+        c.acp.next += 1
+        let q = quote(text)
+        let id = "${ACP_PROMPT + c.acp.next}"
+        c.say(request(id, "session/prompt", "{\"sessionId\":$sid,\"prompt\":[{\"type\":\"text\",\"text\":$q}]}"))
+        c.acp.used = true
+    }
+}
+
+/// Change the session's `mode` or `model`.
+pub fn Chat.acp_configure(mut c: Chat, option: str, value: str) {
+    if !c.acp.open || value.is_empty() { return }
+    c.acp.next += 1
+    let sid = quote(c.session)
+    let o = quote(option)
+    let v = quote(value)
+    let id = "${ACP_CONFIG + c.acp.next % 800}"
+    c.say(request(id, "session/set_config_option", "{\"sessionId\":$sid,\"configId\":$o,\"value\":$v}"))
+}
+
+/// Answer a permission request. `options` holds the ids for yes and for no, one per line.
+pub fn acp_permission_line(request_id: str, options: str, yes: bool) -> str {
+    let at = options.find("\n") ?? options.len()
+    let picked = if yes {
+        options[0..at].clone()
+    } else if at < options.len() {
+        options[at + 1..options.len()].clone()
+    } else {
+        ""
+    }
+    if picked.is_empty() { return reply(request_id, "{\"outcome\":{\"outcome\":\"cancelled\"}}") }
+    let p = quote(picked)
+    reply(request_id, "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":$p}}")
+}
+
+/// Stop the turn. Requests still waiting must be answered as cancelled.
+pub fn Chat.acp_cancel(mut c: Chat) {
+    c.acp.queued.clear()
+    if !c.acp.open {
+        c.busy = false
+        return
+    }
+    for i in 0..c.asks.len() {
+        let id = c.asks[i].request_id.clone()
+        c.say(reply(id, "{\"outcome\":{\"outcome\":\"cancelled\"}}"))
+    }
+    c.asks.clear()
+    let sid = quote(c.session)
+    c.say("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":$sid}}")
+}
+
+/// Before the process is stopped: drop a session nothing was ever said in.
+pub fn Chat.acp_discard(mut c: Chat) {
+    if !c.acp.open || c.acp.used || c.acp.replay || c.session.is_empty() { return }
+    let sid = quote(c.session)
+    c.say(request("4", "session/delete", "{\"sessionId\":$sid}"))
+}
+
+/// Forget what belonged to the process that just ended or is about to start.
+pub fn Chat.acp_lost(mut c: Chat) {
+    c.acp.ready = false
+    c.acp.open = false
+    c.acp.opening = false
+    c.acp.message = ""
+    c.acp.tool_ids.clear()
+    c.acp.tool_names.clear()
+    c.acp.shown.clear()
+}
+
+priv fn view_text(v: std.json.Value, outer: str, key: str) -> str {
+    let .Some(found) = v.get_view(outer) else { return "" }
+    text_of(found, key)
+}
+
+/// The select lists a session offers: models, and the modes to work in.
+priv fn Chat.acp_options(mut c: Chat, body: std.json.Value) {
+    let .Some(list) = body.get_view("configOptions") else { return }
+    for i in 0..list.len() {
+        let .Some(option) = list.at_view(i) else { continue }
+        let which = text_of(option, "id")
+        if which != "model" && which != "mode" { continue }
+        let choices: Vec<Choice> = []
+        if option.get_view("options") is .Some(values) {
+            for k in 0..values.len() {
+                let .Some(one) = values.at_view(k) else { continue }
+                choices.push(Choice { value: text_of(one, "value"), label: text_of(one, "name") })
+            }
+        }
+        let current = text_of(option, "currentValue")
+        if which == "model" {
+            c.models = move choices
+            if c.picked_model.is_empty() { c.model_now = current.clone() }
+        } else {
+            c.acp.modes = move choices
+            c.mode = current.clone()
+        }
+    }
+}
+
+priv fn Chat.acp_listed(mut c: Chat, result: std.json.Value) {
+    let found: Vec<Session> = []
+    let .Some(list) = result.get_view("sessions") else { return }
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { continue }
+        let title = text_of(one, "title")
+        // What OpenCode calls a session nothing was said in.
+        if title.starts_with("New session - ") { continue }
+        let age = if stamp_seconds(text_of(one, "updatedAt")) is .Some(at) { age_label(c.now - at) } else { "" }
+        found.push(Session { id: text_of(one, "sessionId"), title, age })
+    }
+    c.sessions = move found
+}
+
+priv fn digits(text: str, from: u64, to: u64) -> Option<i64> {
+    if to > text.len() { return .None }
+    let n: i64 = 0
+    for i in from..to {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        n = n * 10 + (b - 48u8).to_i64()
+    }
+    .Some(n)
+}
+
+/// Seconds since 1970 of a UTC stamp such as "2026-12-30T15:42:47.736Z".
+pub fn stamp_seconds(stamp: str) -> Option<i64> {
+    let .Some(y) = digits(stamp, 0, 4) else { return .None }
+    let .Some(m) = digits(stamp, 5, 7) else { return .None }
+    let .Some(d) = digits(stamp, 8, 10) else { return .None }
+    let .Some(h) = digits(stamp, 11, 13) else { return .None }
+    let .Some(min) = digits(stamp, 14, 16) else { return .None }
+    let .Some(s) = digits(stamp, 17, 19) else { return .None }
+    // Days from the civil date, counting years from March so that the leap day comes last.
+    let year = if m <= 2 { y - 1 } else { y }
+    let era = year / 400
+    let yoe = year - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    .Some(days * 86400 + h * 3600 + min * 60 + s)
+}
+
+priv fn capital(word: str) -> str {
+    if word.is_empty() { return "Tool" }
+    let first = word.byte(0)
+    if first < 97u8 || first > 122u8 { return word.clone() }
+    let out = ""
+    out.push(std.sys.decode_utf8_lossy([first - 32u8]))
+    out.push(word[1..word.len()].clone())
+    out
+}
+
+priv fn tool_label(kind: str, name: str) -> str {
+    if kind == "execute" { "Bash" } else if kind == "edit" && name != "write" { "Edit" } else { capital(name) }
+}
+
+priv fn Chat.full_path(c: Chat, path: str) -> str {
+    if path.is_empty() || path.starts_with("/") { path.clone() } else { "${c.root}/$path" }
+}
+
+/// The diff OpenCode attaches to an edit: the whole file before and after.
+priv fn Chat.acp_diff(c: Chat, call: std.json.Value) -> Option<Change> {
+    let .Some(content) = call.get_view("content") else { return .None }
+    for i in 0..content.len() {
+        let .Some(part) = content.at_view(i) else { continue }
+        if text_of(part, "type") != "diff" { continue }
+        return .Some(Change { path: c.full_path(text_of(part, "path")), new: text_of(part, "newText"), whole: true })
+    }
+    .None
+}
+
+/// Show a tool call once its input is known, and its output once it has finished.
+priv fn Chat.acp_tool(mut c: Chat, call: std.json.Value) {
+    let id = text_of(call, "toolCallId")
+    let at: u64 = 0
+    while at < c.acp.tool_ids.len() && c.acp.tool_ids[at] != id { at += 1 }
+    if at == c.acp.tool_ids.len() {
+        let name = text_of(call, "name")
+        c.acp.tool_ids.push(id.clone())
+        c.acp.tool_names.push(if name.is_empty() { text_of(call, "title") } else { name })
+    }
+    let status = text_of(call, "status")
+    let done = status == "completed" || status == "failed"
+    let shown = false
+    for s in c.acp.shown {
+        if s == id { shown = true }
+    }
+    if !shown {
+        let input: std.json.Value = if call.get_view("rawInput") is .Some(raw) {
+            std.json.Value.parse(raw.encode()) ?? .Null
+        } else {
+            .Null
+        }
+        let kind = text_of(call, "kind")
+        let name = c.acp.tool_names[at].clone()
+        let command = text_of(input, "command")
+        let path = c.full_path(text_of(input, "path"))
+        let detail = if !command.is_empty() { command } else { path.clone() }
+        if detail.is_empty() {
+            for key in ["pattern", "url", "query", "description"] {
+                if detail.is_empty() { detail = text_of(input, key) }
+            }
+        }
+        // The first report of a call has no input yet.
+        if detail.is_empty() && !done { return }
+        let about = text_of(input, "description")
+        if about.is_empty() { about = text_of(call, "title") }
+        let change = if kind != "edit" {
+            Change {}
+        } else if name == "write" {
+            Change { path, new: text_of(input, "content"), whole: true }
+        } else {
+            Change { path, old: text_of(input, "oldString"), new: text_of(input, "newString") }
+        }
+        c.acp.shown.push(id.clone())
+        c.apply(.Tool { id: id.clone(), name: tool_label(kind, name), detail, about, change })
+    }
+    if done {
+        let failed = status == "failed" || (call.get_view("rawOutput") is .Some(out) && out.get_view("metadata") is .Some(meta) && meta.get_view("exit") is .Some(code) && code.encode() != "0")
+        let text = ""
+        if call.get_view("content") is .Some(content) {
+            for i in 0..content.len() {
+                if content.at_view(i) is .Some(part) { text.push(view_text(part, "content", "text")) }
+            }
+        }
+        c.apply(.ToolOutput { id, text, failed })
+    }
+}
+
+priv fn Chat.acp_update(mut c: Chat, update: std.json.Value) {
+    let what = text_of(update, "sessionUpdate")
+    let text = view_text(update, "content", "text")
+    if what == "agent_message_chunk" {
+        if text.is_empty() { return }
+        let message = text_of(update, "messageId")
+        if message != c.acp.message {
+            c.acp.message = message
+            c.apply(.TextStart)
+        }
+        c.apply(.Text { delta: text })
+    } else if what == "agent_thought_chunk" {
+        if !c.acp.replay { c.apply(.Thinking) }
+    } else if what == "user_message_chunk" {
+        // Only replayed history: a message typed here is already in the transcript.
+        let said = strip_context(text)
+        if c.acp.replay && !said.is_empty() { c.entries.push(Entry { who: .You, text: said }) }
+    } else if what == "tool_call" || what == "tool_call_update" {
+        c.acp_tool(update)
+    } else if what == "available_commands_update" {
+        let names: Vec<str> = []
+        if update.get_view("availableCommands") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(one) { names.push(text_of(one, "name")) }
+            }
+        }
+        c.commands = move names
+    } else if what == "config_option_update" {
+        c.acp_options(update)
+    }
+}
+
+priv fn Chat.acp_asked(mut c: Chat, id: str, params: std.json.Value) {
+    let .Some(call) = params.get_view("toolCall") else { return }
+    c.acp_tool(call)
+    let yes = ""
+    let no = ""
+    if params.get_view("options") is .Some(options) {
+        for i in 0..options.len() {
+            let .Some(option) = options.at_view(i) else { continue }
+            let kind = text_of(option, "kind")
+            if kind == "allow_once" { yes = text_of(option, "optionId") }
+            if kind == "reject_once" { no = text_of(option, "optionId") }
+        }
+    }
+    let kind = text_of(call, "kind")
+    let detail = view_text(call, "rawInput", "command")
+    if detail.is_empty() { detail = c.full_path(view_text(call, "rawInput", "path")) }
+    if detail.is_empty() { detail = if call.get_view("rawInput") is .Some(raw) { raw.encode() } else { text_of(call, "title") } }
+    let change = c.acp_diff(call) ?? Change {}
+    let tool = if kind == "execute" { "Bash" } else if kind == "edit" { "Edit" } else { capital(text_of(call, "title")) }
+    c.apply(.Permission { request_id: id.clone(), tool, detail, input: "$yes\n$no", change })
+}
+
+/// Apply one line from `opencode acp`. Returns whether anything may have changed.
+pub fn Chat.acp_hear(mut c: Chat, body: std.json.Value) -> bool {
+    let method = text_of(body, "method")
+    let id = if body.get_view("id") is .Some(found) { found.encode() } else { "" }
+    if !method.is_empty() {
+        let .Some(params) = body.get_view("params") else { return false }
+        if method == "session/request_permission" {
+            c.acp_asked(id, params)
+        } else if method == "session/update" {
+            // Subagents report under their own session ids.
+            let from = text_of(params, "sessionId")
+            if !c.session.is_empty() && from != c.session { return false }
+            if params.get_view("update") is .Some(update) { c.acp_update(update) }
+        } else if !id.is_empty() {
+            c.say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Not supported by Aorta\"}}")
+        }
+        return true
+    }
+    if body.get_view("error") is .Some(error) {
+        let why = text_of(error, "message")
+        c.apply(.Refused { why: "OpenCode: $why" })
+        if id == ACP_OPEN || id == ACP_INIT {
+            c.acp.opening = false
+            c.acp.queued.clear()
+            c.busy = false
+        } else if id.len() >= 4 {
+            c.busy = false
+        }
+        return true
+    }
+    let .Some(result) = body.get_view("result") else { return false }
+    if id == ACP_INIT {
+        c.acp.ready = true
+        if c.acp.want_list { c.acp_list() }
+        if c.acp.want_session || !c.session.is_empty() { c.acp_open() }
+    } else if id == ACP_OPEN {
+        c.acp.opening = false
+        c.acp.open = true
+        c.acp.replay = false
+        let made = text_of(result, "sessionId")
+        if !made.is_empty() { c.session = made }
+        c.acp.message = ""
+        c.acp_options(result)
+        let model = c.picked_model.clone()
+        c.acp_configure("model", model)
+        let mode = c.picked_mode.clone()
+        c.acp_configure("mode", mode)
+        c.acp_flush()
+    } else if id == ACP_LIST {
+        c.acp_listed(result)
+    } else if id.len() >= 4 {
+        let why = text_of(result, "stopReason")
+        let error = if why == "end_turn" || why == "cancelled" { "" } else { why }
+        c.apply(.TurnDone { error, text: "" })
+    } else if id.len() == 3 {
+        c.acp_options(result)
+    }
+    true
+}

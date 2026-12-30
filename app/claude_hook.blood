@@ -11,11 +11,17 @@ pub fn claude_look(pal: aorta.themes.Palette) -> aorta.claude.Look {
 }
 
 pub fn App.claude_act(mut s: App, move act: aorta.claude.Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    s.claude.now = std.sys.Clock.wall().ns / 1_000_000_000
     match move act {
+        .Blink => s.claude.act(.Blink, s.root.clone(), s.trust.is_trusted())
+        .SwitchAgent => {
+            s.claude.act(.SwitchAgent, s.root.clone(), s.trust.is_trusted())
+            claude_save_agent(s.claude.agent)
+        }
         .Open { path, line } => s.claude_open(path, line, mut cmds)
         .Resume { id } => s.claude_resume(id)
         .ToggleMenu { menu } => {
-            if menu == .History { s.claude.sessions = claude_sessions(s.root.clone()) }
+            if menu == .History && s.claude.agent == .Claude { s.claude.sessions = claude_sessions(s.root.clone()) }
             s.claude.act(.ToggleMenu { menu }, s.root.clone(), s.trust.is_trusted())
         }
         .Submit => {
@@ -173,7 +179,7 @@ pub fn App.claude_sync_diff(mut s: App) -> bool needs { std.sys.Fs } {
         return true
     }
     let name = base_name(path.clone())
-    let title = "$name (Claude's proposed change)"
+    let title = "$name (${s.claude.agent_name()}'s proposed change)"
     let opened = s.open_diff(DiffRequest {
         original: .Text { text: current.clone(), name: name.clone(), path: "", lang: "" }
         modified: .Text { text: next, name: name.clone(), path: "", lang: "" }
@@ -189,6 +195,28 @@ pub fn App.claude_sync_diff(mut s: App) -> bool needs { std.sys.Fs } {
 priv const CLAUDE_SESSIONS: u64 = 30
 /// Longest session log read into the panel, in bytes.
 priv const CLAUDE_LOG_LIMIT: u64 = 12_000_000
+
+priv fn claude_agent_file() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "" } else { "$home/.config/aorta/chat-agent" }
+}
+
+/// Remember which agent the panel was last set to.
+priv fn claude_save_agent(agent: aorta.claude.AgentKind) needs { std.sys.Env, std.sys.Fs } {
+    let path = claude_agent_file()
+    if path.is_empty() { return }
+    let name = if agent == .OpenCode { "opencode\n" } else { "claude\n" }
+    let dir = path[0..path.len() - "/chat-agent".len()].clone()
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(path, name)?; true } catch { _ => false }
+}
+
+/// Startup: go back to the agent used last.
+pub fn App.claude_load_agent(mut s: App) needs { std.sys.Env, std.sys.Fs } {
+    let path = claude_agent_file()
+    if path.is_empty() { return }
+    let name = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    if name.trim() == "opencode" { s.claude.use_agent(.OpenCode) }
+}
 
 priv fn claude_project_dir(root: str) -> str needs { std.sys.Env } {
     let base = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
@@ -237,6 +265,15 @@ pub fn claude_sessions(root: str) -> Vec<aorta.claude.Session> needs { std.sys.F
 
 /// Show an earlier conversation; the next message continues it.
 pub fn App.claude_resume(mut s: App, id: str) needs { std.sys.Fs, std.sys.Env } {
+    // OpenCode sends the earlier messages itself when the session is opened.
+    if s.claude.agent == .OpenCode {
+        s.claude.reset()
+        s.claude.menu = .Closed
+        s.claude.session = id.clone()
+        s.claude.acp.replay = true
+        s.claude.root = s.root.clone()
+        return
+    }
     let dir = claude_project_dir(s.root)
     let entries = aorta.claude.session_entries(claude_log("$dir/$id.jsonl"), s.root.clone())
     s.claude.reset()

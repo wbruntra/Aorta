@@ -40,7 +40,13 @@ pub struct Line {
 /// The words on a line, for matching a file name against it.
 pub fn line_text(l: Line) -> str {
     let out = ""
-    for s in l.segs { out.push(s.text) }
+    let end: f32 = 0.0
+    for s in l.segs {
+        // Words are placed apart rather than carrying their spaces.
+        if !out.is_empty() && s.x > end + 1.0 { out.push(" ") }
+        out.push(s.text)
+        end = s.x + s.w
+    }
     out
 }
 

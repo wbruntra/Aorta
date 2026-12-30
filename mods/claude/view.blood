@@ -176,6 +176,7 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
             v.row("claude-head", ui.Box { w: .Fill, h: .Fixed(HEAD_H), align: .Center, gap: 6.0, style: bar }) { mut v =>
                 let title = style(mut v, look.text, 13.0, ui.FACE_SEMIBOLD)
                 v.text_box("claude-title", conversation_title(c), .Fill, .Fixed(22.0), title)
+                button(mut v, look, "claude-agent", c.agent_name(), look.raised, send(.SwitchAgent))
                 icon_button(mut v, look, "claude-history", 60034u32, look.side, look.text, send(.ToggleMenu { menu: .History }))
                 icon_button(mut v, look, "claude-new", 60000u32, look.side, look.text, send(.NewChat))
             }
@@ -206,11 +207,13 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
 
             let chip_h: f32 = if c.context.path.is_empty() { 0.0 } else { CHIP_H }
             let menu: Vec<Choice> = []
-            if c.menu == .Mode { menu = modes() }
-            if c.menu == .Model {
+            if c.menu == .Mode { menu = modes_of(c) }
+            // A long list of models is searched in the popup instead.
+            let searched = c.menu == .Model && c.models.len() > MODEL_ROWS
+            if c.menu == .Model && !searched {
                 for m in c.models { menu.push(Choice { value: m.value.clone(), label: m.label.clone() }) }
             }
-            let listed = c.menu == .Mode || c.menu == .Model
+            let listed = c.menu == .Mode || (c.menu == .Model && !searched)
             let menu_h = if !listed { 0.0 } else { std.num.max(menu.len(), 1).to_f32() * LINE_H }
             let pick_h = c.matches.len().to_f32() * LINE_H
             let box_w = width - 16.0 - 10.0
@@ -241,7 +244,7 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
                 let card = v.style(ui.Style { bg: .Some(look.raised), pad: ui.Insets.xy(PAD, 0.0) })
                 v.col("claude-ask", ui.Box { w: .Fill, h: .Fixed(ask_h), style: card }) { mut v =>
                     let head = style(mut v, look.accent, 13.0, ui.FACE_SEMIBOLD)
-                    let title = if question { "Claude asks" } else { "Allow ${c.asks[0].tool}?" }
+                    let title = if question { "${c.agent_name()} asks" } else { "Allow ${c.asks[0].tool}?" }
                     v.text_box("claude-ask-title", title, .Fill, .Fixed(LINE_H), head)
                     let body = style(mut v, look.text, 13.0, ui.FACE_REGULAR)
                     for i in 0..ask_shown {
@@ -271,7 +274,7 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
 
             if listed && menu.is_empty() {
                 let none = style(mut v, look.muted, 12.0, ui.FACE_REGULAR)
-                v.text_box("claude-menu-none", "Available once Claude has started", .Fill, .Fixed(LINE_H), none)
+                v.text_box("claude-menu-none", "Available once ${c.agent_name()} has started", .Fill, .Fixed(LINE_H), none)
             }
             for i in 0..menu.len() {
                 let value = menu[i].value.clone()
@@ -300,7 +303,7 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
             }
             let around = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0) })
             v.col("claude-around", ui.Box { w: .Fill, h: .Fixed(composer_h + 16.0), style: around }) { mut v =>
-                let frame = v.style(ui.Style { bg: .Some(look.bg), border: .Some(look.accent), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(4.0, 4.0) })
+                let frame = v.style(ui.Style { bg: .Some(look.bg), border: .Some(if c.focused { look.accent } else { look.edge }), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(4.0, 4.0) })
                 v.col("claude-composer", ui.Box { w: .Fill, h: .Fixed(composer_h), style: frame }) { mut v =>
                     if chip_h > 0.0 {
                         let st = v.style(ui.Style {
@@ -315,11 +318,16 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
                     v.row("claude-tools", ui.Box { w: .Fill, h: .Fixed(TOOL_H), align: .Center, gap: 2.0 }) { mut v =>
                         button(mut v, look, "claude-at", "+", look.bg, send(.Draft { text: with_at(c.draft) }))
                         button(mut v, look, "claude-slash", "/", look.bg, send(.Draft { text: if c.draft.is_empty() { "/" } else { c.draft.clone() } }))
-                        let model = if c.picked_model.is_empty() { "Model" } else { label_of(c.models, c.picked_model) }
+                        let chosen = if c.picked_model.is_empty() { c.model_now.clone() } else { c.picked_model.clone() }
+                        let model = if chosen.is_empty() { "Model" } else {
+                            fitted(mut v, label_of(c.models, chosen), ui.Font.sized(12.0, ui.FACE_REGULAR), std.num.max(box_w - 200.0, 60.0))
+                        }
                         button(mut v, look, "claude-model", model, look.raised, send(.ToggleMenu { menu: .Model }))
                         v.spacer("claude-space", .Fill, .Fixed(1.0))
-                        let shown = if !c.mode.is_empty() { c.mode.clone() } else if !c.picked_mode.is_empty() { c.picked_mode.clone() } else { "default" }
-                        button(mut v, look, "claude-mode", label_of(modes(), shown), look.bg, send(.ToggleMenu { menu: .Mode }))
+                        let fallback = if c.agent == .OpenCode { "build" } else { "default" }
+                        let shown = if !c.mode.is_empty() { c.mode.clone() } else if !c.picked_mode.is_empty() { c.picked_mode.clone() } else { fallback }
+                        let mode_name = if c.agent == .OpenCode && c.acp.modes.is_empty() { capital_mode(shown) } else { label_of(modes_of(c), shown) }
+                        button(mut v, look, "claude-mode", mode_name, look.bg, send(.ToggleMenu { menu: .Mode }))
                         if c.busy {
                             icon_button(mut v, look, "claude-stop", 60119u32, look.raised, look.text, send(.Interrupt))
                         } else {
@@ -329,18 +337,45 @@ pub fn panel<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32,
                 }
             }
         }
-        if c.menu == .History { history_popup(mut v, c, look, width, height, send) }
+        if c.menu == .History || (c.menu == .Model && c.models.len() > MODEL_ROWS) { list_popup(mut v, c, look, width, height, send) }
     }
 }
 
-/// The history button's floating list: a search box over the recent conversations. Clicking
+priv const MODEL_ROWS: u64 = 12
+
+priv fn modes_of(c: Chat) -> Vec<Choice> {
+    if c.agent != .OpenCode { return modes() }
+    let out: Vec<Choice> = []
+    for m in c.acp.modes { out.push(Choice { value: m.value.clone(), label: m.label.clone() }) }
+    out
+}
+
+/// OpenCode's mode before it has said what its modes are called.
+priv fn capital_mode(value: str) -> str {
+    if value == "plan" { "Plan" } else { "Build" }
+}
+
+/// The popup's rows: earlier conversations, or models.
+priv fn popup_rows(c: Chat) -> Vec<Session> {
+    let out: Vec<Session> = []
+    if c.menu == .History {
+        for x in c.sessions { out.push(Session { id: x.id.clone(), title: x.title.clone(), age: x.age.clone() }) }
+    } else {
+        for m in c.models { out.push(Session { id: m.value.clone(), title: m.label.clone() }) }
+    }
+    out
+}
+
+/// A floating list under a search box: recent conversations, or a long list of models. Clicking
 /// anywhere outside it closes it.
-priv fn history_popup<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32, send: fn(move Act) -> M) {
+priv fn list_popup<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, height: f32, send: fn(move Act) -> M) {
     let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
     v.rect("claude-history-away", ui.Box { w: .Fixed(width), h: .Fixed(height), style: clear })
     v.on_click(send(.CloseMenu))
 
-    let found = session_matches(c.sessions, c.history_query)
+    let history = c.menu == .History
+    let rows = popup_rows(c)
+    let found = session_matches(rows, c.history_query)
     let card_w = std.num.min(width - 24.0, 460.0)
     // Head and padding above and below the rows.
     let chrome = SEARCH_H + 20.0
@@ -364,33 +399,36 @@ priv fn history_popup<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, hei
             let search = v.style(ui.Style { color: .Some(look.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
             let spec = ui.FieldSpec { w: .Fill, h: .Fixed(18.0), style: search }
             v.row("claude-history-find", ui.Box { w: .Fill, h: .Fixed(SEARCH_H), align: .Center, style: frame }) { mut v =>
-                v.field("claude-history-search", "Search sessions...", c.history_query, spec, { move text => send(.SearchHistory { text }) })
+                let hint = if history { "Search sessions..." } else { "Search models..." }
+                let key = if history { "claude-history-search" } else { "claude-model-search" }
+                v.field(key, hint, c.history_query, spec, { move text => send(.SearchHistory { text }) })
             }
 
             let list = v.open_col("claude-history-list", ui.Box { w: .Fill, h: .Fixed(list_h) })
             if found.is_empty() {
                 let none = style(mut v, look.muted, 12.0, ui.FACE_REGULAR)
-                let why = if c.sessions.is_empty() { "No earlier conversations in this folder" } else { "No matching sessions" }
+                let why = if !rows.is_empty() { "No matches" } else if history { "No earlier conversations in this folder" } else { "No models yet" }
                 v.text_box("claude-history-none", why, .Fill, .Fixed(SESSION_H), none)
             }
             let k = first
             while k < found.len() && (k - first).to_f32() * SESSION_H < list_h {
                 let at = found[k]
-                let id = c.sessions[at].id.clone()
-                let open = id == c.session
+                let id = rows[at].id.clone()
+                let open = if history { id == c.session } else { id == c.picked_model || (c.picked_model.is_empty() && id == c.model_now) }
                 let font = ui.Font.sized(13.0, if open { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
-                let title = if c.sessions[at].title.is_empty() { id.clone() } else { c.sessions[at].title.clone() }
+                let title = if rows[at].title.is_empty() { id.clone() } else { rows[at].title.clone() }
+                let pick: Act = if history { .Resume { id: id.clone() } } else { .PickModel { value: id.clone() } }
                 let shown = fitted(mut v, title, font, card_w - 16.0 - AGE_W - 16.0)
                 let row_st = v.style(ui.Style {
                     bg: .Some(if open { look.hover } else { look.raised }), hover_bg: .Some(look.hover)
                     color: .Some(look.text), radius: 5.0, font, pad: ui.Insets.xy(8.0, 0.0)
                 })
                 v.stack_at("claude-session", k, ui.Box { w: .Fill, h: .Fixed(SESSION_H) }) { mut v =>
-                    v.button_box("claude-session-open", shown, .Fill, .Fixed(SESSION_H), row_st, send(.Resume { id }))
+                    v.button_box("claude-session-open", shown, .Fill, .Fixed(SESSION_H), row_st, send(move pick))
                     v.row("claude-session-over", ui.Box { w: .Fill, h: .Fixed(SESSION_H), align: .Center }) { mut v =>
                         v.spacer("claude-session-space", .Fill, .Fixed(1.0))
                         let muted = style(mut v, look.muted, 12.0, ui.FACE_REGULAR)
-                        v.text_box("claude-session-age", c.sessions[at].age, .Fixed(AGE_W), .Fixed(18.0), muted)
+                        v.text_box("claude-session-age", rows[at].age, .Fixed(AGE_W), .Fixed(18.0), muted)
                     }
                 }
                 k += 1
@@ -433,7 +471,7 @@ priv fn conversation_title(c: Chat) -> str {
         let cut = text.floor_char_boundary(30)
         return "${text[0..cut]}…"
     }
-    "Claude"
+    "New chat"
 }
 
 priv fn on_rail(who: Who) -> bool { who != .You && who != .Context }

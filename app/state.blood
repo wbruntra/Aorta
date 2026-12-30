@@ -415,6 +415,8 @@ pub struct App {
     pub theme_warnings: Vec<str> = []
     pub w: f32 = 1200.0
     pub h: f32 = 780.0
+    /// Set after the first frame; until then the window keeps the app's own name.
+    pub window_named: bool = false
     pub cell: f32 = 7.697265625
     pub file_index: aorta.fileindex.Index = aorta.fileindex.Index.new()
     pub file_index_due_ns: u64 = 0

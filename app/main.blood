@@ -626,7 +626,9 @@ pub fn App.update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
 }
 
 priv fn shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let title = s.window_title()
+    // Linux names the window's app after the title it opens with, and the desktop finds the dock
+    // icon by that name, so the file's name is only added once the window exists.
+    let title = if s.window_named { s.window_title() } else { "Aorta".clone() }
     sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
         kind: .Standard { tabbed: true, toolbar: .Unified {}, initial_size: ui.app.Size.new(1200.0, 780.0), min: .Some(ui.app.Size.new(560.0, 320.0)) }
         motion: s.motion_pref
@@ -635,6 +637,7 @@ priv fn shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.on_close(.Quit)
     if s.words_pending() || s.suggest_waits_words() { sh.every("words", std.time.Duration { ns: 16000000 }, .WordsTick) }
     // Pointer entry and notification arrival arm the timer through the next shell pass.
+    if s.claude.focused && s.right_w() > 0.0 { sh.every("claude-caret", std.time.Duration { ns: 530000000 }, .Claude { act: .Blink }) }
     if s.look.wants_notices_timer() { sh.every("notices", std.time.Duration { ns: 250000000 }, .LookTick) }
     // --- theme picker integration: drive the 200 ms preview rest ---
     if s.theme_picker.open { sh.every("theme-preview", std.time.Duration { ns: 50000000 }, .ThemeTick) }
@@ -810,6 +813,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     let s = App { terms: aorta.term.Terms.new(aorta.term.Shell.system()), motion_pref: ui.system_motion() }
     // The editor opens with the Claude panel beside it.
     s.claude_open = true
+    s.claude_load_agent()
     let profile = release_profile(dir, exe)
     s.release_profile = profile.clone()
     if std.os.target() is .Windows { s.session_dir = profile.data_dir.clone() }
@@ -1007,6 +1011,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
             if italic_ok { r.invalidate(ui.app.MAIN) }
             // Deferred startup I/O: after the first painted frame, before input turns.
             s.load_keybindings_startup()
+            s.window_named = true
             if !s.root.is_empty() {
                 s.session_note_folder(store, s.root.clone())
                 s.welcome_refresh_recent()
