@@ -1150,6 +1150,20 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         s.perf_add(PERF_LSP_POLL, pt_lsp)
         if lsp_changed { r.invalidate(ui.app.MAIN) }
         if s.claude_poll(claude_link) { r.invalidate(ui.app.MAIN) }
+        // Copy, cut and paste in the Claude panel's message box.
+        if !s.claude.clip_out.is_empty() {
+            let text = std.mem.take(mut s.claude.clip_out)
+            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
+        }
+        if s.claude.paste_wanted {
+            s.claude.paste_wanted = false
+            let got: Option<str> = .None
+            let _ = r.with_window(ui.app.MAIN) { mut sh => got = sh.clipboard_read() }
+            if got is .Some(text) {
+                s.claude.paste(text)
+                r.invalidate(ui.app.MAIN)
+            }
+        }
         // A web link clicked in the Claude panel; the Markdown parser allows only safe schemes.
         if !s.claude.open_url.is_empty() {
             let url = std.mem.take(mut s.claude.open_url)

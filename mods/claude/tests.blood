@@ -219,3 +219,39 @@ test "a command and its output sit together" {
     assert c.entries[n - 4].who == .Input && c.entries[n - 3].who == .Output && c.entries[n - 3].text == "a\nb"
     assert c.entries[n - 1].text == "pwd"
 }
+
+test "typing, moving and deleting in the message box" {
+    let c = Chat {}
+    c.act(.Type { text: "hello world" }, "/tmp/w", true)
+    c.act(.Delete { how: .WordBack }, "/tmp/w", true)
+    assert c.draft == "hello " && c.caret == 6
+    c.act(.Caret { at: 0, extend: false }, "/tmp/w", true)
+    c.act(.Type { text: "é\n" }, "/tmp/w", true)
+    assert c.draft == "é\nhello " && c.caret == 3
+    c.act(.Delete { how: .Back }, "/tmp/w", true)
+    c.act(.Delete { how: .Back }, "/tmp/w", true)
+    assert c.draft == "hello " && c.caret == 0
+}
+
+test "a selection is replaced, copied, cut and restored" {
+    let c = Chat {}
+    c.act(.Type { text: "one two" }, "/tmp/w", true)
+    c.act(.Press { at: 5, extend: false, word: true, all: false }, "/tmp/w", true)
+    c.act(.Copy, "/tmp/w", true)
+    assert c.clip_out == "two"
+    c.act(.Type { text: "2" }, "/tmp/w", true)
+    assert c.draft == "one 2"
+    c.act(.Undo, "/tmp/w", true)
+    assert c.draft == "one two"
+    c.act(.SelectAll, "/tmp/w", true)
+    c.act(.CutSelection, "/tmp/w", true)
+    assert c.draft == "" && c.clip_out == "one two"
+    c.paste("a\r\nb\tc")
+    assert c.draft == "a\nb    c"
+}
+
+test "a message keeps its line breaks when sent" {
+    let c = chat_with("first\nsecond")
+    assert c.draft == "" && c.caret == 0
+    assert c.entries[0].text == "first\nsecond"
+}

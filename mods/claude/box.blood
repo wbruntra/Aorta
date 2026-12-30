@@ -1,0 +1,182 @@
+/// Drawing the message box, and turning clicks and keys on it into edits.
+namespace aorta.claude
+
+pub const BOX_LINE: f32 = 19.0
+priv const BOX_ROWS: u64 = 8
+priv const PAD_X: f32 = 6.0
+priv const PAD_Y: f32 = 5.0
+
+priv fn shown_rows(rows: u64) -> u64 {
+    std.num.min(std.num.max(rows, 2), BOX_ROWS)
+}
+
+pub fn box_height(rows: u64) -> f32 {
+    shown_rows(rows).to_f32() * BOX_LINE + PAD_Y * 2.0
+}
+
+/// Where the cursor can go on the rows in view: each character boundary and its x.
+@derive(std.Default)
+priv struct Stops {
+    at: Vec<u64> = []
+    x: Vec<f32> = []
+}
+
+priv fn nearest(stops: Stops, x: f32) -> u64 {
+    let best: u64 = 0
+    let off: f32 = 1000000.0
+    for i in 0..stops.at.len() {
+        let d = std.num.max(stops.x[i] - x, x - stops.x[i])
+        if d < off {
+            off = d
+            best = stops.at[i]
+        }
+    }
+    best
+}
+
+priv fn stops_of<M>(mut v: ui.View<M>, text: str, row: Row) -> Stops {
+    let out = Stops {}
+    let at = row.start
+    while true {
+        out.at.push(at)
+        out.x.push(measure(mut v, text[row.start..at].clone(), .Plain, 13.0))
+        if at >= row.end { break }
+        at = moved(text, at, .Right)
+    }
+    out
+}
+
+/// The offset on row `to` under the x the cursor has on its own row.
+priv fn vertical<M>(mut v: ui.View<M>, text: str, rows: Vec<Row>, caret: u64, down: bool) -> u64 {
+    let here = caret_row(rows, caret)
+    if !down && here == 0 { return 0 }
+    if down && here + 1 >= rows.len() { return text.len() }
+    let to = if down { here + 1 } else { here - 1 }
+    let x = measure(mut v, text[rows[here].start..caret].clone(), .Plain, 13.0)
+    let stops = stops_of(mut v, text, rows[to])
+    let at = nearest(stops, x)
+    // The end of a wrapped row is the start of the next one.
+    if at == rows[to].end && to + 1 < rows.len() && rows[to + 1].start == at && at > rows[to].start {
+        return moved(text, at, .Left)
+    }
+    at
+}
+
+priv fn piece<M>(mut v: ui.View<M>, key: str, text: str, color: ui.Color, fill: ui.Color) {
+    if text.is_empty() { return }
+    let w = measure(mut v, text, .Plain, 13.0)
+    let st = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    // A text box paints no background of its own, so the cell around it does.
+    let back = v.style(ui.Style { bg: .Some(fill) })
+    let cell = v.open_col(key, ui.Box { w: .Fixed(w), h: .Fixed(BOX_LINE), style: back })
+    v.text_box("claude-draft-text", text.clone(), .Fill, .Fixed(BOX_LINE), st)
+    v.end(move cell)
+}
+
+pub fn message_box<M>(mut v: ui.View<M>, c: Chat, look: Look, width: f32, send: fn(move Act) -> M) {
+    let text = c.draft.clone()
+    let inner = std.num.max(width - PAD_X * 2.0 - 2.0, 40.0)
+    let rows = draft_rows(mut v, text, inner)
+    let caret = text.floor_char_boundary(std.num.min(c.caret, text.len()))
+    let anchor = text.floor_char_boundary(std.num.min(c.anchor, text.len()))
+    let low = std.num.min(caret, anchor)
+    let high = std.num.max(caret, anchor)
+    let here = caret_row(rows, caret)
+    let view = shown_rows(rows.len())
+    let first = if here + 1 > view { here + 1 - view } else { 0 }
+
+    let stops: Vec<Stops> = []
+    let k = first
+    while k < rows.len() && k < first + view {
+        stops.push(stops_of(mut v, text, rows[k]))
+        k += 1
+    }
+    let up = vertical(mut v, text, rows, caret, false)
+    let down = vertical(mut v, text, rows, caret, true)
+    let line_start = rows[here].start
+    let line_end = rows[here].end
+    let pick = if c.matches.is_empty() { "" } else { c.matches[0].clone() }
+    let dragging = c.dragging
+
+    let st = v.style(ui.Style { bg: .Some(look.bg), clip_children: true, pad: ui.Insets.xy(PAD_X, PAD_Y) })
+    let area = v.open_col("claude-input", ui.Box { w: .Fill, h: .Fixed(box_height(rows.len())), style: st })
+    // A click message makes the box focusable; the handler below does the work.
+    v.on_click(send(.Focus))
+    if text.is_empty() {
+        let row = v.open_row("claude-placeholder", ui.Box { w: .Fill, h: .Fixed(BOX_LINE) })
+        let caret_st = v.style(ui.Style { bg: .Some(look.text) })
+        v.rect("claude-caret", ui.Box { w: .Fixed(1.0), h: .Fixed(BOX_LINE), style: caret_st })
+        piece(mut v, "hint", "Message Claude (Shift+Enter for a new line)", look.muted, ui.Color.clear())
+        v.end(move row)
+    }
+    let n = first
+    while !text.is_empty() && n < rows.len() && n < first + view {
+        let from = rows[n].start
+        let to = rows[n].end
+        let a = std.num.min(std.num.max(low, from), to)
+        let b = std.num.min(std.num.max(high, from), to)
+        let row = v.open_row_at("claude-draft", n, ui.Box { w: .Fill, h: .Fixed(BOX_LINE) })
+        let cursor = n == here
+        piece(mut v, "before", text[from..a].clone(), look.text, ui.Color.clear())
+        if cursor && caret == a { draw_caret(mut v, look) }
+        piece(mut v, "selected", text[a..b].clone(), look.text, look.accent.with_alpha(0.45))
+        if cursor && caret == b && b != a { draw_caret(mut v, look) }
+        piece(mut v, "after", text[b..to].clone(), look.text, ui.Color.clear())
+        v.end(move row)
+        n += 1
+    }
+    v.end(move area)
+
+    v.on_input { move e =>
+        let shift = e.mods.shift
+        let command = e.mods.cmd || e.mods.ctrl
+        let word = command || e.mods.opt
+        match e.kind {
+            .Down { button, clicks } => if button is .Left {
+                let y = e.y - PAD_Y
+                let r = if y > 0.0 { (y / BOX_LINE).to_u64() } else { 0 }
+                let at = if stops.is_empty() { 0 } else { nearest(stops[std.num.min(r, stops.len() - 1)], e.x - PAD_X) }
+                .Send(send(.Press { at, extend: shift, word: clicks == 2u32, all: clicks > 2u32 }))
+            } else { .Pass }
+            .Move => if dragging && !stops.is_empty() {
+                let y = e.y - PAD_Y
+                let r = if y > 0.0 { (y / BOX_LINE).to_u64() } else { 0 }
+                .Send(send(.Drag { at: nearest(stops[std.num.min(r, stops.len() - 1)], e.x - PAD_X) }))
+            } else { .Pass }
+            .Up { .. } | .Cancel => if dragging { .Send(send(.Release)) } else { .Pass }
+            .Text { text: entered } => .Send(send(.Type { text: entered.clone() }))
+            .Key { key, .. } => match key {
+                .Enter => if shift || e.mods.opt { .Send(send(.Type { text: "\n" })) } else { .Send(send(.Submit)) }
+                .Tab => if pick.is_empty() { .Pass } else { .Send(send(.Mention { path: pick.clone() })) }
+                .Backspace => .Send(send(.Delete { how: if word { Cut.WordBack } else { Cut.Back } }))
+                .Delete => .Send(send(.Delete { how: if word { Cut.WordForward } else { Cut.Forward } }))
+                .Left => .Send(send(.Caret { at: moved(text, caret, if word { Move.WordLeft } else { Move.Left }), extend: shift }))
+                .Right => .Send(send(.Caret { at: moved(text, caret, if word { Move.WordRight } else { Move.Right }), extend: shift }))
+                .Up => .Send(send(.Caret { at: up, extend: shift }))
+                .Down => .Send(send(.Caret { at: down, extend: shift }))
+                .Home => .Send(send(.Caret { at: if command { 0 } else { line_start }, extend: shift }))
+                .End => .Send(send(.Caret { at: if command { text.len() } else { line_end }, extend: shift }))
+                .Char { ch } => if !command { .Take } else if ch == 97u32 {
+                    .Send(send(.SelectAll))
+                } else if ch == 99u32 {
+                    .Send(send(.Copy))
+                } else if ch == 120u32 {
+                    .Send(send(.CutSelection))
+                } else if ch == 118u32 {
+                    .Send(send(.Paste))
+                } else if ch == 122u32 {
+                    .Send(send(.Undo))
+                } else { .Pass }
+                // Space arrives as a key only. Handling it also stops it pressing the box.
+                .Space => if command { .Take } else { .Send(send(.Type { text: " " })) }
+                _ => .Pass
+            }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn draw_caret<M>(mut v: ui.View<M>, look: Look) {
+    let st = v.style(ui.Style { bg: .Some(look.text) })
+    v.rect("claude-caret", ui.Box { w: .Fixed(1.0), h: .Fixed(BOX_LINE), style: st })
+}

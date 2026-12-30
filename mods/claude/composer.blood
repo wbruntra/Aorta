@@ -1,0 +1,78 @@
+/// The multi-line message box's text editing. Offsets are bytes, always on a character boundary.
+namespace aorta.claude
+
+@derive(Copy, Eq, Show)
+pub enum Move { Left, Right, WordLeft, WordRight, Start, End }
+
+@derive(Copy, Eq, Show)
+pub enum Cut { Back, Forward, WordBack, WordForward }
+
+priv fn boundary(text: str, at: u64) -> u64 {
+    text.floor_char_boundary(std.num.min(at, text.len()))
+}
+
+priv fn prev(text: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    boundary(text, at - 1)
+}
+
+priv fn next(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() && text.floor_char_boundary(i) != i { i += 1 }
+    std.num.min(i, text.len())
+}
+
+priv fn in_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+pub fn moved(text: str, at: u64, how: Move) -> u64 {
+    let i = boundary(text, at)
+    match how {
+        .Left => prev(text, i)
+        .Right => next(text, i)
+        .WordLeft => {
+            while i > 0 && !in_word(text.byte(i - 1)) { i -= 1 }
+            while i > 0 && in_word(text.byte(i - 1)) { i -= 1 }
+            i
+        }
+        .WordRight => {
+            while i < text.len() && !in_word(text.byte(i)) { i += 1 }
+            while i < text.len() && in_word(text.byte(i)) { i += 1 }
+            i
+        }
+        .Start => 0
+        .End => text.len()
+    }
+}
+
+/// Typed or pasted text without control characters; line breaks stay, tabs become spaces.
+pub fn typed(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b >= 32u8 && b != 127u8) || b == 10u8 { continue }
+        out.push(text[start..i].clone())
+        if b == 9u8 { out.push("    ") }
+        start = i + 1
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+/// One row of the wrapped draft: the bytes `start..end`. A line break is in no row.
+@derive(Copy, std.Default)
+pub struct Row {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+/// The row the cursor is on. At a wrap point it belongs to the later row.
+pub fn caret_row(rows: Vec<Row>, at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].start <= at { found = i }
+    }
+    found
+}

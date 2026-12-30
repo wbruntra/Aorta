@@ -36,7 +36,21 @@ pub struct Ask {
 
 /// Input from the panel.
 pub enum Act {
+    /// Replace the whole draft, leaving the cursor at its end.
     Draft { text: str }
+    Type { text: str }
+    Delete { how: Cut }
+    Caret { at: u64, extend: bool }
+    Press { at: u64, extend: bool, word: bool, all: bool }
+    Drag { at: u64 }
+    Release
+    SelectAll
+    Undo
+    Copy
+    CutSelection
+    /// Handled by the app, which reads the clipboard.
+    Paste
+    Focus
     Submit
     Allow
     Deny
@@ -61,6 +75,16 @@ pub enum Act {
 pub struct Chat {
     pub entries: Vec<Entry> = []
     pub draft: str = ""
+    pub caret: u64 = 0
+    /// The other end of the selection; equal to `caret` when there is none.
+    pub anchor: u64 = 0
+    pub dragging: bool = false
+    pub undo: Vec<str> = []
+    pub undo_at: Vec<u64> = []
+    pub typing: bool = false
+    /// Text for the app to put on the clipboard.
+    pub clip_out: str = ""
+    pub paste_wanted: bool = false
     pub asks: Vec<Ask> = []
     pub busy: bool = false
     pub running: bool = false
@@ -169,10 +193,42 @@ pub fn Chat.reset(mut c: Chat) {
 /// settings from the folder without asking when driven this way, so an untrusted folder never starts it.
 pub fn Chat.act(mut c: Chat, move act: Act, root: str, trusted: bool) {
     match move act {
-        .Draft { text } => c.draft = move text
+        .Draft { text } => c.set_draft(move text)
+        .Type { text } => c.insert(typed(text))
+        .Delete { how } => c.remove(how)
+        .Caret { at, extend } => c.place(at, extend)
+        .Press { at, extend, word, all } => {
+            c.place(at, extend)
+            if all {
+                c.anchor = 0
+                c.caret = c.draft.len()
+            } else if word {
+                c.anchor = moved(c.draft, moved(c.draft, c.caret, .WordRight), .WordLeft)
+                c.caret = moved(c.draft, c.anchor, .WordRight)
+            }
+            c.dragging = !word && !all
+        }
+        .Drag { at } => if c.dragging { c.place(at, true) }
+        .Release => c.dragging = false
+        .SelectAll => {
+            c.anchor = 0
+            c.caret = c.draft.len()
+        }
+        .Undo => c.undo_one()
+        .Copy => c.clip_out = c.selected()
+        .CutSelection => {
+            let taken = c.selected()
+            if !taken.is_empty() {
+                c.clip_out = move taken
+                c.insert("")
+            }
+        }
+        .Paste => c.paste_wanted = true
+        .Focus => ()
         .ToggleContext => c.skip_context = !c.skip_context
         .Mention { path } => {
-            c.draft = complete(c.draft, path)
+            let done = complete(c.draft, path)
+            c.set_draft(move done)
             c.matches.clear()
         }
         .ToggleMenu { menu } => c.menu = if c.menu == menu { .Closed } else { menu }
@@ -215,12 +271,13 @@ fn Chat.submit(mut c: Chat, root: str, trusted: bool) {
     // While a mention is being typed, Enter completes it.
     let typing = mention_query(c.draft) is .Some(_) || command_query(c.draft) is .Some(_)
     if !c.matches.is_empty() && typing && c.matches[0] != c.draft {
-        c.draft = complete(c.draft, c.matches[0])
+        let done = complete(c.draft, c.matches[0])
+        c.set_draft(move done)
         c.matches.clear()
         return
     }
     if c.draft.trim() == "/clear" {
-        c.draft = ""
+        c.set_draft("")
         c.reset()
         return
     }
@@ -255,7 +312,7 @@ fn Chat.submit(mut c: Chat, root: str, trusted: bool) {
         let label = context_label(c.context)
         c.add(.Context, "with $label")
     }
-    c.draft = ""
+    c.set_draft("")
     c.busy = true
 }
 
@@ -417,4 +474,85 @@ pub fn preview_lines(text: str, most: u64) -> str {
         out.push("\n… $left more lines")
     }
     out
+}
+
+priv const UNDO_LIMIT: u64 = 100
+
+/// A new draft from outside the keyboard: cursor at the end, and the old one can be undone.
+fn Chat.set_draft(mut c: Chat, move text: str) {
+    c.remember()
+    c.draft = move text
+    c.caret = c.draft.len()
+    c.anchor = c.caret
+    c.typing = false
+}
+
+fn Chat.remember(mut c: Chat) {
+    if c.undo.len() >= UNDO_LIMIT {
+        let _ = try c.undo.remove(0)
+        let _ = try c.undo_at.remove(0)
+    }
+    c.undo.push(c.draft.clone())
+    c.undo_at.push(c.caret)
+}
+
+fn Chat.selected(c: Chat) -> str {
+    let low = std.num.min(std.num.min(c.caret, c.anchor), c.draft.len())
+    let high = std.num.min(std.num.max(c.caret, c.anchor), c.draft.len())
+    c.draft[low..high].clone()
+}
+
+fn Chat.place(mut c: Chat, at: u64, extend: bool) {
+    c.caret = c.draft.floor_char_boundary(std.num.min(at, c.draft.len()))
+    if !extend { c.anchor = c.caret }
+    c.typing = false
+}
+
+/// Put `text` where the selection is.
+fn Chat.insert(mut c: Chat, text: str) {
+    let low = std.num.min(std.num.min(c.caret, c.anchor), c.draft.len())
+    let high = std.num.min(std.num.max(c.caret, c.anchor), c.draft.len())
+    if text.is_empty() && low == high { return }
+    // A run of typing is undone a word at a time.
+    if !c.typing || text == " " || text == "\n" || text.len() > 4 || low != high { c.remember() }
+    let next = c.draft[0..low].clone()
+    next.push(text)
+    next.push(c.draft[high..c.draft.len()].clone())
+    c.draft = move next
+    c.caret = low + text.len()
+    c.anchor = c.caret
+    c.typing = !text.is_empty()
+}
+
+fn Chat.remove(mut c: Chat, how: Cut) {
+    if c.caret == c.anchor {
+        let to: Move = match how {
+            .Back => .Left
+            .Forward => .Right
+            .WordBack => .WordLeft
+            .WordForward => .WordRight
+        }
+        c.anchor = moved(c.draft, c.caret, to)
+    }
+    c.insert("")
+}
+
+fn Chat.undo_one(mut c: Chat) {
+    if c.undo.is_empty() { return }
+    let last = c.undo.len() - 1
+    c.draft = c.undo[last].clone()
+    c.caret = std.num.min(c.undo_at[last], c.draft.len())
+    c.anchor = c.caret
+    c.undo.truncate(last)
+    c.undo_at.truncate(last)
+    c.typing = false
+}
+
+/// Text read from the clipboard for the box.
+pub fn Chat.paste(mut c: Chat, text: str) {
+    let clean = typed(text)
+    if clean.is_empty() { return }
+    c.typing = false
+    c.insert(clean)
+    c.typing = false
 }

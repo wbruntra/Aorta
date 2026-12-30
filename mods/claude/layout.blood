@@ -342,3 +342,34 @@ pub fn mentions(text: str, file: str) -> bool {
     }
     false
 }
+
+/// The draft broken into rows that fit `width`, at spaces where it can be.
+pub fn draft_rows<M>(mut v: ui.View<M>, text: str, width: f32) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let start: u64 = 0
+    let n = text.len()
+    while true {
+        let stop = start
+        while stop < n && text.byte(stop) != 10u8 { stop += 1 }
+        while measure(mut v, text[start..stop].clone(), .Plain, 13.0) > width {
+            // The longest start of the line that fits, then back to its last space.
+            let low = start
+            let high = stop
+            while low < high {
+                let mid = text.floor_char_boundary((low + high + 1) / 2)
+                if mid <= low { break }
+                if measure(mut v, text[start..mid].clone(), .Plain, 13.0) > width { high = text.floor_char_boundary(mid - 1) } else { low = mid }
+            }
+            let cut = low
+            while cut > start && text.byte(cut - 1) != 32u8 { cut -= 1 }
+            if cut == start { cut = low }
+            if cut == start { break }
+            out.push(Row { start, end: cut })
+            start = cut
+        }
+        out.push(Row { start, end: stop })
+        if stop >= n { break }
+        start = stop + 1
+    }
+    out
+}
