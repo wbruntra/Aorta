@@ -298,7 +298,7 @@ priv fn welcome_footer_safe_h(vp_h: f32) -> f32 {
 
 /// Draw the VS Code 1.151 Empty Window watermark in the editor area.
 pub fn draw_watermark_view(s: App, mut v: ui.View<Msg>) {
-    let vp_w = s.w - s.side_w() - ACT_W
+    let vp_w = s.main_w()
     let vp_h = welcome_area_h(s)
     let bindings = s.welcome_bindings()
     let rows = aorta.welcome.watermark_entries(!s.root.is_empty(), s.welcome.tips_enabled, bindings)
@@ -307,7 +307,7 @@ pub fn draw_watermark_view(s: App, mut v: ui.View<Msg>) {
 
 /// Draw the VS Code 1.151 Welcome page inside its closable editor tab.
 pub fn draw_welcome_tab(s: App, mut v: ui.View<Msg>) {
-    let vp_w = s.w - s.side_w() - ACT_W
+    let vp_w = s.main_w()
     let vp_h = welcome_area_h(s)
     let bindings = s.welcome_bindings()
     let pal = s.welcome_palette()
@@ -746,5 +746,31 @@ test "welcome short viewports keep footer band off and tighten details padding" 
         // Roomy windows still reserve the quiet footer band below the startup checkbox.
         assert welcome_footer_safe_h(760.0) == 28.0
         assert welcome_footer_safe_h(680.0) == 0.0
+    }
+}
+
+test "welcome page stays inside the editor column when both side panels are open" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.side = true
+        s.claude_open = true
+        s.welcome_open_tab()
+        let w = ui.Scene.open<Msg>(1024u64, 1600.0, 1000.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        for size in [(1600.0f32, 1000.0f32), (1000.0, 800.0)] {
+            s.w = size.0
+            s.h = size.1
+            w.input_with(mut s, .Resize { width: size.0, height: size.1 }, draw, |mut s, move msg, move cmds| { let q = move cmds; s.update(move msg, mut q); q })
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, text, draw)
+            let grid = ui.key("root").child("body").child("top").child("main").child("welcome-frame").child("welcome-page").child("welcome-scroll").child("outer").child("grid")
+            let r = w.rect_of(grid) ?? ui.Rect.zero()
+            let left = ACT_W + s.side_w() + SIDE_BORDER_W
+            assert s.right_w() > 0.0
+            assert r.w > 0.0
+            assert r.x >= left - 0.5
+            assert r.x + r.w <= left + s.main_w() + 0.5
+        }
     }
 }
