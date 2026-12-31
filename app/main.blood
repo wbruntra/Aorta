@@ -933,12 +933,20 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     let last_live: u64 = 0
     let live_delay = LIVE_MS
     let last_maintenance: u64 = 0
+    let shown_cursor = ui.CursorIntent.Default
     while r.next(mut s, shell, |_w, s, mut v| { draw(s, mut v) }, |mut s, move msg, mut cmds| {
         let pt = s.perf_begin()
         if s.perf.on { s.perf.event_ns = pt }
         s.update(move msg, mut cmds)
         s.perf_add(PERF_UPDATE, pt)
     }) {
+        // Pointer cursor: hand over buttons, resize arrows on panel edges, I-beam over text.
+        let (found, over) = r.cursor_intent(ui.app.MAIN)
+        let want = window_cursor(found, over)
+        if want != shown_cursor {
+            shown_cursor = want
+            let _ = ui.WindowHost.set_cursor(r.window_handle(ui.app.MAIN), want.to_pointer_cursor().raw())
+        }
         if s.perf.on && s.perf.first_paint_ns == 0u64 { s.perf.first_paint_ns = std.perf.now_ns() - s.perf.start_ns }
         // --- search integration: load the search history lazily the first time the panel opens ---
         if !search_hist_loaded && s.side && s.side_view is .Search {

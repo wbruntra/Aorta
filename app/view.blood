@@ -5,6 +5,12 @@ namespace aorta.app
 /// keyboard focus survives switching between them.
 pub fn code_id() -> ui.Id { ui.key("root").child("body").child("top").child("main").child("editor-groups").child("active").child("code") }
 
+/// The window's cursor, given what the toolkit found under the pointer. The editor takes raw
+/// input, so the toolkit cannot tell it is text.
+pub fn window_cursor(found: ui.CursorIntent, over: ui.Id) -> ui.CursorIntent {
+    if found == .Default && over == code_id() { .Text } else { found }
+}
+
 pub fn ink(mut v: ui.View<Msg>, color: ui.Color, pt: f32) -> ui.StyleId {
     v.style(ui.Style { color: .Some(color), font: ui.Font.sized(pt, ui.FACE_REGULAR) })
 }

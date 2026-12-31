@@ -299,6 +299,17 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
         let i = h.node.to_u64()
         let at = if i < shown.presented.len() { shown.presented[i] } else { h.at }
         r.staged.drags.push(DisplayedDrag { key: target.owner.key, rect: at })
+        // A resize handle is drawn thinner than a pointer can comfortably hit, so it also takes
+        // presses just to either side of it, above whatever is drawn there.
+        let resize = ui.resize_intent(at)
+        if resize != .Default {
+            let dx: f32 = if resize == .ResizeEW { ui.RESIZE_HANDLE_REACH } else { 0.0 }
+            let dy: f32 = if resize == .ResizeNS { ui.RESIZE_HANDLE_REACH } else { 0.0 }
+            add_region(mut r, true, ui.authority.Region {
+                x: rect.x - dx, y: rect.y - dy, w: rect.w + dx + dx, h: rect.h + dy + dy
+                lane, target: .Some(target)
+            })
+        }
     }
     if !(h.kind is .Scroll) && is_input_handler_node(decl, h.node.to_u64()) {
         let i = h.node.to_u64()

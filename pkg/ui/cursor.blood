@@ -1,0 +1,46 @@
+/// Which pointer cursor the thing under the pointer calls for.
+namespace ui
+
+/// A draggable control no thicker than this (and clearly long) is a resize handle.
+const RESIZE_HANDLE_MAX_THICK: f32 = 6.0
+const RESIZE_HANDLE_MIN_LEN: f32 = 40.0
+/// How far past each side of a resize handle it can still be grabbed.
+const RESIZE_HANDLE_REACH: f32 = 3.0
+/// A clickable box taller than this is a backdrop or a surface, not a button.
+const CLICKABLE_MAX_H: f32 = 96.0
+
+/// The cursor for a drag handle of this shape, or `Default` when it is not a resize handle.
+fn resize_intent(rect: ui.Rect) -> ui.CursorIntent {
+    if rect.w <= RESIZE_HANDLE_MAX_THICK && rect.h >= RESIZE_HANDLE_MIN_LEN { return .ResizeEW }
+    if rect.h <= RESIZE_HANDLE_MAX_THICK && rect.w >= RESIZE_HANDLE_MIN_LEN { return .ResizeNS }
+    .Default
+}
+
+/// The cursor for where the pointer is now, and the control it is over (`Id.none()` when over
+/// none). A held resize handle keeps its cursor wherever the pointer goes. Controls that only
+/// take raw input report `Default`; the app knows what those are.
+pub fn Scene.cursor_intent<Msg>(w: ui.Scene<Msg>) -> (ui.CursorIntent, ui.Id) {
+    let none = ui.Id.none()
+    if w.eph.drag is .Some(grip) {
+        let held = resize_intent(grip.rect)
+        if held != .Default { return (held, none) }
+    }
+    let x = w.eph.pointer_x
+    let y = w.eph.pointer_y
+    if x < 0.0 || y < 0.0 { return (.Default, none) }
+    let .Some(p) = w.pick(.Control, x, y) else { return (.Default, none) }
+    let id = ui.Id { bits: p.target.owner.key }
+    let decl = w.slab.v.decl
+    let .Some(node) = decl.find(id) else { return (.Default, id) }
+    let i = node.to_u64()
+    if ui.engine.field_flags(decl, i).1 { return (.Text, id) }
+    if i < w.slab.shown.presented.len() {
+        let rect = w.slab.shown.presented[i]
+        if ui.engine.is_draggable_node(decl, i) {
+            let resize = resize_intent(rect)
+            if resize != .Default { return (resize, id) }
+        }
+        if decl.msg[i] is .Some(_) && rect.h <= CLICKABLE_MAX_H { return (.Pointer, id) }
+    }
+    (.Default, id)
+}

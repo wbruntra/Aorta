@@ -719,6 +719,12 @@ pub fn Runner.has_open_error<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, i
     false
 }
 
+/// The cursor the pointer's place in window `id` calls for, and the control under it.
+pub fn Runner.cursor_intent<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> (ui.CursorIntent, ui.Id) {
+    let .Some(ix) = r.find_slot(id) else { return (.Default, ui.Id.none()) }
+    r.live[ix].session.scene.cursor_intent()
+}
+
 @budget(max_heap_allocs: 0)
 pub fn Runner.invalidate<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId) {
     if find_live(r, id) is .Some(ix) {

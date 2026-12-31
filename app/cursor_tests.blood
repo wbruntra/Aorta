@@ -1,0 +1,60 @@
+/// Which pointer cursor each part of the window asks for.
+namespace aorta.app
+
+test "cursor: panel edges resize, buttons point and the editor is text" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-app-cursor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "a.txt")
+        std.sys.write_text(file.clone(), "one\ntwo\nthree\n")?
+        let s = App {}
+        s.side = true
+        s.panel = true
+        s.claude_open = true
+        s.open_path(file.clone())
+        let w = ui.Scene.open<Msg>(1024u64, 1200.0, 780.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let side_edge = ACT_W + s.side_w() + 2.0
+        let claude_edge = 1200.0 - s.right_w() - 2.0
+        let seen: Vec<ui.CursorIntent> = []
+        // Side bar edge, Claude panel edge, an activity bar button, then the editor text.
+        for p in [(side_edge, 300.0f32), (claude_edge, 300.0), (24.0, 57.0), (side_edge + 100.0, 200.0)] {
+            w.input_with(mut s, .Move { x: p.0, y: p.1 }, draw, |mut s, move msg, move cmds| { let q = move cmds; s.update(move msg, mut q); q })
+            let _ = w.step_with(s, mut sh, text, draw)
+            let (found, over) = w.cursor_intent()
+            seen.push(window_cursor(found, over))
+        }
+        assert seen[0] == .ResizeEW
+        assert seen[1] == .ResizeEW
+        assert seen[2] == .Pointer
+        assert seen[3] == .Text
+        // The 4pt edge can be grabbed 3pt either side of what is drawn, and dragged from there.
+        let left = ACT_W + s.side_w()
+        for x in [left - 2.5, left + SIDE_BORDER_W + 2.5] {
+            w.input_with(mut s, .Move { x, y: 300.0 }, draw, |mut s, move msg, move cmds| { let q = move cmds; s.update(move msg, mut q); q })
+            let _ = w.step_with(s, mut sh, text, draw)
+            let (found, _) = w.cursor_intent()
+            assert found == .ResizeEW
+        }
+        let before = s.side_w()
+        let grab = left + SIDE_BORDER_W + 2.5
+        w.input_with(mut s, .Down { x: grab, y: 300.0 }, draw, |mut s, move msg, move cmds| { let q = move cmds; s.update(move msg, mut q); q })
+        w.input_with(mut s, .Move { x: grab + 40.0, y: 300.0 }, draw, |mut s, move msg, move cmds| { let q = move cmds; s.update(move msg, mut q); q })
+        w.input_with(mut s, .Up { x: grab + 40.0, y: 300.0 }, draw, |mut s, move msg, move cmds| { let q = move cmds; s.update(move msg, mut q); q })
+        assert s.side_w() == before + 40.0
+        let _ = w.step_with(s, mut sh, text, draw)
+        // The terminal panel's top edge resizes up and down.
+        let sash = false
+        let y: f32 = 300.0
+        while y < 700.0 && !sash {
+            w.input_with(mut s, .Move { x: side_edge + 100.0, y }, draw, |mut s, move msg, move cmds| { let q = move cmds; s.update(move msg, mut q); q })
+            let _ = w.step_with(s, mut sh, text, draw)
+            let (found, _) = w.cursor_intent()
+            sash = found == .ResizeNS
+            y += 3.0
+        }
+        assert sash
+    }
+}
