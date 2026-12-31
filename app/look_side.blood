@@ -72,6 +72,7 @@ pub fn App.look_side(mut s: App, move act: aorta.chrome.SideAct, mut cmds: ui.Cm
         }
         .Scroll { dy } => s.explorer_wheel(dy),
         .PointerDown { x, y, clicks, ctrl, shift } => s.explorer_act(.PointerDown { x, y, clicks, ctrl, shift }, mut cmds),
+        .ContextMenu { y, wx, wy, .. } => s.open_explorer_menu(y, wx, wy, mut cmds),
         .PointerMove { x, y } => s.explorer_act(.PointerMove { x, y }, mut cmds),
         .PointerLeave => s.explorer.hover_key = "",
         .PointerUp { x, y } => s.explorer_act(.PointerUp { x, y }, mut cmds),

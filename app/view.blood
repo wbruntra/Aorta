@@ -358,6 +358,7 @@ fn explorer_window_act(act: aorta.chrome.SideAct, folder: u64, skip: u64) -> aor
         .PointerDown { x, y, clicks, ctrl, shift } => .PointerDown { x, y: y + dy, clicks, ctrl, shift }
         .PointerMove { x, y } => .PointerMove { x, y: y + dy }
         .PointerUp { x, y } => .PointerUp { x, y: y + dy }
+        .ContextMenu { x, y, wx, wy } => .ContextMenu { x, y: y + dy, wx, wy }
         .Row { section, row } => .Row { section, row: if section == folder { row + skip } else { row } }
         .ToggleRow { section, row } => .ToggleRow { section, row: if section == folder { row + skip } else { row } }
         _ => act

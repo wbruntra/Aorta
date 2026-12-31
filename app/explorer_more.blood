@@ -99,6 +99,12 @@ pub struct ExplorerUi {
     /// Row key under the pointer (live rows have no per-row hit controls, so hover comes from raw
     /// pointer moves). Empty when the pointer left the list, is dragging, or the list scrolled.
     pub hover_key: str = ""
+    /// The row the right-click menu was opened on.
+    pub menu_path: str = ""
+    /// Text for the window loop to put on the clipboard.
+    pub copy_out: str = ""
+    /// A path for the window loop to show in the system file manager.
+    pub reveal_out: str = ""
     pub job: ExplorerJobUi = ExplorerJobUi {}
     pub outbox: Vec<ExplorerJob> = []
     pub next_job: u64 = 1u64
@@ -827,6 +833,107 @@ priv fn App.explorer_down_key(mut s: App, key: str, x: f32, y: f32, clicks: u32,
     }
 }
 
+/// The right-click menu of the row at content height `y`, placed at window point `(wx, wy)`.
+fn App.open_explorer_menu(mut s: App, y: f32, wx: f32, wy: f32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    if !(s.explorer.tree.edit.kind is .None) {
+        s.explorer.tree.cancel_edit()
+        s.explorer.edit = ui.TextField {}
+    }
+    let .Some(key) = explorer_key_at_content(s, y) else { return }
+    let .Some(at) = s.explorer.tree.row_pos(key.clone()) else { return }
+    let row = s.explorer.tree.rows[at]
+    if row.path.is_empty() { return }
+    // A right click on a selected row keeps the selection, so Cut, Copy and Delete act on all of it.
+    if !s.explorer.tree.in_multi(key.clone()) { let _ = s.explorer.tree.click(key.clone(), false, false) }
+    else { s.explorer.tree.focus = .Some(key.clone()) }
+    s.explorer.menu_path = s.explorer.tree.focused_path()
+    cmds.focus(explorer_view_id(s))
+
+    let file = row.kind is .File || row.kind is .Editor
+    let entry = row.kind is .File || row.kind is .Dir
+    let items: Vec<aorta.menus.Item> = []
+    if file {
+        items.push(aorta.menus.act("explorer.ctx.open", "Open", ""))
+        items.push(aorta.menus.act("explorer.ctx.openToSide", "Open to the Side", ""))
+    }
+    items.push(aorta.menus.act("explorer.ctx.reveal", "Open Containing Folder", ""))
+    items.push(aorta.menus.act("explorer.ctx.terminal", "Open in Integrated Terminal", ""))
+    items.push(aorta.menus.sep())
+    if entry {
+        items.push(aorta.menus.act("explorer.ctx.cut", "Cut", "Ctrl+X"))
+        items.push(aorta.menus.act("explorer.ctx.copy", "Copy", "Ctrl+C"))
+    }
+    if row.kind is .Dir || row.kind is .Root {
+        items.push(aorta.menus.act_on("explorer.ctx.paste", "Paste", "Ctrl+V", s.explorer.tree.can_paste()))
+    }
+    items.push(aorta.menus.sep())
+    items.push(aorta.menus.act("explorer.ctx.copyPath", "Copy Path", ""))
+    items.push(aorta.menus.act("explorer.ctx.copyRelativePath", "Copy Relative Path", ""))
+    if entry {
+        items.push(aorta.menus.sep())
+        items.push(aorta.menus.act("explorer.ctx.rename", "Rename...", "F2"))
+        items.push(aorta.menus.act("explorer.ctx.delete", "Delete", "Del"))
+    }
+    s.frame.menu_index = FRAME_MENU_CURSOR
+    s.look.menu_x = wx
+    s.look.menu_y = wy
+    s.install_menu(move items, mut cmds)
+}
+
+/// Carry out a row picked from the Explorer's right-click menu.
+fn App.explorer_menu_pick(mut s: App, id: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, aorta.files.FilesShell } {
+    let path = s.explorer.menu_path.clone()
+    if path.is_empty() { return }
+    let is_dir = try { let st = std.sys.Fs.stat(path.clone())?; st.kind is .Dir } catch { _ => false }
+    cmds.focus(explorer_view_id(s))
+    let chord = ui.Mods { cmd: true }
+    match id {
+        "explorer.ctx.open" => { s.look_side_focus = false; s.open_path(path); cmds.focus(code_id()) }
+        "explorer.ctx.openToSide" => {
+            if s.has_file() { let _ = s.split_editor(.Horizontal) }
+            s.look_side_focus = false
+            s.open_path(path)
+            cmds.focus(code_id())
+        }
+        "explorer.ctx.reveal" => s.explorer.reveal_out = path
+        "explorer.ctx.terminal" => {
+            let _ = s.terms.open(if is_dir { path } else { aorta.files.parent_dir(path) })
+            s.look_side_focus = false
+            s.panel = true
+            s.panel_view = .Terminal
+            cmds.focus(terminal_id())
+        }
+        "explorer.ctx.cut" => s.explorer_key(.Char { ch: 120u32 }, chord, mut cmds)
+        "explorer.ctx.copy" => s.explorer_key(.Char { ch: 99u32 }, chord, mut cmds)
+        "explorer.ctx.paste" => s.explorer_key(.Char { ch: 118u32 }, chord, mut cmds)
+        "explorer.ctx.copyPath" | "explorer.ctx.copyRelativePath" => {
+            let paths = s.explorer.tree.selected_paths()
+            if paths.len() < 2u64 { paths = [path] }
+            let out = ""
+            for i in 0..paths.len() {
+                if i > 0u64 { out.push("\n") }
+                if id == "explorer.ctx.copyPath" { out.push(paths[i].clone()) }
+                else { out.push(relative_to(s.root, paths[i])) }
+            }
+            s.explorer.copy_out = out
+        }
+        "explorer.ctx.rename" => s.explorer_start_rename(mut cmds)
+        "explorer.ctx.delete" => s.explorer_key(.Delete, ui.Mods {}, mut cmds)
+        _ => ()
+    }
+}
+
+/// `path` as written from the folder `root`; "." for the folder itself.
+priv fn relative_to(root: str, path: str) -> str {
+    let n = root.len()
+    if path == root { return "." }
+    if n > 0u64 && path.starts_with(root.clone()) && path.len() > n {
+        if root.ends_with("/") || root.ends_with("\\") { return path[n..path.len()].clone() }
+        if path.byte(n) == 47u8 || path.byte(n) == 92u8 { return path[n + 1u64..path.len()].clone() }
+    }
+    path.clone()
+}
+
 /// Accessibility/Enter activation of a row key (no pointer).
 priv fn App.explorer_row_key(mut s: App, key: str, clicks: u32, ctrl: bool, shift: bool, twisty: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, aorta.files.FilesShell } {
     let .Some(at) = s.explorer.tree.row_pos(key.clone()) else { return }
@@ -1459,6 +1566,38 @@ test "explorer adapter: deleting a folder runs as a background job with progress
         s.explorer.outbox.clear()
         std.sync.Channel.close(reps)
         std.sync.Channel.release(move reps)
+    }
+}
+
+test "explorer adapter: right click opens a menu that copies the path and relative path" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-app-explorer-menu-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = aorta.explorer.norm_path(dir.path())
+        std.sys.Fs.make_dir_all(std.path.join(root, "notes"))?
+        let file = std.path.join(std.path.join(root, "notes"), "part1.md")
+        std.sys.write_text(file.clone(), "x")?
+        let cmds = ui.Cmds.new<Msg>()
+        let s = App {}
+        s.open_folder(root.clone())
+        s.update(.Nothing, mut cmds)
+        assert s.explorer.tree.reveal(file.clone())
+        // Right click down the list until the menu lands on the file's row.
+        let y: f32 = 0.0
+        while y < 400.0 && s.explorer.menu_path != file {
+            s.update(.LookSide { act: .ContextMenu { x: 60.0, y, wx: 60.0, wy: y } }, mut cmds)
+            y += 11.0
+        }
+        assert s.explorer.menu_path == file && s.look.menu.open && !s.has_file()
+        let names: Vec<str> = []
+        for i in 0..s.frame.items.len() { names.push(s.frame.items[i].label.clone()) }
+        assert names.contains("Open Containing Folder") && names.contains("Copy Relative Path")
+        for i in 0..s.frame.items.len() {
+            if s.frame.items[i].id == "explorer.ctx.copyRelativePath" { s.frame_menu(.Pick { ix: i.to_u32() }, mut cmds); break }
+        }
+        assert s.explorer.copy_out == "notes/part1.md"
+        s.explorer_menu_pick("explorer.ctx.copyPath", mut cmds)
+        assert s.explorer.copy_out == file
     }
 }
 

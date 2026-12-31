@@ -77,6 +77,7 @@ fn App.navigate_frame(mut s: App, forward: bool, mut cmds: ui.Cmds<Msg>) {
 
 /// Whether the app has a handler for a menu command: a frame action or an app/palette command.
 fn frame_supports(id: str) -> bool {
+    if id.starts_with("explorer.ctx.") { return true }
     if frame_command(id) != "" { return true }
     let commands = app_commands()
     for j in 0..commands.len() { if commands[j].id == id { return true } }
@@ -282,6 +283,7 @@ pub fn App.frame_menu(mut s: App, act: aorta.chrome.MenuAct, mut cmds: ui.Cmds<M
     let item = s.frame.items[ix.to_u64()]
     if item.kind is .Submenu { s.install_menu(item.children.clone(), mut cmds); return }
     let id = item.id.clone()
+    if id.starts_with("explorer.ctx.") { s.explorer_menu_pick(id, mut cmds); return }
     let next: Msg = match id {
         "workbench.action.showCommands" => .ShowPalette { prefix: ">" }
         "workbench.action.openGlobalKeybindings" => { s.open_shortcuts(mut cmds); .Nothing }

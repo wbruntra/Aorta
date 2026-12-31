@@ -1208,6 +1208,18 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
                 r.invalidate(ui.app.MAIN)
             }
         }
+        // Copy Path and Open Containing Folder from the Explorer's right-click menu.
+        if !s.explorer.copy_out.is_empty() {
+            let text = std.mem.take(mut s.explorer.copy_out)
+            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
+        }
+        if !s.explorer.reveal_out.is_empty() {
+            let path = std.mem.take(mut s.explorer.reveal_out)
+            let os = std.os.target_os()
+            let cmd = std.sys.command(if os == 1u8 { "open" } else if os == 2u8 { "explorer.exe" } else { "xdg-open" })
+            cmd.args = if os == 1u8 { ["-R", path] } else if os == 2u8 { ["/select,$path"] } else { [aorta.files.parent_dir(path)] }
+            if update_spawn_detached(cmd) is .Err(_) { s.say("The folder could not be opened.", true) }
+        }
         // A web link clicked in the Claude panel; the Markdown parser allows only safe schemes.
         if !s.claude.open_url.is_empty() {
             let url = std.mem.take(mut s.claude.open_url)

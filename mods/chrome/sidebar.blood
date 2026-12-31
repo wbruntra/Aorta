@@ -229,6 +229,8 @@ pub enum SideAct {
     PointerLeave
     PointerUp { x: f32, y: f32 }
     PointerCancel
+    /// Right click: `y` as for `PointerDown`, `wx`/`wy` in window points to place the menu.
+    ContextMenu { x: f32, y: f32, wx: f32, wy: f32 }
     Key { key: ui.KeyIn, mods: ui.Mods }
     Text { text: str }
     Edit { change: ui.FieldChange }
@@ -657,6 +659,8 @@ pub fn side_sections_live_view<M>(mut v: ui.View<M>, sections: Vec<SideSection>,
         v.on_input { move e => match e.kind {
             .Down { button, clicks } => if button == .Left {
                 .Send(send(.PointerDown { x: e.x, y: e.y + top, clicks: clicks, ctrl: e.mods.cmd || e.mods.ctrl, shift: e.mods.shift }))
+            } else if button == .Right {
+                .Send(send(.ContextMenu { x: e.x, y: e.y + top, wx: e.rect.x + e.x, wy: e.rect.y + e.y }))
             } else { .Pass }
             .Move => .Send(send(.PointerMove { x: e.x, y: e.y + top }))
             .Leave => .Send(send(.PointerLeave))
