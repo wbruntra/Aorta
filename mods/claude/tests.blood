@@ -364,3 +364,53 @@ test "the message box cursor blinks, and shows solid as soon as something is typ
     c.act(.Focused { on: false }, "/tmp/w", true)
     assert !c.focused
 }
+
+test "an MCP call is one line that keeps its input and result until opened" {
+    let c = chat_with("search")
+    let _ = c.hear(.Message { gen: c.gen, body: parse(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"m1","name":"mcp__claude_ai_Gmail__search_threads","input":{"query":"from:sam","pageSize":5}}]}}"#) })
+    let _ = c.hear(.Message { gen: c.gen, body: parse(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"m1","content":"{\"threads\":[1,2]}"}]}}"#) })
+    assert c.entries.len() == 2
+    assert c.entries[1].text == "Gmail · search_threads  query: from:sam, pageSize: 5"
+    assert c.entries[1].input.contains("\n") && c.entries[1].output.contains("threads")
+    assert !c.entries[1].open
+    c.act(.Expand { entry: 1, back: 38.0 }, "/tmp/w", true)
+    assert c.entries[1].open && c.back == 38.0
+    c.act(.Expand { entry: 1, back: 0.0 }, "/tmp/w", true)
+    assert !c.entries[1].open
+}
+
+test "a failed MCP call says why on its line, and a long result is cut short" {
+    let c = chat_with("go")
+    c.apply(.Tool { id: "m2", name: "mcp__github__get_me", detail: "{}", about: "", change: Change {} })
+    c.apply(.ToolOutput { id: "m2", text: "Bad credentials\nsecond line", failed: true })
+    assert c.entries.len() == 2 && c.entries[1].failed
+    assert c.entries[1].text == "github · get_me  failed: Bad credentials second line"
+    let long = ""
+    for _ in 0..1000u64 { long.push("abcdefghij") }
+    c.apply(.ToolOutput { id: "m2", text: long, failed: false })
+    assert c.entries[1].output.len() < 4100 && c.entries[1].output.ends_with("cut short")
+}
+
+test "a resumed conversation folds its MCP calls too" {
+    let log = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"m3\",\"name\":\"mcp__kb__search\",\"input\":{\"q\":\"x\"}}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"m3\",\"content\":\"found\"}]}}"
+    let entries = session_entries(log, "/tmp/w")
+    assert entries.len() == 1 && entries[0].mcp && entries[0].output == "found"
+}
+
+test "clicking an IN/OUT box with long lines opens it and closes it again" {
+    let c = chat_with("run")
+    c.apply(.Tool { id: "b1", name: "Bash", detail: "ls", about: "List", change: Change {} })
+    assert c.entries[2].who == .Input && !c.entries[2].open
+    c.act(.Expand { entry: 2, back: 19.0 }, "/tmp/w", true)
+    assert c.entries[2].open && c.back == 19.0
+    c.act(.Expand { entry: 2, back: 0.0 }, "/tmp/w", true)
+    assert !c.entries[2].open
+}
+
+test "scrolled to the bottom, the newest row fits inside the list" {
+    // 40 rows of 19 points in a list that is not a whole number of rows high.
+    let list_h: f32 = 500.0
+    let first = first_row(40.0 * 19.0 - list_h)
+    assert (40 - first).to_f32() * 19.0 <= list_h
+    assert first_row(0.0) == 0 && first_row(38.0) == 2
+}

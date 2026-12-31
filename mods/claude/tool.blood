@@ -1,0 +1,84 @@
+/// MCP tool calls, kept to one line in the transcript until clicked.
+namespace aorta.claude
+
+priv const SUMMARY_CHARS: u64 = 90
+priv const DETAIL_LINES: u64 = 40
+priv const DETAIL_BYTES: u64 = 4000
+
+pub fn is_mcp(name: str) -> bool { name.starts_with("mcp__") }
+
+/// `mcp__claude_ai_Gmail__search_threads` as "Gmail · search_threads".
+pub fn mcp_label(name: str) -> str {
+    let rest = name[5..name.len()].clone()
+    let at = rest.find("__") ?? rest.len()
+    let server = rest[0..at].clone()
+    if server.starts_with("claude_ai_") { server = server[10..server.len()].clone() }
+    let words = std.text.join(words_of(server, "_"), " ")
+    if at == rest.len() { return words }
+    let tool = rest[at + 2..rest.len()].clone()
+    "$words · $tool"
+}
+
+priv fn words_of(text: str, by: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in std.text.split_views(text, by.clone()) {
+        if !word.is_empty() { out.push(word.to_owned()) }
+    }
+    out
+}
+
+/// The start of `text` on one line.
+priv fn one_line(text: str) -> str {
+    let flat = std.text.join(words_of(std.text.join(words_of(text, "\n"), " "), " "), " ")
+    if flat.len() <= SUMMARY_CHARS { return flat }
+    let cut = flat.floor_char_boundary(SUMMARY_CHARS)
+    "${flat[0..cut]}…"
+}
+
+/// The arguments as "name: value" pairs.
+priv fn summary(input: str) -> str {
+    let v: std.json.Value = std.json.Value.parse(input.clone()) ?? .Null
+    let parts: Vec<str> = []
+    match v {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            let value = values.get(i).as_str() ?? values.get(i).encode()
+            parts.push("$key: $value")
+        }
+        _ => ()
+    }
+    one_line(std.text.join(parts, ", "))
+}
+
+/// JSON indented, and anything long cut short, for the opened call.
+priv fn readable(text: str) -> str {
+    let trimmed = text.trim().clone()
+    let json = trimmed.starts_with("{") || trimmed.starts_with("[")
+    let shown = if json { std.json.format_pretty(trimmed.clone()) ?? trimmed.clone() } else { trimmed }
+    // A single huge line would wrap into thousands of rows, so bytes are limited too.
+    if shown.len() > DETAIL_BYTES {
+        let cut = shown.floor_char_boundary(DETAIL_BYTES)
+        let head = preview_lines(shown[0..cut].clone(), DETAIL_LINES)
+        return "$head\n… cut short"
+    }
+    preview_lines(shown, DETAIL_LINES)
+}
+
+/// The transcript entry for a call. Its text is the closed line.
+pub fn mcp_entry(name: str, input: str, call: str) -> Entry {
+    let label = mcp_label(name)
+    let about = summary(input)
+    Entry { who: .Tool, text: "$label  $about", mcp: true, input: readable(input), call: call.clone() }
+}
+
+/// Keep a call's result with it. A failure also says why on the closed line.
+pub fn Entry.finish(mut e: Entry, result: str, failed: bool) {
+    e.output = if result.trim().is_empty() { "(no text output)" } else { readable(result) }
+    if failed {
+        e.failed = true
+        let at = e.text.find("  ") ?? e.text.len()
+        let label = e.text[0..at].clone()
+        let why = one_line(result)
+        e.text = "$label  failed: $why"
+    }
+}

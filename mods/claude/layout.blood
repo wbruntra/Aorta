@@ -30,6 +30,10 @@ pub struct Line {
     pub boxed: u8 = 0
     /// For box rows: 1 the top border, 2 the bottom, 3 a divider inside.
     pub edge: u8 = 0
+    /// The arrow on an MCP call's line: 0 none, 1 closed, 2 open.
+    pub chevron: u8 = 0
+    /// A row of an IN/OUT box with long lines: clicking it shows them whole or cut short.
+    pub fold: bool = false
     /// Room is left on the left for the timeline; `dot`, `above` and `below` are what it shows.
     pub rail: bool = false
     pub dot: bool = false

@@ -20,6 +20,13 @@ pub struct Entry {
     pub linked: bool = false
     /// The tool call this belongs to, to place its output.
     pub call: str = ""
+    /// An MCP call: one line until `open`, when its input and result show under it.
+    pub mcp: bool = false
+    pub input: str = ""
+    /// Empty until the result arrives.
+    pub output: str = ""
+    pub open: bool = false
+    pub failed: bool = false
     /// A reply's Markdown, parsed from the first `parsed` bytes of `text`.
     pub paras: Vec<Para> = []
     pub parsed: u64 = 0
@@ -57,6 +64,8 @@ pub enum Act {
     Interrupt
     NewChat
     Scroll { delta: f32, max: f32 }
+    /// Open or close an MCP call, or an IN/OUT box with long lines. `back` is the scroll position that keeps its line in place.
+    Expand { entry: u64, back: f32 }
     ToggleContext
     Mention { path: str }
     ToggleMenu { menu: Menu }
@@ -353,6 +362,11 @@ pub fn Chat.act(mut c: Chat, move act: Act, root: str, trusted: bool) {
             }
         }
         .NewChat => c.reset()
+        .Expand { entry, back } => if entry < c.entries.len()
+            && (c.entries[entry].mcp || c.entries[entry].who == .Input || c.entries[entry].who == .Output) {
+            c.entries[entry].open = !c.entries[entry].open
+            c.back = back
+        }
         .Scroll { delta, max } => {
             let next = c.back - delta
             c.back = if next < 0.0 { 0.0 } else if next > max { max } else { next }
@@ -492,6 +506,10 @@ pub fn Chat.hear(mut c: Chat, move note: Note) -> bool {
 /// Put a command's output under it. Other tools only say something when they fail.
 fn Chat.output(mut c: Chat, id: str, text: str, failed: bool) {
     for i in 0..c.entries.len() {
+        if c.entries[i].mcp && !id.is_empty() && c.entries[i].call == id {
+            c.entries[i].finish(text, failed)
+            return
+        }
         if c.entries[i].who == .Input && !id.is_empty() && c.entries[i].call == id {
             let shown = if text.trim().is_empty() { "(no output)" } else { preview_lines(text, 6) }
             let entry = Entry { who: .Output, text: move shown, call: id.clone() }
@@ -526,6 +544,11 @@ pub fn Chat.apply(mut c: Chat, move event: Event) {
             }
             // The questions themselves appear in the card and the answer below it.
             if name == "AskUserQuestion" { return }
+            if is_mcp(name) {
+                c.entries.push(mcp_entry(name, detail, id))
+                c.back = 0.0
+                return
+            }
             if name == "Bash" {
                 c.add(.Tool, "$name  $about")
                 c.entries.push(Entry { who: .Input, text: preview_lines(detail, 6), call: id.clone() })
