@@ -1,0 +1,1292 @@
+/// `aorta.portsync`:
+/// 1. Fast ANSI-aware dev-server port detection (`scan_terminal_ports`) and local ports panel
+///    state (`PortRegistry`, `std.Storable`).
+/// 2. Local-first 3-way JSON settings merger (`merge_settings_three_way`) with conflict
+///    tracking (`SyncConflict`) and `.KeepLocal` / `.KeepRemote` resolution.
+/// 3. Secret and machine-specific key redaction (`ignored_keys`) and versioned portable JSON
+///    bundle serialization (`SyncBundle`).
+namespace aorta.portsync
+
+pub const SYNC_SCHEMA_VERSION: u64 = 1
+
+// -------------------------------------------------------------------------------------------------
+// Part 1: ANSI-aware dev-server port detection & PortRegistry
+
+@derive(Copy, Eq, Show)
+pub enum Protocol {
+    Http
+    Https
+    Tcp
+}
+
+pub fn Protocol.to_str(p: Protocol) -> str {
+    match p {
+        .Http => "http"
+        .Https => "https"
+        .Tcp => "tcp"
+    }
+}
+
+priv fn Protocol.rank(p: Protocol) -> u8 {
+    match p {
+        .Tcp => 1u8
+        .Http => 2u8
+        .Https => 3u8
+    }
+}
+
+@derive(Eq, Show)
+pub struct DetectedPort {
+    pub port: u16
+    pub protocol: Protocol
+    pub host: str
+    pub local_url: str
+}
+
+@derive(Eq, Show)
+pub struct PortEntry {
+    pub port: u16
+    pub protocol: Protocol
+    pub label: str = ""
+    pub local_url: str
+    pub source_terminal_id: u64 = 0
+    pub auto_detected: bool = true
+    pub pinned: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PanelRow {
+    pub port: u16
+    pub port_text: str
+    pub protocol_text: str
+    pub label: str
+    pub local_url: str
+    pub browser_url: str
+    pub pinned: bool
+    pub auto_detected: bool
+    pub source_terminal_id: u64
+    pub display_line: str
+}
+
+/// Plain owned port panel state, safe inside `ui.app.Runner`'s `S` (`std.Storable`).
+@derive(Eq, Show)
+pub struct PortRegistry {
+    pub entries: Vec<PortEntry> = []
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_space_or_tab(b: u8) -> bool {
+    b == ' ' || b == 9u8
+}
+
+priv fn is_host_prefix_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == ':'
+}
+
+priv fn match_ascii_ci(bytes: [u8], at: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if at + nb.len() > bytes.len() { return false }
+    for k in 0..nb.len() {
+        if ascii_lower_byte(bytes[at + k]) != ascii_lower_byte(nb[k]) { return false }
+    }
+    true
+}
+
+priv fn match_ascii_exact(bytes: [u8], at: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if at + nb.len() > bytes.len() { return false }
+    for k in 0..nb.len() {
+        if bytes[at + k] != nb[k] { return false }
+    }
+    true
+}
+
+/// Strips ANSI escape sequences (CSI, OSC, DCS/APC/PM/SOS, 2-byte ESC, charset designation)
+/// while preserving UTF-8 payloads (such as Vite's `➜` or Next.js `▲`).
+pub fn strip_ansi(input: str) -> str {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    if n == 0 { return "" }
+    if std.bytes.find_byte(bytes, 0, n, 0x1Bu8) >= n {
+        return input.clone()
+    }
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    let plain_start: u64 = 0
+    while i < n {
+        if bytes[i] != 0x1Bu8 {
+            i += 1
+            continue
+        }
+        if i > plain_start {
+            out.push_utf8_lossy(bytes[plain_start..i])
+        }
+        i += 1
+        if i >= n {
+            plain_start = n
+            break
+        }
+        let kind: u8 = bytes[i]
+        if kind == '[' {
+            // CSI: ESC [ params intermediate final(0x40..=0x7E)
+            i += 1
+            while i < n && bytes[i] >= 0x20u8 && bytes[i] <= 0x3Fu8 {
+                i += 1
+            }
+            if i < n && bytes[i] >= 0x40u8 && bytes[i] <= 0x7Eu8 {
+                i += 1
+            }
+        } else if kind == ']' || kind == 'P' || kind == '_' || kind == '^' || kind == 'X' {
+            // OSC / DCS / APC / PM / SOS: terminated by BEL (0x07) or ST (ESC \)
+            i += 1
+            while i < n {
+                if bytes[i] == 0x07u8 {
+                    i += 1
+                    break
+                }
+                if bytes[i] == 0x1Bu8 && i + 1 < n && bytes[i + 1] == '\\' {
+                    i += 2
+                    break
+                }
+                i += 1
+            }
+        } else if kind == '(' || kind == ')' || kind == '*' || kind == '+' {
+            // G0..G3 charset designation: ESC <kind> <final>
+            i += 1
+            if i < n { i += 1 }
+        } else {
+            // Single-character ESC sequence (e.g. ESC c, ESC M, ESC 7, ESC =)
+            i += 1
+        }
+        plain_start = i
+    }
+    if plain_start < n {
+        out.push_utf8_lossy(bytes[plain_start..n])
+    }
+    out.finish()
+}
+
+/// Parses a TCP port `1..=65535` at `at`, returning `(port, end_offset)`.
+/// Rejects leading zeros (`0`, `080`), numbers > 65535, version-like dotted numbers (`80.1.2`),
+/// and identifier-suffixed digits (`8080foo`).
+priv fn parse_port_at(bytes: [u8], at: u64) -> Option<(u16, u64)> {
+    let n: u64 = bytes.len()
+    if at >= n { return .None }
+    let first: u8 = bytes[at]
+    if first < '1' || first > '9' { return .None }
+    let val: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = at
+    while i < n && is_ascii_digit(bytes[i]) {
+        digits += 1
+        if digits > 5 { return .None }
+        val = val * 10 + (bytes[i] - '0').to_u64()
+        i += 1
+    }
+    if val < 1 || val > 65535 { return .None }
+    if i < n {
+        let next: u8 = bytes[i]
+        if next == '.' && i + 1 < n && is_ascii_digit(bytes[i + 1]) { return .None }
+        if is_ascii_alpha(next) || next == '_' { return .None }
+    }
+    .Some((val.to_u16(), i))
+}
+
+priv fn browser_host_for(host: str) -> str {
+    if host == "0.0.0.0" || host == "::" || host == "[::]" || host == "localhost" {
+        "localhost"
+    } else if host == "::1" || host == "[::1]" {
+        "[::1]"
+    } else {
+        host.clone()
+    }
+}
+
+priv fn format_local_url(protocol: Protocol, host: str, port: u16) -> str {
+    let bhost = browser_host_for(host)
+    match protocol {
+        .Http => "http://${bhost}:${port}"
+        .Https => "https://${bhost}:${port}"
+        .Tcp => "${bhost}:${port}"
+    }
+}
+
+priv fn host_specificity(host: str) -> u8 {
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
+        2u8
+    } else {
+        1u8
+    }
+}
+
+priv fn line_scheme_hint(line: [u8]) -> Protocol {
+    let n: u64 = line.len()
+    for i in 0..n {
+        if match_ascii_ci(line, i, "https") {
+            let prev_ok = i == 0 || !is_ascii_alpha(line[i - 1])
+            let next_ok = i + 5 >= n || !is_ascii_alpha(line[i + 5])
+            if prev_ok && next_ok { return .Https }
+        }
+    }
+    for i in 0..n {
+        if match_ascii_ci(line, i, "http") {
+            let prev_ok = i == 0 || !is_ascii_alpha(line[i - 1])
+            let next_ok = i + 4 >= n || !is_ascii_alpha(line[i + 4])
+            if prev_ok && next_ok { return .Http }
+        }
+    }
+    .Tcp
+}
+
+/// Tries to match a recognized loopback/bind host starting at `at`, returning `(canonical_host, end_of_host)`.
+priv fn match_bind_host(bytes: [u8], at: u64) -> Option<(str, u64)> {
+    if match_ascii_ci(bytes, at, "localhost") {
+        return .Some(("localhost", at + 9))
+    }
+    if match_ascii_exact(bytes, at, "127.0.0.1") {
+        return .Some(("127.0.0.1", at + 9))
+    }
+    if match_ascii_exact(bytes, at, "0.0.0.0") {
+        return .Some(("0.0.0.0", at + 7))
+    }
+    if match_ascii_exact(bytes, at, "[::1]") {
+        return .Some(("[::1]", at + 5))
+    }
+    if match_ascii_exact(bytes, at, "[::]") {
+        return .Some(("[::]", at + 4))
+    }
+    .None
+}
+
+priv fn record_detected(mut out: Vec<DetectedPort>, port: u16, protocol: Protocol, host: str) {
+    let local_url = format_local_url(protocol, host, port)
+    for idx in 0..out.len() {
+        if out[idx].port == port {
+            let existing = out[idx].clone()
+            let new_rank = Protocol.rank(protocol)
+            let old_rank = Protocol.rank(existing.protocol)
+            let better_proto = new_rank > old_rank
+            let same_proto_better_host = new_rank == old_rank && host_specificity(host) > host_specificity(existing.host)
+            if better_proto || same_proto_better_host {
+                let best_proto = if new_rank >= old_rank { protocol } else { existing.protocol }
+                let best_host = if host_specificity(host) >= host_specificity(existing.host) { host } else { existing.host }
+                out[idx] = DetectedPort {
+                    port,
+                    protocol: best_proto,
+                    host: best_host.clone(),
+                    local_url: format_local_url(best_proto, best_host, port),
+                }
+            }
+            return
+        }
+    }
+    out.push(DetectedPort { port, protocol, host: host.clone(), local_url })
+}
+
+priv fn skip_spaces(bytes: [u8], at: u64) -> u64 {
+    let i = at
+    while i < bytes.len() && is_ascii_space_or_tab(bytes[i]) { i += 1 }
+    i
+}
+
+priv fn scan_line_ports(line_str: str, mut out: Vec<DetectedPort>) {
+    let line: [u8] = line_str
+    let n: u64 = line.len()
+    if n == 0 { return }
+    let hint: Option<Protocol> = .None
+    let i: u64 = 0
+    while i < n {
+        // 1. Explicit URL scheme: http(s)://<host>:<port>
+        if match_ascii_ci(line, i, "https://") || match_ascii_ci(line, i, "http://") {
+            let prev_ok = i == 0 || !is_ascii_alnum(line[i - 1])
+            if prev_ok {
+                let is_https = ascii_lower_byte(line[i + 4]) == 's'
+                let scheme_len: u64 = if is_https { 8 } else { 7 }
+                let proto = if is_https { Protocol.Https } else { Protocol.Http }
+                if match_bind_host(line, i + scheme_len) is .Some((host, h_end)) {
+                    if h_end < n && line[h_end] == ':' {
+                        if parse_port_at(line, h_end + 1) is .Some((port, p_end)) {
+                            record_detected(mut out, port, proto, host)
+                            i = p_end
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Bare <host>:<port> (localhost, 127.0.0.1, 0.0.0.0, [::], [::1])
+        let bare_prev_ok = i == 0 || !is_host_prefix_char(line[i - 1])
+        if bare_prev_ok {
+            if match_bind_host(line, i) is .Some((host, h_end)) {
+                if h_end < n && line[h_end] == ':' {
+                    if parse_port_at(line, h_end + 1) is .Some((port, p_end)) {
+                        let proto = match hint {
+                            .Some(p) => p
+                            .None => {
+                                let p = line_scheme_hint(line)
+                                hint = .Some(p)
+                                p
+                            }
+                        }
+                        record_detected(mut out, port, proto, host)
+                        i = p_end
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 3. "listening on port NNNN" (case-insensitive, optional ':' after port)
+        let word_prev_ok = i == 0 || !is_ascii_alnum(line[i - 1])
+        if word_prev_ok && match_ascii_ci(line, i, "listening") {
+            let p = skip_spaces(line, i + 9)
+            if p > i + 9 && match_ascii_ci(line, p, "on") {
+                let q = skip_spaces(line, p + 2)
+                if q > p + 2 && match_ascii_ci(line, q, "port") {
+                    let after_port = q + 4
+                    if after_port < n && (is_ascii_space_or_tab(line[after_port]) || line[after_port] == ':') {
+                        let r = after_port
+                        if line[r] == ':' { r += 1 }
+                        let s = skip_spaces(line, r)
+                        if parse_port_at(line, s) is .Some((port, p_end)) {
+                            let proto = match hint {
+                                .Some(hp) => hp
+                                .None => {
+                                    let hp = line_scheme_hint(line)
+                                    hint = .Some(hp)
+                                    hp
+                                }
+                            }
+                            record_detected(mut out, port, proto, "localhost")
+                            i = p_end
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Python http.server style: "on <host> port NNNN" (0.0.0.0 / 127.0.0.1 / localhost / :: / ::1)
+        if word_prev_ok && match_ascii_ci(line, i, "on") && i + 2 < n && is_ascii_space_or_tab(line[i + 2]) {
+            let h_at = skip_spaces(line, i + 2)
+            let matched_host: Option<(str, u64)> = match match_bind_host(line, h_at) {
+                .Some(pair) => .Some(pair)
+                .None => {
+                    if match_ascii_exact(line, h_at, "::1") {
+                        .Some(("[::1]", h_at + 3))
+                    } else if match_ascii_exact(line, h_at, "::") {
+                        .Some(("[::]", h_at + 2))
+                    } else {
+                        .None
+                    }
+                }
+            }
+            if matched_host is .Some((host, h_end)) {
+                let p = skip_spaces(line, h_end)
+                if p > h_end && match_ascii_ci(line, p, "port") {
+                    let after_port = p + 4
+                    if after_port < n && (is_ascii_space_or_tab(line[after_port]) || line[after_port] == ':') {
+                        let r = after_port
+                        if line[r] == ':' { r += 1 }
+                        let s = skip_spaces(line, r)
+                        if parse_port_at(line, s) is .Some((port, p_end)) {
+                            let proto = match hint {
+                                .Some(hp) => hp
+                                .None => {
+                                    let hp = line_scheme_hint(line)
+                                    hint = .Some(hp)
+                                    hp
+                                }
+                            }
+                            record_detected(mut out, port, proto, host)
+                            i = p_end
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
+        i += 1
+    }
+}
+
+/// Scans ANSI-colored or plain terminal output for listening dev-server ports (`1..=65535`),
+/// skipping version numbers and invalid ports, and returning deduplicated `DetectedPort` items.
+pub fn scan_terminal_ports(output: str) -> Vec<DetectedPort> {
+    let clean = strip_ansi(output)
+    let out: Vec<DetectedPort> = []
+    let lines = std.text.lines(clean)
+    for line in lines {
+        scan_line_ports(line, mut out)
+    }
+    out
+}
+
+/// Returns the browser-launchable URL for `e` (e.g. `https://...` or `http://...`).
+pub fn PortEntry.open_in_browser_url(e: PortEntry) -> str {
+    match e.protocol {
+        .Https => {
+            if e.local_url.starts_with("https://") { e.local_url.clone() } else { "https://localhost:${e.port}" }
+        }
+        .Http => {
+            if e.local_url.starts_with("http://") { e.local_url.clone() } else { "http://localhost:${e.port}" }
+        }
+        .Tcp => {
+            if e.local_url.starts_with("http://") || e.local_url.starts_with("https://") {
+                e.local_url.clone()
+            } else if e.local_url.is_empty() {
+                "http://localhost:${e.port}"
+            } else {
+                "http://${e.local_url}"
+            }
+        }
+    }
+}
+
+/// Formats a clean single-line Ports Panel row for `e`.
+pub fn PortEntry.format_row(e: PortEntry) -> str {
+    let b = std.text.Builder.new()
+    if e.pinned { b.push_str("* ") }
+    b.push_str(":")
+    b.push_u64(e.port.to_u64())
+    b.push_str("  ")
+    b.push_str(Protocol.to_str(e.protocol))
+    b.push_str("  ")
+    b.push_str(e.local_url)
+    if !e.label.is_empty() {
+        b.push_str("  [")
+        b.push_str(e.label)
+        b.push_str("]")
+    }
+    if e.source_terminal_id != 0 {
+        b.push_str("  (term #")
+        b.push_u64(e.source_terminal_id)
+        b.push_str(")")
+    }
+    b.finish()
+}
+
+pub fn PortRegistry.new() -> PortRegistry {
+    PortRegistry { entries: [] }
+}
+
+pub fn PortRegistry.len(r: PortRegistry) -> u64 {
+    r.entries.len()
+}
+
+pub fn PortRegistry.is_empty(r: PortRegistry) -> bool {
+    r.entries.is_empty()
+}
+
+/// Inserts or updates a port entry, deduplicating by `port`.
+/// Returns `true` if a new port was added, `false` if an existing port was updated or invalid.
+pub fn PortRegistry.upsert(mut r: PortRegistry, entry: PortEntry) -> bool {
+    if entry.port == 0u16 { return false }
+    for idx in 0..r.entries.len() {
+        if r.entries[idx].port == entry.port {
+            let cur = r.entries[idx].clone()
+            let next_proto = if Protocol.rank(entry.protocol) >= Protocol.rank(cur.protocol) {
+                entry.protocol
+            } else {
+                cur.protocol
+            }
+            let next_label = if cur.label.is_empty() { entry.label.clone() } else { cur.label.clone() }
+            let next_url = if entry.local_url.is_empty() {
+                cur.local_url.clone()
+            } else if Protocol.rank(entry.protocol) >= Protocol.rank(cur.protocol) || cur.local_url.is_empty() {
+                entry.local_url.clone()
+            } else {
+                cur.local_url.clone()
+            }
+            let next_term = if entry.source_terminal_id != 0 { entry.source_terminal_id } else { cur.source_terminal_id }
+            let next_pinned = cur.pinned || entry.pinned
+            let next_auto = cur.auto_detected && entry.auto_detected
+            r.entries[idx] = PortEntry {
+                port: entry.port,
+                protocol: next_proto,
+                label: next_label,
+                local_url: next_url,
+                source_terminal_id: next_term,
+                auto_detected: next_auto,
+                pinned: next_pinned,
+            }
+            return false
+        }
+    }
+    let clean_url = if entry.local_url.is_empty() {
+        format_local_url(entry.protocol, "localhost", entry.port)
+    } else {
+        entry.local_url.clone()
+    }
+    r.entries.push(PortEntry {
+        port: entry.port,
+        protocol: entry.protocol,
+        label: entry.label.clone(),
+        local_url: clean_url,
+        source_terminal_id: entry.source_terminal_id,
+        auto_detected: entry.auto_detected,
+        pinned: entry.pinned,
+    })
+    true
+}
+
+/// Scans `output` from `terminal_id`, upserts all detected ports into `r`, and returns the
+/// corresponding up-to-date `PortEntry` records.
+pub fn PortRegistry.ingest_output(mut r: PortRegistry, terminal_id: u64, output: str) -> Vec<PortEntry> {
+    let detected = scan_terminal_ports(output)
+    let touched: Vec<PortEntry> = []
+    for d in detected {
+        let candidate = PortEntry {
+            port: d.port,
+            protocol: d.protocol,
+            label: "",
+            local_url: d.local_url.clone(),
+            source_terminal_id: terminal_id,
+            auto_detected: true,
+            pinned: false,
+        }
+        let _ = r.upsert(candidate)
+        if r.get(d.port) is .Some(stored) {
+            touched.push(stored)
+        }
+    }
+    touched
+}
+
+pub fn PortRegistry.add_manual(mut r: PortRegistry, port: u16, protocol: Protocol, label: str) -> bool {
+    if port == 0u16 { return false }
+    let entry = PortEntry {
+        port,
+        protocol,
+        label: label.clone(),
+        local_url: format_local_url(protocol, "localhost", port),
+        source_terminal_id: 0,
+        auto_detected: false,
+        pinned: false,
+    }
+    r.upsert(entry)
+}
+
+pub fn PortRegistry.set_label(mut r: PortRegistry, port: u16, label: str) -> bool {
+    for idx in 0..r.entries.len() {
+        if r.entries[idx].port == port {
+            r.entries[idx].label = label.clone()
+            return true
+        }
+    }
+    false
+}
+
+pub fn PortRegistry.set_pinned(mut r: PortRegistry, port: u16, pinned: bool) -> bool {
+    for idx in 0..r.entries.len() {
+        if r.entries[idx].port == port {
+            r.entries[idx].pinned = pinned
+            return true
+        }
+    }
+    false
+}
+
+pub fn PortRegistry.remove(mut r: PortRegistry, port: u16) -> bool {
+    for idx in 0..r.entries.len() {
+        if r.entries[idx].port == port {
+            let next: Vec<PortEntry> = []
+            for k in 0..r.entries.len() {
+                if k != idx { next.push(r.entries[k].clone()) }
+            }
+            r.entries = move next
+            return true
+        }
+    }
+    false
+}
+
+/// Removes unpinned auto-detected entries associated with `terminal_id`, returning how many were removed.
+pub fn PortRegistry.remove_terminal(mut r: PortRegistry, terminal_id: u64) -> u64 {
+    let removed: u64 = 0
+    let next: Vec<PortEntry> = []
+    for e in r.entries {
+        if e.source_terminal_id == terminal_id && e.auto_detected && !e.pinned {
+            removed += 1
+        } else {
+            next.push(e.clone())
+        }
+    }
+    r.entries = move next
+    removed
+}
+
+pub fn PortRegistry.clear_unpinned(mut r: PortRegistry) {
+    let next: Vec<PortEntry> = []
+    for e in r.entries {
+        if e.pinned { next.push(e.clone()) }
+    }
+    r.entries = move next
+}
+
+pub fn PortRegistry.get(r: PortRegistry, port: u16) -> Option<PortEntry> {
+    for e in r.entries {
+        if e.port == port { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn entry_comes_before(a: PortEntry, b: PortEntry) -> bool {
+    if a.pinned != b.pinned { return a.pinned }
+    a.port < b.port
+}
+
+/// Returns all entries sorted with pinned entries first, then ascending by port number.
+pub fn PortRegistry.list(r: PortRegistry) -> Vec<PortEntry> {
+    let sorted: Vec<PortEntry> = []
+    for e in r.entries { sorted.push(e.clone()) }
+    let n = sorted.len()
+    for i in 1..n {
+        let key = sorted[i].clone()
+        let j = i
+        while j > 0 && entry_comes_before(key, sorted[j - 1]) {
+            sorted[j] = sorted[j - 1].clone()
+            j -= 1
+        }
+        sorted[j] = move key
+    }
+    sorted
+}
+
+/// Formats sorted panel rows with clean display strings and open-in-browser URLs.
+pub fn PortRegistry.panel_rows(r: PortRegistry) -> Vec<PanelRow> {
+    let sorted = r.list()
+    let rows: Vec<PanelRow> = Vec.with_capacity(sorted.len())
+    for e in sorted {
+        rows.push(PanelRow {
+            port: e.port,
+            port_text: "${e.port}",
+            protocol_text: Protocol.to_str(e.protocol),
+            label: e.label.clone(),
+            local_url: e.local_url.clone(),
+            browser_url: e.open_in_browser_url(),
+            pinned: e.pinned,
+            auto_detected: e.auto_detected,
+            source_terminal_id: e.source_terminal_id,
+            display_line: e.format_row(),
+        })
+    }
+    rows
+}
+
+// -------------------------------------------------------------------------------------------------
+// Part 2: Local-First Settings Sync (3-Way Merge, Key Redaction, SyncBundle)
+
+@derive(Copy, Eq, Show)
+pub enum SyncErrorKind {
+    InvalidJson
+    InvalidRoot
+    UnsupportedVersion
+    Validation
+}
+
+@derive(Eq, Show)
+pub struct SyncError {
+    pub kind: SyncErrorKind
+    pub field: str = ""
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConflictResolution {
+    KeepLocal
+    KeepRemote
+}
+
+@derive(Eq, Show)
+pub struct SyncConflict {
+    pub key: str
+    pub base: Option<std.json.Value> = .None
+    pub local: Option<std.json.Value> = .None
+    pub remote: Option<std.json.Value> = .None
+    pub path: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct MergeResult {
+    pub merged: std.json.Value
+    pub conflicts: Vec<SyncConflict> = []
+    pub auto_merged_keys: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct RedactionReport {
+    pub sanitized_json: str
+    pub redacted_keys: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncBundle {
+    pub schema_version: u64 = SYNC_SCHEMA_VERSION
+    pub updated_at_s: u64 = 0
+    pub settings_json: str = "{}"
+    pub keybindings_json: str = "[]"
+    pub snippets_json: str = "{}"
+    pub profiles_json: str = "[]"
+}
+
+priv fn sync_err(kind: SyncErrorKind, field: str, message: str) -> SyncError {
+    SyncError { kind, field: field.clone(), message: message.clone() }
+}
+
+priv fn strip_bom(text: str) -> str {
+    if text.starts_with("\u{FEFF}") { text[3..text.len()].clone() } else { text.clone() }
+}
+
+priv fn parse_json_value(text: str, field: str) -> std.json.Value fails { SyncError } {
+    let body = strip_bom(text)
+    try { std.json.Value.parse(body)? } catch {
+        e => fail sync_err(.InvalidJson, field, "Invalid JSON in ${field}: ${e.format()}")
+    }
+}
+
+priv fn parse_json_object(text: str, field: str) -> std.json.Value fails { SyncError } {
+    let v = parse_json_value(text, field)?
+    if !v.is_object() {
+        fail sync_err(.InvalidRoot, field, "Expected a JSON object for ${field}.")
+    }
+    v
+}
+
+/// Converts a `Value.Object` into an `OrderedMap` with last-key-wins semantics.
+priv fn object_to_map(v: std.json.Value) -> std.OrderedMap<str, std.json.Value> {
+    let m: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new<str, std.json.Value>()
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                m.insert(keys.get(i).clone(), values.get(i).clone())
+            }
+        }
+        _ => {}
+    }
+    m
+}
+
+priv fn map_to_object(m: std.OrderedMap<str, std.json.Value>) -> std.json.Value {
+    let ob = std.json.object()
+    let ks = m.keys()
+    for k in ks {
+        if m.get_cloned(k) is .Some(v) {
+            ob.push(k, v)
+        }
+    }
+    ob.finish()
+}
+
+/// Semantic equality for JSON values (objects compare member-order-independently).
+pub fn json_values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value: av } => match b {
+            .Bool { value: bv } => av == bv
+            _ => false
+        }
+        .Number { value: an } => match b {
+            .Number { value: bn } => {
+                // Preserve every digit of the JSON number. Converting to f64 can make
+                // distinct settings compare equal and silently discard an edit.
+                an.text == bn.text
+            }
+            _ => false
+        }
+        .Str { value: as_ } => match b {
+            .Str { value: bs } => as_ == bs
+            _ => false
+        }
+        .List { items: al } => match b {
+            .List { items: bl } => {
+                if al.len() != bl.len() { return false }
+                for i in 0..al.len() {
+                    if !json_values_equal(al.get(i), bl.get(i)) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        .Object { .. } => match b {
+            .Object { .. } => {
+                let ma = object_to_map(a)
+                let mb = object_to_map(b)
+                if ma.len() != mb.len() { return false }
+                let ks = ma.keys()
+                for k in ks {
+                    match (ma.get_cloned(k), mb.get_cloned(k)) {
+                        (.Some(va), .Some(vb)) => {
+                            if !json_values_equal(va, vb) { return false }
+                        }
+                        _ => return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+priv fn opt_json_equal(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(va), .Some(vb)) => json_values_equal(va, vb)
+        _ => false
+    }
+}
+
+priv fn join_path(prefix: str, key: str) -> str {
+    if prefix.is_empty() { key.clone() } else { "${prefix}.${key}" }
+}
+
+priv fn clone_path_with(path: [str], next: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(path.len() + 1)
+    for seg in path { out.push(seg.clone()) }
+    out.push(next.clone())
+    out
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn merge_objects_recursive(
+    prefix: str,
+    path: [str],
+    base: std.json.Value,
+    local: std.json.Value,
+    remote: std.json.Value,
+    mut conflicts: Vec<SyncConflict>,
+    mut auto_merged: Vec<str>,
+) -> std.json.Value {
+    let bm = object_to_map(base)
+    let lm = object_to_map(local)
+    let rm = object_to_map(remote)
+
+    // Deterministic key union: base order, then new local keys, then new remote keys.
+    let all_keys: Vec<str> = []
+    let seen: std.OrderedMap<str, bool> = std.OrderedMap.new<str, bool>()
+    for k in bm.keys() {
+        if !seen.contains(k) {
+            seen.insert(k.clone(), true)
+            all_keys.push(k.clone())
+        }
+    }
+    for k in lm.keys() {
+        if !seen.contains(k) {
+            seen.insert(k.clone(), true)
+            all_keys.push(k.clone())
+        }
+    }
+    for k in rm.keys() {
+        if !seen.contains(k) {
+            seen.insert(k.clone(), true)
+            all_keys.push(k.clone())
+        }
+    }
+
+    let out = std.json.object()
+    for k in all_keys {
+        let bv = bm.get_cloned(k)
+        let lv = lm.get_cloned(k)
+        let rv = rm.get_cloned(k)
+        let full_key = join_path(prefix, k)
+        let next_path = clone_path_with(path, k)
+
+        if opt_json_equal(lv, rv) {
+            // Convergent or unchanged on both sides.
+            if lv is .Some(v) {
+                if !opt_json_equal(lv, bv) { auto_merged.push(full_key) }
+                out.push(k, v)
+            } else if bv is .Some(_) {
+                auto_merged.push(full_key)
+            }
+            continue
+        }
+
+        if opt_json_equal(lv, bv) {
+            // Only remote changed (added, modified, or deleted).
+            auto_merged.push(full_key)
+            if rv is .Some(v) { out.push(k, v) }
+            continue
+        }
+
+        if opt_json_equal(rv, bv) {
+            // Only local changed (added, modified, or deleted).
+            auto_merged.push(full_key)
+            if lv is .Some(v) { out.push(k, v) }
+            continue
+        }
+
+        // Merge object members when both sides edited an object or independently added one.
+        let b_obj = match bv {
+            .Some(bo) => bo.clone()
+            .None => empty_object()
+        }
+        if lv is .Some(l_obj) && rv is .Some(r_obj) && l_obj.is_object() && r_obj.is_object() && b_obj.is_object() {
+            let sub = merge_objects_recursive(
+                full_key,
+                next_path.view_of(),
+                b_obj,
+                l_obj,
+                r_obj,
+                mut conflicts,
+                mut auto_merged,
+            )
+            out.push(k, sub)
+            continue
+        }
+
+        // True key conflict: record it and tentatively keep local (if present) until resolved.
+        conflicts.push(SyncConflict {
+            key: full_key,
+            base: bv.clone(),
+            local: lv.clone(),
+            remote: rv.clone(),
+            path: next_path,
+        })
+        if lv is .Some(v) { out.push(k, v) }
+    }
+    out.finish()
+}
+
+/// Performs a 3-way merge of JSON objects `(base, local, remote)`.
+pub fn merge_values_three_way(
+    base: std.json.Value,
+    local: std.json.Value,
+    remote: std.json.Value,
+) -> MergeResult fails { SyncError } {
+    if !base.is_object() { fail sync_err(.InvalidRoot, "base", "Base settings must be a JSON object.") }
+    if !local.is_object() { fail sync_err(.InvalidRoot, "local", "Local settings must be a JSON object.") }
+    if !remote.is_object() { fail sync_err(.InvalidRoot, "remote", "Remote settings must be a JSON object.") }
+    let conflicts: Vec<SyncConflict> = []
+    let auto_merged: Vec<str> = []
+    let empty_path: Vec<str> = []
+    let merged = merge_objects_recursive(
+        "",
+        empty_path.view_of(),
+        base,
+        local,
+        remote,
+        mut conflicts,
+        mut auto_merged,
+    )
+    MergeResult { merged, conflicts, auto_merged_keys: auto_merged }
+}
+
+/// Parses `base_json`, `local_json`, and `remote_json` and performs a 3-way settings merge.
+pub fn merge_settings_three_way(base_json: str, local_json: str, remote_json: str) -> MergeResult fails { SyncError } {
+    let b = parse_json_object(base_json, "base")?
+    let l = parse_json_object(local_json, "local")?
+    let r = parse_json_object(remote_json, "remote")?
+    merge_values_three_way(b, l, r)?
+}
+
+priv fn apply_path_value(obj: std.json.Value, path: [str], depth: u64, val: Option<std.json.Value>) -> std.json.Value {
+    if depth >= path.len() { return obj.clone() }
+    let m = object_to_map(obj)
+    let key = path[depth].clone()
+    if depth + 1 == path.len() {
+        match val {
+            .Some(v) => m.insert(key, v.clone())
+            .None => { let _ = m.remove(key) }
+        }
+        return map_to_object(m)
+    }
+    let child = match m.get_cloned(key) {
+        .Some(c) => if c.is_object() { c } else { empty_object() }
+        .None => empty_object()
+    }
+    let updated_child = apply_path_value(child, path, depth + 1, val)
+    m.insert(key, updated_child)
+    map_to_object(m)
+}
+
+pub fn MergeResult.is_clean(m: MergeResult) -> bool {
+    m.conflicts.is_empty()
+}
+
+pub fn MergeResult.has_conflicts(m: MergeResult) -> bool {
+    !m.conflicts.is_empty()
+}
+
+pub fn MergeResult.conflict_count(m: MergeResult) -> u64 {
+    m.conflicts.len()
+}
+
+pub fn MergeResult.find_conflict(m: MergeResult, key: str) -> Option<SyncConflict> {
+    for c in m.conflicts {
+        if c.key == key { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Resolves the first conflict with the given dotted display key.
+pub fn MergeResult.resolve(mut m: MergeResult, key: str, resolution: ConflictResolution) -> bool {
+    for idx in 0..m.conflicts.len() {
+        if m.conflicts[idx].key == key {
+            return m.resolve_at(idx, resolution)
+        }
+    }
+    false
+}
+
+/// Resolves a tracked conflict by index. Its path distinguishes literal dots from nesting.
+pub fn MergeResult.resolve_at(mut m: MergeResult, index: u64, resolution: ConflictResolution) -> bool {
+    if index >= m.conflicts.len() { return false }
+    let c = m.conflicts[index].clone()
+    let chosen = match resolution {
+        .KeepLocal => c.local
+        .KeepRemote => c.remote
+    }
+    m.merged = apply_path_value(m.merged, c.path.view_of(), 0, chosen)
+    let rest: Vec<SyncConflict> = []
+    for k in 0..m.conflicts.len() {
+        if k != index { rest.push(m.conflicts[k].clone()) }
+    }
+    m.conflicts = move rest
+    true
+}
+
+/// Resolves all remaining conflicts using `resolution`.
+pub fn MergeResult.resolve_all(mut m: MergeResult, resolution: ConflictResolution) {
+    for c in m.conflicts {
+        let chosen = match resolution {
+            .KeepLocal => c.local.clone()
+            .KeepRemote => c.remote.clone()
+        }
+        m.merged = apply_path_value(m.merged, c.path.view_of(), 0, chosen)
+    }
+    m.conflicts = []
+}
+
+pub fn MergeResult.to_json(m: MergeResult) -> str {
+    m.merged.encode()
+}
+
+pub fn MergeResult.to_pretty_json(m: MergeResult) -> str fails { SyncError } {
+    let compact = m.merged.encode()
+    try { std.json.format_pretty(compact)? } catch {
+        _ => fail sync_err(.InvalidJson, "merged", "Failed to format merged JSON.")
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Secret & machine-specific key redaction filter (`ignored_keys`)
+
+/// Default glob patterns for secrets, credentials, and machine-local paths/profiles.
+pub fn default_ignored_keys() -> Vec<str> {
+    [
+        "*token*",
+        "*secret*",
+        "*apiKey*",
+        "*api_key*",
+        "*password*",
+        "*credential*",
+        "*privateKey*",
+        "*private_key*",
+        "terminal.integrated.defaultProfile.*",
+        "terminal.integrated.profiles.*",
+        "terminal.integrated.shell.*",
+        "terminal.integrated.env.*",
+        "terminal.integrated.cwd",
+        "*.defaultInterpreterPath",
+        "git.path",
+    ]
+}
+
+/// Case-insensitive ASCII glob match supporting `*` (0+ chars) and `?` (1 char).
+pub fn key_matches_pattern(key: str, pattern: str) -> bool {
+    let s: [u8] = key
+    let p: [u8] = pattern
+    let sn = s.len()
+    let pn = p.len()
+    let si: u64 = 0
+    let pi: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_si: u64 = 0
+
+    while si < sn {
+        if pi < pn && p[pi] == '*' {
+            star_pi = .Some(pi)
+            star_si = si
+            pi += 1
+        } else if pi < pn && (p[pi] == '?' || ascii_lower_byte(p[pi]) == ascii_lower_byte(s[si])) {
+            si += 1
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_si += 1
+            si = star_si
+        } else {
+            return false
+        }
+    }
+    while pi < pn && p[pi] == '*' {
+        pi += 1
+    }
+    pi == pn
+}
+
+pub fn is_key_ignored(full_key: str, leaf_key: str, ignored_keys: [str]) -> bool {
+    for pat in ignored_keys {
+        if key_matches_pattern(full_key, pat) || key_matches_pattern(leaf_key, pat) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn redact_value_recursive(
+    prefix: str,
+    val: std.json.Value,
+    ignored_keys: [str],
+    mut redacted: Vec<str>,
+) -> std.json.Value {
+    match val {
+        .Object { .. } => {
+            let m = object_to_map(val)
+            let ob = std.json.object()
+            for k in m.keys() {
+                if m.get_cloned(k) is .Some(child) {
+                    let full_key = join_path(prefix, k)
+                    if is_key_ignored(full_key, k, ignored_keys) {
+                        redacted.push(full_key)
+                    } else {
+                        let prune_empty = child.is_object() && child.len() > 0
+                        let sub = redact_value_recursive(full_key, child, ignored_keys, mut redacted)
+                        if !prune_empty || sub.len() > 0 {
+                            ob.push(k, sub)
+                        }
+                    }
+                }
+            }
+            ob.finish()
+        }
+        .List { items } => {
+            let sanitized = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let child = redact_value_recursive(prefix, items.get(i), ignored_keys, mut redacted)
+                sanitized.push(child)
+            }
+            std.json.Value.List { items: sanitized }
+        }
+        _ => val.clone()
+    }
+}
+
+/// Removes any keys matching `ignored_keys` (on full dotted path or leaf key) from `val`.
+pub fn redact_settings_value(val: std.json.Value, ignored_keys: [str]) -> (std.json.Value, Vec<str>) {
+    let redacted: Vec<str> = []
+    let out = redact_value_recursive("", val, ignored_keys, mut redacted)
+    (out, redacted)
+}
+
+/// Parses `settings_json`, strips keys matching `ignored_keys`, and returns both sanitized JSON
+/// and the list of redacted dotted key paths.
+pub fn redact_settings_with_report(settings_json: str, ignored_keys: [str]) -> RedactionReport fails { SyncError } {
+    let obj = parse_json_object(settings_json, "settings_json")?
+    let (sanitized, redacted_keys) = redact_settings_value(obj, ignored_keys)
+    RedactionReport {
+        sanitized_json: sanitized.encode(),
+        redacted_keys,
+    }
+}
+
+/// Parses `settings_json` and strips keys matching `ignored_keys`, returning sanitized compact JSON.
+pub fn redact_settings_json(settings_json: str, ignored_keys: [str]) -> str fails { SyncError } {
+    redact_settings_with_report(settings_json, ignored_keys)?.sanitized_json
+}
+
+// -------------------------------------------------------------------------------------------------
+// Versioned Portable SyncBundle
+
+pub fn SyncBundle.new() -> SyncBundle {
+    SyncBundle {}
+}
+
+/// Builds a sanitized `SyncBundle` ready for export, ensuring `settings_json` has all
+/// `ignored_keys` removed and every embedded JSON payload parses cleanly.
+pub fn SyncBundle.export_sanitized(
+    updated_at_s: u64,
+    settings_json: str,
+    keybindings_json: str,
+    snippets_json: str,
+    profiles_json: str,
+    ignored_keys: [str],
+) -> SyncBundle fails { SyncError } {
+    let clean_settings = redact_settings_json(settings_json, ignored_keys)?
+    let _ = parse_json_value(keybindings_json, "keybindings_json")?
+    let _ = parse_json_value(snippets_json, "snippets_json")?
+    let _ = parse_json_value(profiles_json, "profiles_json")?
+    SyncBundle {
+        schema_version: SYNC_SCHEMA_VERSION,
+        updated_at_s,
+        settings_json: clean_settings,
+        keybindings_json: strip_bom(keybindings_json),
+        snippets_json: strip_bom(snippets_json),
+        profiles_json: strip_bom(profiles_json),
+    }
+}
+
+/// Returns a copy of `b` with `settings_json` redacted using `ignored_keys`.
+pub fn SyncBundle.sanitized(b: SyncBundle, ignored_keys: [str]) -> SyncBundle fails { SyncError } {
+    SyncBundle.export_sanitized(
+        b.updated_at_s,
+        b.settings_json,
+        b.keybindings_json,
+        b.snippets_json,
+        b.profiles_json,
+        ignored_keys,
+    )?
+}
+
+pub fn SyncBundle.to_json(b: SyncBundle) -> str {
+    std.json.encode(b)
+}
+
+pub fn SyncBundle.to_pretty_json(b: SyncBundle) -> str fails { SyncError } {
+    let compact = std.json.encode(b)
+    try { std.json.format_pretty(compact)? } catch {
+        _ => fail sync_err(.InvalidJson, "bundle", "Failed to format SyncBundle JSON.")
+    }
+}
+
+pub fn SyncBundle.from_json(text: str) -> SyncBundle fails { SyncError } {
+    let body = strip_bom(text)
+    let bundle: SyncBundle = try { std.json.decode<SyncBundle>(body)? } catch {
+        e => fail sync_err(.InvalidJson, "bundle", "Invalid SyncBundle JSON: ${e.format()}")
+    }
+    if bundle.schema_version == 0 || bundle.schema_version > SYNC_SCHEMA_VERSION {
+        fail sync_err(
+            .UnsupportedVersion,
+            "schema_version",
+            "Unsupported SyncBundle schema_version ${bundle.schema_version} (expected 1..=${SYNC_SCHEMA_VERSION}).",
+        )
+    }
+    let _ = parse_json_object(bundle.settings_json, "settings_json")?
+    let _ = parse_json_value(bundle.keybindings_json, "keybindings_json")?
+    let _ = parse_json_value(bundle.snippets_json, "snippets_json")?
+    let _ = parse_json_value(bundle.profiles_json, "profiles_json")?
+    bundle
+}

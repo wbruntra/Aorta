@@ -88,6 +88,71 @@ test "the measured code cell replaces the built-in placeholder" {
     assert !s.adopt_code_cell(0.0) && s.cell == 8.4
 }
 
+/// The native shortcut resolver uses cmd for Ctrl on Windows/Linux. Reserve Ctrl+R
+/// for a normal-mode editor, leaving other shortcuts and pending chords to the host.
+priv fn App.vim_redo_key(mut s: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !(key is .Char { ch: 114u32 }) || mods.opt || mods.shift { return false }
+    if !mods.ctrl && !(mods.cmd && !(s.keymap.os is .Mac)) { return false }
+    if !s.keymap.pending.is_empty() || s.bindings.pending() > 0 || s.bar_open() || s.settings_open || s.keyui.open || s.is_trust_active() { return false }
+    s.sync_binding_context()
+    if !s.keys.truthy("editorTextFocus") { return false }
+    let .Some(item) = s.vim.status_item() else { return false }
+    item.tone is .Normal
+}
+
+priv fn App.vim_apply_ev(mut s: App, i: u64, ev: CodeEv) -> bool needs { std.sys.Fs } {
+    let id = s.bufs[i].id
+    let anchor = s.bufs[i].anchor
+    let caret = s.bufs[i].caret
+    // Keep Vim's inclusive cursor while the displayed span still belongs to this selection.
+    if s.vim_visual is .Some(v) && v.id == id && v.rev == s.bufs[i].rev()
+        && v.shown_anchor == anchor && v.shown_caret == caret {
+        anchor = v.anchor
+        caret = v.caret
+    }
+    let text = s.bufs[i].full_text()
+    let .Some(edit) = s.vim.on_input(id, ev, text, anchor, caret) else { return false }
+    if ev is .Type { s.compose = "" }
+    s.bufs[i].multi = .None
+    if edit.changed {
+        // Reuse the input snapshot for the minimal splice, including Vim undo and redo.
+        let _ = s.bufs[i].replace_difference(0, text, edit.text)
+    }
+    let (a, c) = match edit.selection {
+        .Some(span) => if edit.caret < edit.anchor { (span.end, span.start) } else { (span.start, span.end) }
+        .None => (edit.anchor, edit.caret)
+    }
+    s.bufs[i].anchor = s.bufs[i].boundary(a, .Before)
+    s.bufs[i].caret = s.bufs[i].boundary(c, .Before)
+    s.bufs[i].goal = s.bufs[i].col_of(s.bufs[i].caret)
+    s.vim_visual = if edit.selection is .Some(_) {
+        .Some(VimVisual { id, rev: s.bufs[i].rev(), anchor: edit.anchor, caret: edit.caret,
+            shown_anchor: s.bufs[i].anchor, shown_caret: s.bufs[i].caret })
+    } else { .None }
+    if !edit.message.is_empty() {
+        s.say(edit.message.clone(), edit.message.starts_with("unknown command"))
+    }
+    match edit.intent {
+        // The engine already returned the byte position for :<line>.
+        .None | .GotoLine(_) => ()
+        .Save | .SaveAndQuit => {
+            let close = edit.intent == .SaveAndQuit
+            if !s.defer_save_for_paste(id) {
+                if s.bufs[i].path is .Some(_) {
+                    if s.save_at(i) && close { s.close_active_view() }
+                } else {
+                    // The Save As completion uses the pending close target on success.
+                    if close { s.closing = .One(id) }
+                    s.chores.push(.SaveAs { id, close })
+                }
+            }
+        }
+        .Quit => s.close_active_view()
+        .ForceQuit => s.drop_tab(id)
+    }
+    true
+}
+
 pub fn App.code(mut s: App, move ev: CodeEv, cell: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !(ev is .WheelEase) { s.wheel_motion = WheelMotion {} }
     if ev is .Release { s.selecting = false; return }
@@ -97,6 +162,10 @@ pub fn App.code(mut s: App, move ev: CodeEv, cell: f32) needs { std.sys.Fs, std.
     if !s.has_file() || s.is_welcome_active() || s.is_trust_active() { return }
     s.cell = cell
     let i = s.active
+    if s.vim.enabled && (ev is .Type | .Key) && !s.bufs[i].media.preview && s.vim_apply_ev(i, ev) {
+        s.settle(true)
+        return
+    }
     let page = (s.code_h() / s.row_h()).to_u64()
     if page > 1 { page -= 1 }
     let reveal = true
@@ -182,6 +251,9 @@ pub fn App.answered(mut s: App, mut cmds: ui.Cmds<Msg>) {
 
 pub fn App.update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, aorta.files.FilesShell } {
     s.keymap_ensure()
+    if s.zen.active && (msg is .Code | .BindingKey | .KeymapKey | .ShowPalette | .OpenSettings) {
+        s.zen.cancel_escape()
+    }
     match move msg {
         .PickColor(next, flush) => s.pick_color(next, flush)
         .RailHover(rail) => { s.scroll_hover = rail; s.selecting = false }
@@ -373,8 +445,20 @@ pub fn App.update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         .Resized { w, h } => { s.w = w; s.h = h; s.panel_animate_resize = false; s.settle(false) }
         .Code { ev, cell } => { s.look_side_focus = false; s.code(move ev, cell); s.lsp_after_code(); s.tab_refresh(); s.diff_after_code() } // look: using the editor focuses it
         // keybindings integration
-        .BindingKey { key, mods } => if !s.binding_key(key, mods, mut cmds) { s.code(.Key { key, mods }, s.cell) }
-        .KeymapKey { key, mods } => { let _ = s.keymap_key(key, mods, mut cmds) }
+        .BindingKey { key, mods } => {
+            if !s.binding_key(key, mods, mut cmds) {
+                s.code(.Key { key, mods }, s.cell)
+                if s.vim.enabled { s.lsp_after_code(); s.tab_refresh(); s.diff_after_code() }
+            }
+        }
+        .KeymapKey { key, mods } => {
+            if s.vim.enabled && s.vim_redo_key(key, mods) {
+                s.code(.Key { key, mods: ui.Mods { ctrl: true } }, s.cell)
+                s.lsp_after_code()
+                s.tab_refresh()
+                s.diff_after_code()
+            } else { let _ = s.keymap_key(key, mods, mut cmds) }
+        }
         .Keyui { m } => s.keyui_act(move m, mut cmds)
         .KeyuiCaret => if s.keyui.open {
             let _ = s.keyui.apply(.CaretTick)
@@ -513,6 +597,9 @@ pub fn App.update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         .TrustDialog { act } => s.trust_dialog_act(move act, mut cmds)
         .CloneCancel => s.clone_cancel()
         .Escape => {
+            // Any overlay that consumes Escape breaks a pending Zen double press.
+            let previous_escape = s.zen.last_esc_ms
+            if s.zen.active { s.zen.cancel_escape() }
             // >>> snippets integration: close picker/choice list/session first
             if s.snippet_escape() { s.settle(false); cmds.focus(code_id()); return }
             // <<< snippets integration
@@ -576,12 +663,34 @@ pub fn App.update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
             s.surface_escape()
             // <<< editor-surface escape
             if s.palette.open {
-                s.palette.close()
+                match s.palette.update(.Close) {
+                    .GoTo { line, column } => s.goto_pos(line, column)
+                    _ => ()
+                }
             } else {
-                s.closing = .No
-                s.file_op = .None
-                s.file_op_text = ""
-                s.say("", false)
+                let blocked = s.bar_open() || s.look.dialogs.is_open() || s.picker is .Some(_)
+                let vim_handled = false
+                if !blocked && s.vim.enabled && s.has_file() && !s.is_welcome_active() && !s.bufs[s.active].media.preview {
+                    if s.vim.status_item() is .Some(item) && item.label != "NORMAL" {
+                        s.code(.Key { key: .Escape, mods: ui.Mods {} }, s.cell)
+                        s.lsp_after_code()
+                        s.tab_refresh()
+                        s.diff_after_code()
+                        vim_handled = true
+                    }
+                }
+                if !vim_handled {
+                    s.closing = .No
+                    s.file_op = .None
+                    s.file_op_text = ""
+                    s.say("", false)
+                    if s.zen.active && !blocked {
+                        s.zen.last_esc_ms = previous_escape
+                        if s.zen.on_escape(std.perf.now_ns() / 1_000_000u64) is .Exited { .. } {
+                            s.apply_chrome(s.zen.current_chrome)
+                        }
+                    }
+                }
             }
             s.settle(false)
             cmds.focus(code_id())
@@ -857,7 +966,9 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         active_code_font = move desired_code_font
         s.cell = 0.0
         s.ux.font_cell_base = 0.0
+        s.wrap_ready = false
     }
+    let active_code_font_size = s.code_font_size()
     s.welcome_startup(store)
     s.session_surface_startup_warning(store)
     let link = aorta.term.Link.open()
@@ -962,8 +1073,18 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
                 active_code_font = move desired_code_font
                 s.cell = 0.0
                 s.ux.font_cell_base = 0.0
+                s.wrap_ready = false
                 r.invalidate(ui.app.MAIN)
             }
+        }
+        // Invalidate cached monospace cell metrics whenever editor.fontSize or editor zoom changes.
+        let cur_code_font_size = s.code_font_size()
+        if cur_code_font_size != active_code_font_size {
+            active_code_font_size = cur_code_font_size
+            s.cell = 0.0
+            s.ux.font_cell_base = 0.0
+            s.wrap_ready = false
+            r.invalidate(ui.app.MAIN)
         }
         // Finder can enqueue files and folders before the first window, or on any later turn.
         if std.os.target() is .MacOs {
@@ -1588,7 +1709,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
                         s.say("The file picker could not open.", true)
                         .None
                     } }
-                    if pick is .Some(paths) { if paths.len() > 0 { let _ = s.import_settings_file(paths[0]) } }
+                    if pick is .Some(paths) { if paths.len() > 0 { let _ = s.import_settings_file(paths[0]); s.vim.apply_preferences(s.prefs) } }
                 }
                 .ImportTheme => {
                     let from: Option<str> = if s.root.is_empty() { .None } else { .Some(s.root.clone()) }
@@ -1758,4 +1879,173 @@ test "idle watcher backs off and promptly resumes after changes" {
     assert live_poll_delay(1000, false) == 2000
     assert live_poll_delay(2000, false) == 2000
     assert live_poll_delay(2000, true) == LIVE_MS
+}
+
+priv fn vim_pill_label(s: App) -> str {
+    let bar = status_bar(s)
+    for item in bar.left {
+        if item.id == VIM_MODE_COMMAND { return item.label.clone() }
+    }
+    ""
+}
+
+priv fn App.test_vim_ex(mut s: App, command: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, aorta.files.FilesShell } {
+    s.update(.Code { ev: .Type { text: ":" }, cell: 8.0 }, mut cmds)
+    s.update(.Code { ev: .Type { text: command.clone() }, cell: 8.0 }, mut cmds)
+    assert vim_pill_label(s) == "COMMAND :${command}"
+    s.update(.Code { ev: .Key { key: .Enter, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+}
+
+test "settings editor.vimMode toggles live routing and invalidates the status pill" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-vim-wire")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "User"))?
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.settings_load_at(dir.path())
+        s.new_file()
+        assert !s.prefs.vim_mode && !s.vim.enabled && vim_pill_label(s).is_empty()
+        s.update(.Settings { act: .ToggleBool { key: "editor.vimMode" } }, mut cmds)
+        assert s.prefs.vim_mode && s.vim.enabled
+        let loaded = App {}
+        loaded.settings_load_at(dir.path())
+        assert loaded.vim.enabled
+        s.sync_chrome_cache()
+        assert status_bar_cache_hit(s) && vim_pill_label(s) == "NORMAL"
+        // Direct code() leaves the status bar cache stale until sync_chrome_cache() runs.
+        s.code(.Type { text: "i" }, 8.0)
+        assert !status_bar_cache_hit(s)
+        s.sync_chrome_cache()
+        assert status_bar_cache_hit(s) && vim_pill_label(s) == "INSERT"
+        s.update(.Code { ev: .Type { text: "X" }, cell: 8.0 }, mut cmds)
+        s.update(.Escape, mut cmds)
+        assert status_bar_cache_hit(s) && vim_pill_label(s) == "NORMAL" && s.bufs[0].caret == 0u64
+        s.update(.Settings { act: .ToggleBool { key: "editor.vimMode" } }, mut cmds)
+        assert !s.prefs.vim_mode && !s.vim.enabled && vim_pill_label(s).is_empty()
+        s.update(.Code { ev: .Type { text: "j" }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "jX"
+    }
+}
+
+test "vim visual motion keeps inclusive endpoints through edits and undo redo" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.vim.enabled = true
+        s.new_file()
+        s.bufs[0].insert("e\u{301}xy\nline 2\nend")
+        s.bufs[0].move_to(0, false)
+        s.update(.Code { ev: .Type { text: "v" }, cell: 8.0 }, mut cmds)
+        assert vim_pill_label(s) == "VISUAL" && s.bufs[0].selected() == "e\u{301}"
+        s.update(.Code { ev: .Key { key: .Right, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].selected() == "e\u{301}x"
+        s.update(.Code { ev: .Type { text: "d" }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "y\nline 2\nend"
+        s.update(.Code { ev: .Type { text: "u" }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "e\u{301}xy\nline 2\nend"
+        s.update(.BindingKey { key: .Char { ch: 114u32 }, mods: ui.Mods { ctrl: true } }, mut cmds)
+        assert s.bufs[0].full_text() == "y\nline 2\nend"
+        s.update(.Code { ev: .Type { text: "V" }, cell: 8.0 }, mut cmds)
+        assert vim_pill_label(s) == "V-LINE"
+        s.update(.Code { ev: .Type { text: "j" }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].selected() == "y\nline 2\n"
+        s.update(.Escape, mut cmds)
+        assert s.bufs[0].selected().is_empty() && s.bufs[0].row_of(s.bufs[0].caret) == 1u64
+    }
+}
+
+test "vim ex commands navigate, save, guard dirty quit and close after successful write" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-vim-ex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "note.txt")
+        std.sys.write_text(file.clone(), "alpha\nbeta\ngamma\n")?
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.vim.enabled = true
+        s.open_path(file.clone())
+        s.test_vim_ex("2", mut cmds)
+        assert s.bufs[s.active].caret == 6u64
+        s.code(.Type { text: "d" }, 8.0)
+        s.code(.Type { text: "d" }, 8.0)
+        s.test_vim_ex("w", mut cmds)
+        assert std.sys.Fs.read_text(file.clone())? == "alpha\ngamma\n"
+        s.code(.Type { text: "x" }, 8.0)
+        s.test_vim_ex("q", mut cmds)
+        assert s.closing is .One(_) && s.has_file()
+        s.update(.Escape, mut cmds)
+        s.test_vim_ex("wq", mut cmds)
+        assert s.bufs.is_empty()
+        assert std.sys.Fs.read_text(file.clone())? == "alpha\namma\n"
+        s.new_file()
+        s.test_vim_ex("wq", mut cmds)
+        assert s.closing is .One(_) && s.chores[s.chores.len() - 1] is .SaveAs { close: true, .. }
+    }
+}
+
+test "palette Escape restores Go-to-Line live preview position" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        let text = ""
+        for i in 0..200u64 { text.push("line ${i} content\n") }
+        s.new_file()
+        s.bufs[0].insert(text)
+        let row_h = s.row_h()
+        let anchor = s.bufs[0].row_span(2).0 + 1u64
+        let caret = s.bufs[0].row_span(2).0 + 4u64
+        s.bufs[0].anchor = anchor
+        s.bufs[0].caret = caret
+        s.bufs[0].goal = 7u64
+        s.bufs[0].top = row_h * 2.0
+        s.bufs[0].left = 11.0
+
+        s.update(.ShowPalette { prefix: ":" }, mut cmds)
+        s.update(.Palette { m: .Query { text: ":151" } }, mut cmds)
+        assert s.palette.open && s.palette.preview && s.palette.preview_moved
+        assert s.bufs[0].row_of(s.bufs[0].caret) == 150u64
+
+        // Pressing Escape must route through palette.update(.Close) and restore snapshot.
+        s.update(.Escape, mut cmds)
+        assert !s.palette.open
+        assert s.bufs[0].anchor == anchor
+        assert s.bufs[0].caret == caret
+        assert s.bufs[0].goal == 7u64
+        assert s.bufs[0].top == row_h * 2.0
+        assert s.bufs[0].left == 11.0
+    }
+}
+
+test "vim and palette consume Escape before Zen double Escape" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.side = true
+        s.panel = true
+        s.new_file()
+        s.bufs[0].insert("hello\n")
+
+        let z = s.zen
+        let _ = s.toggle_zen_mode(mut z, true, true, true)
+        s.zen = z
+        assert s.zen.active && !s.side && !s.panel
+
+        // Palette open swallows Escape without exiting Zen Mode.
+        s.update(.ShowPalette { prefix: ">" }, mut cmds)
+        s.update(.Escape, mut cmds)
+        assert !s.palette.open && s.zen.active
+
+        // Vim Insert mode swallows Escape first and cancels any pending Zen Escape.
+        s.vim.enabled = true
+        s.update(.Code { ev: .Type { text: "i" }, cell: 8.0 }, mut cmds)
+        s.update(.Escape, mut cmds)
+        assert s.zen.active && s.vim.status_item() is .Some(item) && item.label == "NORMAL" && s.zen.last_esc_ms is .None
+
+        // Clean double-Escape exits Zen Mode and restores sidebar and panel.
+        s.update(.Escape, mut cmds)
+        assert s.zen.active
+        s.update(.Escape, mut cmds)
+        assert !s.zen.active && s.side && s.panel
+    }
 }

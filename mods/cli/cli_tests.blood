@@ -582,10 +582,10 @@ test "flag, colon and Unicode path edges stay literal" {
 }
 
 test "version and help text are clean standalone output" {
-    assert VERSION == "0.1.6"
-    assert version_text() == "Aorta 0.1.6\n"
+    assert VERSION == "0.1.7"
+    assert version_text() == "Aorta 0.1.7\n"
     let h = help_text()
-    assert h.starts_with("Aorta 0.1.6\n\nUsage: Aorta")
+    assert h.starts_with("Aorta 0.1.7\n\nUsage: Aorta")
     assert h.contains("--help") && h.contains("-h")
     assert h.contains("--version") && h.contains("-v")
     assert h.contains("--wait") && h.contains("-w")

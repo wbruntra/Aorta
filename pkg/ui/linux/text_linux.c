@@ -585,7 +585,8 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
     uint32_t n = shape(t, f, fb, s, len, &tw, &shaped);
     uint32_t keep = n;
     uint32_t ell = 0;
-    if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
+    bool no_ellipsis = (tr->align & 0x03u) == UI_RUN_NO_ELLIPSIS;
+    if (!no_ellipsis && tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
         // Too wide: as many glyphs as fit beside an ellipsis, then the ellipsis.
         float ell_adv = 0.0f;
         ell = FT_Get_Char_Index(f->ft, 0x2026u);

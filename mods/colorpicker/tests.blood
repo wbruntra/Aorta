@@ -140,14 +140,14 @@ test "popover geometry: alpha and hue capsules stay inside the strips" {
     assert (alpha_from_point(0.0, 999.0) - 0.0).abs() < 0.001
     assert (alpha_from_point(0.0, -999.0) - 1.0).abs() < 0.001
     let h0 = hue_handle(0.0)
-    assert h0.x == 279.0 && h0.y == 32.0 && h0.w == 29.0 && h0.h == 4.0
+    assert h0.x == 279.0 && (h0.y - 180.0).abs() < 0.001 && h0.w == 29.0 && h0.h == 4.0
     let h180 = hue_handle(180.0)
     assert (h180.y - 105.0).abs() < 0.001
     let h360 = hue_handle(360.0)
-    assert (h360.y - 178.0).abs() < 0.001
-    assert (hue_from_point(0.0, 32.0) - 0.0).abs() < 0.001
-    assert (hue_from_point(0.0, 105.0) - 180.0).abs() < 0.001
-    assert (hue_from_point(0.0, 178.0) - 0.0).abs() < 0.001
+    assert (h360.y - 30.0).abs() < 0.001
+    assert (hue_from_point(0.0, 32.0) - 360.0).abs() < 0.001
+    assert (hue_from_point(0.0, 107.0) - 180.0).abs() < 0.001
+    assert (hue_from_point(0.0, 182.0) - 0.0).abs() < 0.001
     assert hue_at_y(32.0) == 0xff0000u32
     assert hue_at_y(107.0) == 0x00ffffu32
     assert hue_at_y(182.0) == 0xff0000u32

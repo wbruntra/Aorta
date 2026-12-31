@@ -45,6 +45,7 @@ pub enum Act {
     ClearQuery
     Refresh
     InstallVsix
+    ImportVsCode
     Open(str)
     CloseDetails
     ToggleEnable(str)
@@ -79,10 +80,10 @@ pub struct State {
     pub filter_scans: u64 = 0
 }
 
-pub const MAX_VSIX_BYTES: u64 = 32_000_000
-pub const MAX_ENTRY_BYTES: u64 = 4_000_000
-pub const MAX_TOTAL_BYTES: u64 = 32_000_000
-pub const MAX_ENTRIES: u64 = 2000
+pub const MAX_VSIX_BYTES: u64 = 128_000_000
+pub const MAX_ENTRY_BYTES: u64 = 16_000_000
+pub const MAX_TOTAL_BYTES: u64 = 128_000_000
+pub const MAX_ENTRIES: u64 = 16_000
 pub const MAX_README_BYTES: u64 = 65_536
 pub const DISABLED_FILE: str = ".extview-disabled"
 
@@ -105,7 +106,15 @@ fn contains_ascii_folded(text: str, query: str) -> bool {
 }
 
 fn supported_kind(kind: str) -> bool {
-    kind == "themes" || kind == "iconThemes" || kind == "grammars" || kind == "snippets" || kind == "languages"
+    kind == "themes" || kind == "iconThemes" || kind == "grammars" || kind == "snippets" ||
+        kind == "languages"
+}
+
+fn companion_kind(kind: str) -> bool {
+    kind == "semanticTokenScopes" || kind == "semanticTokenTypes" || kind == "semanticTokenModifiers" ||
+        kind == "colors" || kind == "jsonValidation" || kind == "configuration" ||
+        kind == "configurationDefaults" || kind == "keybindings" ||
+        kind == "productIconThemes" || kind == "localizations"
 }
 
 pub fn Entry.is_effective(e: Entry) -> bool { e.enabled && e.support is .Works }
@@ -116,18 +125,40 @@ pub fn build_entry(d: aorta.extensions.Discovered, raw: str, enabled: bool, root
     build_entry_from_manifest(d, enabled, root)
 }
 
+fn active_hybrid_kind(kind: str) -> bool {
+    kind == "themes" || kind == "snippets"
+}
+
 priv fn build_entry_from_manifest(d: aorta.extensions.Discovered, enabled: bool, root: str) -> Entry {
     let features: Vec<Feature> = []
     let works = false
+    let active_hybrid = false
     let bad_kind = ""
     for c in d.manifest.contributes {
         features.push(Feature { kind: c.kind.clone(), count: c.count, names: c.names.clone() })
-        if supported_kind(c.kind) { works = true } else if bad_kind.is_empty() { bad_kind = c.kind.clone() }
+        if supported_kind(c.kind) {
+            if c.count > 0u64 {
+                works = true
+                if active_hybrid_kind(c.kind) { active_hybrid = true }
+            }
+        }
+        else if !companion_kind(c.kind) && bad_kind.is_empty() { bad_kind = c.kind.clone() }
     }
     let code = d.manifest.needs_runtime
-    let support: Support = if code || !bad_kind.is_empty() || !works { Support.NotSupported } else { Support.Works }
+    let is_hybrid = code || !bad_kind.is_empty()
+    let support: Support = if is_hybrid {
+        if active_hybrid { Support.Works } else { Support.NotSupported }
+    } else if works {
+        Support.Works
+    } else {
+        Support.NotSupported
+    }
     let note = if support is .Works {
-        "Works in Aorta: themes, icon themes, grammars, snippets and language settings are read as data."
+        if is_hybrid {
+            "Themes and snippets work in Aorta; JS runtime code is not executed."
+        } else {
+            "Works in Aorta: themes, icon themes, grammars, snippets and language settings are read as data."
+        }
     } else if code {
         "This extension is not supported yet: it needs code to run, and Aorta does not run extension code."
     } else if !bad_kind.is_empty() {
@@ -349,6 +380,7 @@ pub fn State.act(mut st: State, move act: Act, needs_fs: bool) needs { std.sys.F
         .ClearQuery => { st.query = ""; st.search_focus = false; st.rebuild_filter() }
         .Refresh => { let q = st.query.clone(); st.reload(st.root.clone()); st.query = q; st.rebuild_filter(); st.message = "Extensions refreshed." }
         .InstallVsix => st.message = "Choose a VSIX file with Extensions: Install from VSIX..."
+        .ImportVsCode => st.message = "Import extensions from VS Code with Extensions: Import from VS Code."
         .Open(id) => st.open(id)
         .CloseDetails => st.close_detail()
         .ToggleEnable(id) => st.toggle(id)
@@ -393,6 +425,47 @@ priv struct ZipEntry {
     crc: u32
 }
 
+priv fn vsix_reserved_windows_leaf(seg: str) -> bool {
+    let dot = try { std.text.find(seg, ".")? } catch { _ => seg.len() }
+    let stem = std.text.ascii_lower_str(seg[0..dot].trim())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return true }
+    if !(stem.starts_with("com") || stem.starts_with("lpt")) { return false }
+    let number = stem[3..stem.len()]
+    if number.len() == 1u64 { return number.byte(0) >= 49u8 && number.byte(0) <= 57u8 }
+    number == "¹" || number == "²" || number == "³"
+}
+
+/// Validates and normalizes a VSIX payload path inside `extension/`.
+/// Strictly rejects traversal, absolute paths, Windows-reserved characters/names, control bytes,
+/// trailing dots/spaces, empty segments, and paths > 512 bytes, while allowing `#` (used by
+/// C#/F# grammar and snippet files) and normalizing harmless `./` segments.
+pub fn safe_vsix_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > 512u64 { return .None }
+    if raw.byte(0) == 47u8 || raw.byte(raw.len() - 1u64) == 47u8 { return .None }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        // Reject controls and Windows-invalid path characters; `#` (35) is intentionally allowed.
+        if c < 32u8 || c == 127u8 || c == 92u8 || c == 58u8 || c == 63u8
+            || c == 34u8 || c == 42u8 || c == 60u8 || c == 62u8 || c == 124u8 {
+            return .None
+        }
+    }
+    let parts: Vec<str> = []
+    for seg in raw.split("/") {
+        if seg.is_empty() || seg == ".." { return .None }
+        if seg == "." { continue }
+        if seg.ends_with(".") || seg.ends_with(" ") || vsix_reserved_windows_leaf(seg) { return .None }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() { return .None }
+    let out = std.text.Builder.new()
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push_str("/") }
+        out.push_str(parts[i].clone())
+    }
+    .Some(out.finish())
+}
+
 priv fn vsix_entries(data: [u8], end: u64) -> Result<Vec<ZipEntry>, str> {
     let count = u16le(data, end + 10u64).to_u64()
     if u16le(data, end + 4u64) != 0u16 || u16le(data, end + 6u64) != 0u16 ||
@@ -418,8 +491,7 @@ priv fn vsix_entries(data: [u8], end: u64) -> Result<Vec<ZipEntry>, str> {
         let central = at
         at = next
         if !name.starts_with("extension/") || name.ends_with("/") { continue }
-        let path = name[10u64..name.len()].clone()
-        if path.is_empty() || aorta.extensions.safe_icon_path(path) != path {
+        let .Some(path) = safe_vsix_path(name[10u64..name.len()].clone()) else {
             return .Err("VSIX contains an unsafe path: ${name}")
         }
         let key = std.text.ascii_lower_str(path)
@@ -442,10 +514,10 @@ priv fn vsix_entries(data: [u8], end: u64) -> Result<Vec<ZipEntry>, str> {
             return .Err("VSIX entry is too large: ${name}")
         }
         total += size
-        if total > MAX_TOTAL_BYTES { return .Err("VSIX expands beyond 32 MB.") }
+        if total > MAX_TOTAL_BYTES { return .Err("VSIX expands beyond 128 MB.") }
         let local = u32le(data, central + 42u64).to_u64()
         if local + 30u64 > cd_off || u32le(data, local) != 0x04034b50u32 ||
-            u16le(data, local + 6u64) != flags || u16le(data, local + 8u64) != method {
+            (u16le(data, local + 6u64) & 1u16) != 0u16 || u16le(data, local + 8u64) != method {
             return .Err("VSIX local header is invalid.")
         }
         let local_name = local + 30u64
@@ -484,10 +556,75 @@ priv fn extract_vsix(data: [u8], entries: Vec<ZipEntry>, staging: str) -> Result
     .Ok(())
 }
 
+/// Normalizes a manifest-declared relative contribution path (`themes` / `snippets`) confined
+/// inside the extension root. Accepts `./`, backslashes, and internal `..` segments that stay
+/// inside the extension folder (matching the snippet loader), while rejecting any escape,
+/// absolute path, drive prefix, control byte, or reserved Windows filename.
+pub fn confined_contrib_path(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 512u64 { return .None }
+    let first = s.byte(0)
+    if first == 47u8 || first == 92u8 { return .None }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32u8 || c == 127u8 || c == 58u8 || c == 63u8 || c == 34u8 || c == 42u8 || c == 60u8 || c == 62u8 || c == 124u8 {
+            return .None
+        }
+    }
+    let clean = s.replace("\\", "/")
+    let parts: Vec<str> = []
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if parts.is_empty() { return .None }
+            let _ = parts.pop() ?? ""
+            continue
+        }
+        if seg.ends_with(".") || seg.ends_with(" ") || vsix_reserved_windows_leaf(seg) { return .None }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() { return .None }
+    let out = std.text.Builder.new()
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push_str("/") }
+        out.push_str(parts[i].clone())
+    }
+    .Some(out.finish())
+}
+
+priv fn check_staged_contrib_array(staging: str, contributes: view std.json.Value, key: str) -> bool needs { std.sys.Fs } {
+    let .Some(list_val) = contributes.get_view(key) else { return true }
+    match list_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let .Some(pv) = item.get_view("path") else { continue }
+                let .Some(rel) = pv.as_str_view() else { continue }
+                if rel.trim().is_empty() { continue }
+                let .Some(norm) = confined_contrib_path(rel.to_owned()) else { return false }
+                let full = std.path.join(staging.clone(), norm)
+                let st = try { std.sys.Fs.lstat(full)? } catch { _ => return false }
+                if !(st.kind is std.sys.FileKind.File) { return false }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+/// Validates that every `themes` and `snippets` file declared in `manifest_text` exists as a
+/// regular file inside `staging`.
+pub fn staged_contribs_complete(staging: str, manifest_text: str) -> bool needs { std.sys.Fs } {
+    let root = try { std.json.Value.parse(manifest_text)? } catch { _ => return false }
+    let .Some(contributes) = root.get_view("contributes") else { return true }
+    check_staged_contrib_array(staging.clone(), contributes, "themes")
+        && check_staged_contrib_array(staging, contributes, "snippets")
+}
+
 /// Unpack a VSIX into `root/<id>-<version>` as plain files. All archive paths, bounds and
 /// checksums are verified before publishing the installation.
 pub fn unpack_vsix(data: [u8], root: str) -> Result<str, str> needs { std.sys.Fs } {
-    if data.len() > MAX_VSIX_BYTES { return .Err("VSIX is larger than 32 MB.") }
+    if data.len() > MAX_VSIX_BYTES { return .Err("VSIX is larger than 128 MB.") }
     let .Some(eocd) = find_eocd(data) else { return .Err("Not a VSIX/ZIP file (missing end record).") }
     let entries = vsix_entries(data, eocd)?
     let dir = try {
@@ -510,6 +647,9 @@ pub fn unpack_vsix(data: [u8], root: str) -> Result<str, str> needs { std.sys.Fs
     let manifest = match aorta.extensions.parse(manifest_text) {
         .Ok(m) => m
         .Err(issue) => return .Err("VSIX package.json is invalid: ${issue.format()}")
+    }
+    if !staged_contribs_complete(staging.clone(), manifest_text.clone()) {
+        return .Err("VSIX is missing one or more theme or snippet files declared in package.json.")
     }
     let leaf = "${manifest.id}-${manifest.version}"
     if leaf.len() > 255u64 || !safe_folder_name(leaf) { return .Err("VSIX installation name is invalid.") }

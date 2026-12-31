@@ -1,0 +1,5 @@
+/// In-memory local history and a unified per-file timeline.
+Package {
+    name: "aorta.timeline"
+    deps: [Dep { name: "aorta.history", caps: [.Env, .Fs] }]
+}

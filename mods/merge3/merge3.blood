@@ -1,0 +1,1096 @@
+/// VS Code / RSCode 3-way line merge engine and inline conflict resolver.
+///
+/// Provides three pure, owned-data capabilities in `namespace aorta.merge3`:
+/// 1. Single-pass linear conflict marker scanner for standard 2-way
+///    (`<<<<<<<` / `=======` / `>>>>>>>`) and diff3 3-way
+///    (`<<<<<<<` / `|||||||` / `=======` / `>>>>>>>`) blocks, preserving exact
+///    CRLF / LF / CR line endings, labels, byte spans, and 1-based line numbers.
+/// 2. Inline conflict resolution actions (`resolve_conflict`, `resolve_all`) for
+///    all five choices, wrapping navigation (`next_conflict`, `prev_conflict`),
+///    and document summaries (`conflict_summary`).
+/// 3. True 3-way line auto-merge engine (`merge_three_way`) using hash-interned
+///    patience-anchored Myers line diffing and diff3 hunk alignment.
+///
+/// No UI, no IO, no globals, no processes. All public types are plain owned data
+/// suitable for `std.Storable` app state.
+namespace aorta.merge3
+
+// ---------------------------------------------------------------------------------------------
+// Public types
+
+/// Resolution action for a merge conflict block.
+@derive(Copy, Eq, Show)
+pub enum ConflictChoice {
+    AcceptCurrent
+    AcceptIncoming
+    AcceptBothCurrentFirst
+    AcceptBothIncomingFirst
+    AcceptBase
+}
+
+/// Kind of malformed marker structure reported by `scan_conflicts`.
+@derive(Copy, Eq, Show)
+pub enum MalformedKind {
+    /// `<<<<<<<` appeared while a conflict block was already open.
+    NestedStart
+    /// `|||||||` appeared outside any open conflict block.
+    StrayBase
+    /// `=======` appeared outside any open conflict block.
+    StraySeparator
+    /// `>>>>>>>` appeared outside any open conflict block.
+    StrayEnd
+    /// `>>>>>>>` closed a conflict block that had no `=======` separator.
+    MissingSeparator
+    /// End of text reached while a conflict block was still open.
+    UnclosedBlock
+    /// A second `|||||||` marker appeared in the same conflict block.
+    DuplicateBase
+    /// `|||||||` appeared after the `=======` separator.
+    BaseAfterSeparator
+    /// A second `=======` separator appeared in the same conflict block.
+    DuplicateSeparator
+}
+
+pub fn MalformedKind.message(k: MalformedKind) -> str {
+    match k {
+        .NestedStart => "conflict start marker inside an open conflict"
+        .StrayBase => "diff3 base marker outside a conflict"
+        .StraySeparator => "conflict separator outside a conflict"
+        .StrayEnd => "conflict end marker outside a conflict"
+        .MissingSeparator => "conflict block missing separator before end marker"
+        .UnclosedBlock => "unclosed conflict block at end of text"
+        .DuplicateBase => "duplicate diff3 base marker in conflict block"
+        .BaseAfterSeparator => "diff3 base marker after separator"
+        .DuplicateSeparator => "duplicate separator in conflict block"
+    }
+}
+
+/// One malformed marker diagnostic with 1-based line number and byte offset.
+@derive(Copy, Eq, Show)
+pub struct MalformedError {
+    pub line: u64
+    pub offset: u64
+    pub kind: MalformedKind
+}
+
+/// One parsed conflict block. Byte spans `[start_byte, end_byte)` cover the full
+/// block from the first byte of `<<<<<<<` through the end of the `>>>>>>>` line
+/// terminator. Line numbers are 1-based and inclusive.
+@derive(Eq, Show)
+pub struct ConflictBlock {
+    pub index: u64
+    pub is_diff3: bool
+    pub start_byte: u64
+    pub end_byte: u64
+    pub start_line: u64
+    pub end_line: u64
+    pub base_marker_line: Option<u64> = .None
+    pub separator_line: u64
+    pub current_label: str = ""
+    pub base_label: str = ""
+    pub incoming_label: str = ""
+    pub current_text: str
+    pub base_text: Option<str> = .None
+    pub incoming_text: str
+    pub eol: str = "\n"
+    pub closing_has_eol: bool = true
+}
+
+/// Outcome of `scan_conflicts`. On any malformed or unclosed marker, `ok` is false,
+/// `conflicts` is empty, and `errors` holds every diagnostic discovered.
+pub struct ScanResult {
+    pub ok: bool
+    pub conflicts: Vec<ConflictBlock>
+    pub errors: Vec<MalformedError>
+}
+
+/// Document-level conflict counts.
+@derive(Copy, Eq, Show)
+pub struct ConflictSummary {
+    pub total: u64
+    pub diff3_count: u64
+    pub two_way_count: u64
+    pub ok: bool
+    pub error_count: u64
+}
+
+/// Outcome of `resolve_conflict` or `resolve_all`.
+pub struct ResolveResult {
+    pub ok: bool
+    pub text: str
+    pub resolved_count: u64
+    pub error: str = ""
+}
+
+/// Outcome of `merge_three_way`.
+pub struct Merge3Result {
+    pub text: str
+    pub conflict_count: u64
+    pub auto_merged_hunks: u64
+    pub has_conflicts: bool
+}
+
+// ---------------------------------------------------------------------------------------------
+// Byte & marker helpers
+
+priv const BYTE_LF: u8 = 10u8;
+priv const BYTE_CR: u8 = 13u8;
+priv const BYTE_LT: u8 = 60u8;
+priv const BYTE_EQ: u8 = 61u8;
+priv const BYTE_GT: u8 = 62u8;
+priv const BYTE_BAR: u8 = 124u8;
+priv const MIN_MARKER_WIDTH: u64 = 7u64;
+
+priv fn has_utf8_bom(text: str) -> bool {
+    text.len() >= 3u64
+        && text.byte(0u64) == 239u8
+        && text.byte(1u64) == 187u8
+        && text.byte(2u64) == 191u8
+}
+
+priv fn count_marker_run(text: str, at: u64, end: u64, marker: u8) -> u64 {
+    let i = at
+    while i < end && text.byte(i) == marker {
+        i += 1u64
+    }
+    i - at
+}
+
+priv fn has_marker_prefix(text: str, at: u64, end: u64, marker: u8, width: u64) -> bool {
+    if end < at || end - at < width { return false }
+    let i: u64 = 0
+    while i < width {
+        if text.byte(at + i) != marker { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn extract_label(text: str, at: u64, end: u64, width: u64) -> str {
+    text[at + width..end].trim()
+}
+
+priv fn eol_slice(text: str, content_end: u64, next: u64) -> str {
+    if next <= content_end { return "" }
+    text[content_end..next].clone()
+}
+
+priv fn strip_one_trailing_eol(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 { return "" }
+    let last = s.byte(n - 1u64)
+    if last == BYTE_LF {
+        if n >= 2u64 && s.byte(n - 2u64) == BYTE_CR {
+            return s[0u64..n - 2u64].clone()
+        }
+        return s[0u64..n - 1u64].clone()
+    }
+    if last == BYTE_CR {
+        return s[0u64..n - 1u64].clone()
+    }
+    s.clone()
+}
+
+priv fn ends_with_eol(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    let last = s.byte(n - 1u64)
+    last == BYTE_LF || last == BYTE_CR
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Single-pass linear conflict marker scanner
+
+/// Scan `text` in a single linear pass for standard 2-way (`<<<<<<<` / `=======` / `>>>>>>>`)
+/// and diff3 3-way (`<<<<<<<` / `|||||||` / `=======` / `>>>>>>>`) conflict markers.
+///
+/// Preserves CRLF, LF, and lone CR line endings verbatim. A leading UTF-8 BOM stays outside
+/// the first conflict span. Rejects malformed or unclosed blocks safely (`ok == false` with
+/// an empty `conflicts` list and populated `errors`).
+pub fn scan_conflicts(text: str) -> ScanResult {
+    let n = text.len()
+    let conflicts: Vec<ConflictBlock> = []
+    let errors: Vec<MalformedError> = []
+    let at: u64 = 0
+    let line_no: u64 = 1
+
+    // State machine: 0 = outside, 1 = current, 2 = base (diff3), 3 = incoming
+    let mode: u64 = 0
+    let conflict_start: u64 = 0
+    let conflict_line: u64 = 0
+    let width: u64 = MIN_MARKER_WIDTH
+    let cur_start: u64 = 0
+    let cur_end: u64 = 0
+    let base_start: u64 = 0
+    let base_end: u64 = 0
+    let inc_start: u64 = 0
+    let has_base: bool = false
+    let base_marker_line: Option<u64> = .None
+    let sep_line: u64 = 0
+    let cur_label: str = ""
+    let base_label: str = ""
+    let block_eol: str = "\n"
+    let bom = has_utf8_bom(text)
+
+    while at < n {
+        let ls = at
+        let content_end = std.bytes.find_byte2(text, at, n, BYTE_CR, BYTE_LF)
+        let next = content_end
+        if next < n {
+            if text.byte(next) == BYTE_CR {
+                next += 1u64
+                if next < n && text.byte(next) == BYTE_LF {
+                    next += 1u64
+                }
+            } else {
+                next += 1u64
+            }
+        }
+
+        let marker_at: u64 = if ls == 0u64 && bom { 3u64 } else { ls }
+        let first: u8 = if marker_at < content_end { text.byte(marker_at) } else { 0u8 }
+
+        // Fast reject: lines not starting with '<', '|', '=', or '>' require zero work.
+        if first == BYTE_LT || first == BYTE_BAR || first == BYTE_EQ || first == BYTE_GT {
+            let line_len = content_end - marker_at
+            let is_sep = first == BYTE_EQ
+                && line_len == width
+                && has_marker_prefix(text, marker_at, content_end, BYTE_EQ, width)
+
+            if mode == 0u64 {
+                if first == BYTE_LT && has_marker_prefix(text, marker_at, content_end, BYTE_LT, MIN_MARKER_WIDTH) {
+                    let run = count_marker_run(text, marker_at, content_end, BYTE_LT)
+                    mode = 1u64
+                    conflict_start = marker_at
+                    conflict_line = line_no
+                    width = run
+                    cur_start = next
+                    cur_end = next
+                    base_start = 0u64
+                    base_end = 0u64
+                    inc_start = 0u64
+                    has_base = false
+                    base_marker_line = .None
+                    sep_line = 0u64
+                    cur_label = extract_label(text, marker_at, content_end, run)
+                    base_label = ""
+                    let le = eol_slice(text, content_end, next)
+                    block_eol = if le.len() > 0u64 { le } else { "\n" }
+                } else if first == BYTE_BAR && has_marker_prefix(text, marker_at, content_end, BYTE_BAR, MIN_MARKER_WIDTH) {
+                    errors.push(MalformedError { line: line_no, offset: marker_at, kind: .StrayBase })
+                } else if is_sep {
+                    errors.push(MalformedError { line: line_no, offset: marker_at, kind: .StraySeparator })
+                } else if first == BYTE_GT && has_marker_prefix(text, marker_at, content_end, BYTE_GT, MIN_MARKER_WIDTH) {
+                    errors.push(MalformedError { line: line_no, offset: marker_at, kind: .StrayEnd })
+                }
+            } else if mode == 1u64 {
+                if first == BYTE_LT && has_marker_prefix(text, marker_at, content_end, BYTE_LT, MIN_MARKER_WIDTH) {
+                    errors.push(MalformedError { line: line_no, offset: marker_at, kind: .NestedStart })
+                } else if first == BYTE_BAR {
+                    let run = count_marker_run(text, marker_at, content_end, BYTE_BAR)
+                    if run >= width {
+                        cur_end = ls
+                        base_start = next
+                        has_base = true
+                        base_marker_line = .Some(line_no)
+                        base_label = extract_label(text, marker_at, content_end, run)
+                        mode = 2u64
+                    }
+                } else if is_sep {
+                    cur_end = ls
+                    inc_start = next
+                    sep_line = line_no
+                    mode = 3u64
+                } else if first == BYTE_GT {
+                    let run = count_marker_run(text, marker_at, content_end, BYTE_GT)
+                    if run >= width {
+                        errors.push(MalformedError { line: line_no, offset: marker_at, kind: .MissingSeparator })
+                        mode = 0u64
+                        width = MIN_MARKER_WIDTH
+                    }
+                }
+            } else if mode == 2u64 {
+                if first == BYTE_LT && has_marker_prefix(text, marker_at, content_end, BYTE_LT, MIN_MARKER_WIDTH) {
+                    errors.push(MalformedError { line: line_no, offset: marker_at, kind: .NestedStart })
+                } else if first == BYTE_BAR {
+                    let run = count_marker_run(text, marker_at, content_end, BYTE_BAR)
+                    if run >= width {
+                        errors.push(MalformedError { line: line_no, offset: marker_at, kind: .DuplicateBase })
+                    }
+                } else if is_sep {
+                    base_end = ls
+                    inc_start = next
+                    sep_line = line_no
+                    mode = 3u64
+                } else if first == BYTE_GT {
+                    let run = count_marker_run(text, marker_at, content_end, BYTE_GT)
+                    if run >= width {
+                        errors.push(MalformedError { line: line_no, offset: marker_at, kind: .MissingSeparator })
+                        mode = 0u64
+                        width = MIN_MARKER_WIDTH
+                    }
+                }
+            } else {
+                if first == BYTE_LT && has_marker_prefix(text, marker_at, content_end, BYTE_LT, MIN_MARKER_WIDTH) {
+                    errors.push(MalformedError { line: line_no, offset: marker_at, kind: .NestedStart })
+                } else if first == BYTE_BAR {
+                    let run = count_marker_run(text, marker_at, content_end, BYTE_BAR)
+                    if run >= width {
+                        errors.push(MalformedError { line: line_no, offset: marker_at, kind: .BaseAfterSeparator })
+                    }
+                } else if is_sep {
+                    errors.push(MalformedError { line: line_no, offset: marker_at, kind: .DuplicateSeparator })
+                } else if first == BYTE_GT {
+                    let run = count_marker_run(text, marker_at, content_end, BYTE_GT)
+                    if run >= width {
+                        let inc_label = extract_label(text, marker_at, content_end, run)
+                        let base_opt: Option<str> = if has_base {
+                            .Some(text[base_start..base_end].clone())
+                        } else {
+                            .None
+                        }
+                        let closing_has_eol = next > content_end
+                        conflicts.push(ConflictBlock {
+                            index: conflicts.len()
+                            is_diff3: has_base
+                            start_byte: conflict_start
+                            end_byte: next
+                            start_line: conflict_line
+                            end_line: line_no
+                            base_marker_line: base_marker_line
+                            separator_line: sep_line
+                            current_label: cur_label.clone()
+                            base_label: base_label.clone()
+                            incoming_label: inc_label
+                            current_text: text[cur_start..cur_end].clone()
+                            base_text: base_opt
+                            incoming_text: text[inc_start..ls].clone()
+                            eol: block_eol.clone()
+                            closing_has_eol: closing_has_eol
+                        })
+                        mode = 0u64
+                        width = MIN_MARKER_WIDTH
+                    }
+                }
+            }
+        }
+
+        at = next
+        line_no += 1u64
+    }
+
+    if mode != 0u64 {
+        errors.push(MalformedError { line: conflict_line, offset: conflict_start, kind: .UnclosedBlock })
+    }
+
+    if errors.is_empty() {
+        ScanResult { ok: true, conflicts: conflicts, errors: [] }
+    } else {
+        ScanResult { ok: false, conflicts: [], errors: errors }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Summary, inline conflict actions, and wrapping navigation
+
+/// Summarize conflict counts in `text`.
+pub fn conflict_summary(text: str) -> ConflictSummary {
+    let scan = scan_conflicts(text)
+    if !scan.ok {
+        return ConflictSummary {
+            total: 0u64
+            diff3_count: 0u64
+            two_way_count: 0u64
+            ok: false
+            error_count: scan.errors.len()
+        }
+    }
+    let diff3_count: u64 = 0
+    for c in scan.conflicts {
+        if c.is_diff3 {
+            diff3_count += 1u64
+        }
+    }
+    let total = scan.conflicts.len()
+    ConflictSummary {
+        total: total
+        diff3_count: diff3_count
+        two_way_count: total - diff3_count
+        ok: true
+        error_count: 0u64
+    }
+}
+
+priv fn push_resolved_payload(mut out: std.text.Builder, c: ConflictBlock, choice: ConflictChoice) {
+    let raw = match choice {
+        .AcceptCurrent => c.current_text.clone()
+        .AcceptIncoming => c.incoming_text.clone()
+        .AcceptBothCurrentFirst => {
+            let b = std.text.Builder.with_capacity(c.current_text.len() + c.incoming_text.len())
+            b.push_str(c.current_text)
+            b.push_str(c.incoming_text)
+            b.finish()
+        }
+        .AcceptBothIncomingFirst => {
+            let b = std.text.Builder.with_capacity(c.incoming_text.len() + c.current_text.len())
+            b.push_str(c.incoming_text)
+            b.push_str(c.current_text)
+            b.finish()
+        }
+        .AcceptBase => match c.base_text {
+            .Some(bt) => bt.clone()
+            .None => ""
+        }
+    }
+    if c.closing_has_eol {
+        out.push_str(raw)
+    } else {
+        out.push_str(strip_one_trailing_eol(raw))
+    }
+}
+
+/// Resolve the single conflict at `conflict_index` using `choice`.
+/// Preserves every byte outside the selected conflict block verbatim.
+/// Safely returns `ok == false` with the original text unchanged on malformed markers,
+/// out-of-range index, or `.AcceptBase` on a 2-way conflict without a diff3 base section.
+pub fn resolve_conflict(text: str, conflict_index: u64, choice: ConflictChoice) -> ResolveResult {
+    let scan = scan_conflicts(text)
+    if !scan.ok {
+        return ResolveResult {
+            ok: false
+            text: text.clone()
+            resolved_count: 0u64
+            error: "malformed conflict markers"
+        }
+    }
+    if conflict_index >= scan.conflicts.len() {
+        return ResolveResult {
+            ok: false
+            text: text.clone()
+            resolved_count: 0u64
+            error: "conflict index out of range"
+        }
+    }
+    let c = scan.conflicts[conflict_index]
+    if choice is .AcceptBase && !c.is_diff3 {
+        return ResolveResult {
+            ok: false
+            text: text.clone()
+            resolved_count: 0u64
+            error: "conflict block has no diff3 base section"
+        }
+    }
+    let out = std.text.Builder.with_capacity(text.len())
+    if c.start_byte > 0u64 {
+        out.push_str(text[0u64..c.start_byte])
+    }
+    push_resolved_payload(mut out, c, choice)
+    if c.end_byte < text.len() {
+        out.push_str(text[c.end_byte..text.len()])
+    }
+    ResolveResult {
+        ok: true
+        text: out.finish()
+        resolved_count: 1u64
+        error: ""
+    }
+}
+
+/// Resolve every conflict block in `text` using `choice` in a single pass.
+/// Safely refuses malformed input, or `.AcceptBase` when any block lacks a diff3 base section.
+pub fn resolve_all(text: str, choice: ConflictChoice) -> ResolveResult {
+    let scan = scan_conflicts(text)
+    if !scan.ok {
+        return ResolveResult {
+            ok: false
+            text: text.clone()
+            resolved_count: 0u64
+            error: "malformed conflict markers"
+        }
+    }
+    if scan.conflicts.is_empty() {
+        return ResolveResult {
+            ok: true
+            text: text.clone()
+            resolved_count: 0u64
+            error: ""
+        }
+    }
+    if choice is .AcceptBase {
+        for c in scan.conflicts {
+            if !c.is_diff3 {
+                return ResolveResult {
+                    ok: false
+                    text: text.clone()
+                    resolved_count: 0u64
+                    error: "cannot accept base: non-diff3 conflict present"
+                }
+            }
+        }
+    }
+    let out = std.text.Builder.with_capacity(text.len())
+    let pos: u64 = 0
+    for c in scan.conflicts {
+        if c.start_byte > pos {
+            out.push_str(text[pos..c.start_byte])
+        }
+        push_resolved_payload(mut out, c, choice)
+        pos = c.end_byte
+    }
+    if pos < text.len() {
+        out.push_str(text[pos..text.len()])
+    }
+    ResolveResult {
+        ok: true
+        text: out.finish()
+        resolved_count: scan.conflicts.len()
+        error: ""
+    }
+}
+
+/// Return the next conflict block strictly after 1-based `line`, wrapping to the first conflict.
+pub fn ScanResult.next_conflict(s: ScanResult, line: u64) -> Option<ConflictBlock> {
+    if !s.ok || s.conflicts.is_empty() {
+        return .None
+    }
+    for c in s.conflicts {
+        if c.start_line > line {
+            return .Some(c.clone())
+        }
+    }
+    .Some(s.conflicts[0u64].clone())
+}
+
+/// Return the previous conflict block strictly before 1-based `line`, wrapping to the last conflict.
+pub fn ScanResult.prev_conflict(s: ScanResult, line: u64) -> Option<ConflictBlock> {
+    if !s.ok || s.conflicts.is_empty() {
+        return .None
+    }
+    let i = s.conflicts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.conflicts[i].start_line < line {
+            return .Some(s.conflicts[i].clone())
+        }
+    }
+    .Some(s.conflicts[s.conflicts.len() - 1u64].clone())
+}
+
+/// Return the next conflict block in `text` strictly after 1-based `line`, wrapping around.
+pub fn next_conflict(text: str, line: u64) -> Option<ConflictBlock> {
+    scan_conflicts(text).next_conflict(line)
+}
+
+/// Return the previous conflict block in `text` strictly before 1-based `line`, wrapping around.
+pub fn prev_conflict(text: str, line: u64) -> Option<ConflictBlock> {
+    scan_conflicts(text).prev_conflict(line)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. True 3-way line auto-merge engine
+
+@derive(Copy)
+priv struct LineSlice {
+    lo: u64
+    content_end: u64
+    end: u64
+}
+
+priv fn split_line_slices(text: str) -> Vec<LineSlice> {
+    let out: Vec<LineSlice> = []
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let ce = std.bytes.find_byte2(text, at, n, BYTE_CR, BYTE_LF)
+        let end = ce
+        if end < n {
+            if text.byte(end) == BYTE_CR {
+                end += 1u64
+                if end < n && text.byte(end) == BYTE_LF {
+                    end += 1u64
+                }
+            } else {
+                end += 1u64
+            }
+        }
+        out.push(LineSlice { lo: at, content_end: ce, end: end })
+        at = end
+    }
+    out
+}
+
+priv fn detect_eol(text: str) -> Option<str> {
+    let n = text.len()
+    let pos = std.bytes.find_byte2(text, 0u64, n, BYTE_CR, BYTE_LF)
+    if pos >= n { return .None }
+    if text.byte(pos) == BYTE_CR {
+        if pos + 1u64 < n && text.byte(pos + 1u64) == BYTE_LF {
+            return .Some("\r\n")
+        }
+        return .Some("\r")
+    }
+    .Some("\n")
+}
+
+@derive(Copy)
+priv struct LineRep {
+    doc: u8
+    lo: u64
+    hi: u64
+    next: u64
+}
+
+priv struct LineInterner {
+    heads: Map<u64, u64>
+    reps: Vec<LineRep>
+}
+
+priv const NO_REF: u64 = 0xffff_ffff_ffff_ffffu64;
+priv const HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64;
+
+priv fn rep_slice(base: str, ours: str, theirs: str, rep: LineRep) -> str {
+    if rep.doc == 0u8 {
+        base[rep.lo..rep.hi]
+    } else if rep.doc == 1u8 {
+        ours[rep.lo..rep.hi]
+    } else {
+        theirs[rep.lo..rep.hi]
+    }
+}
+
+priv fn intern_doc(
+    mut table: LineInterner,
+    base: str,
+    ours: str,
+    theirs: str,
+    doc_id: u8,
+    src: str,
+    lines: Vec<LineSlice>,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(lines.len())
+    for ln in lines {
+        let key: str = src[ln.lo..ln.content_end]
+        let hash = std.hash.wyhash(key, HASH_SEED)
+        let found: Option<u64> = .None
+        if table.heads.lookup(hash) is .Some(head) {
+            let cur = head
+            while cur != NO_REF {
+                let rep = table.reps[cur]
+                if rep_slice(base, ours, theirs, rep) == key {
+                    found = .Some(cur)
+                    break
+                }
+                cur = rep.next
+            }
+        }
+        match found {
+            .Some(id) => out.push(id)
+            .None => {
+                let id = table.reps.len()
+                let next = match table.heads.lookup(hash) {
+                    .Some(h) => h
+                    .None => NO_REF
+                }
+                table.reps.push(LineRep { doc: doc_id, lo: ln.lo, hi: ln.content_end, next: next })
+                table.heads.insert(hash, id)
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+priv struct EditFlags {
+    del: Vec<bool>
+    ins: Vec<bool>
+}
+
+priv const MYERS_MAX_EDITS: u64 = 1200u64;
+
+priv fn came_from(trace: Vec<i64>, d: i64, k: i64) -> (i64, i64, bool) {
+    let row = (d - 1i64) * (d - 1i64) + d - 1i64
+    if k == -d {
+        return (k + 1i64, trace[(row + k + 1i64).to_u64()], true)
+    }
+    if k == d {
+        return (k - 1i64, trace[(row + k - 1i64).to_u64()], false)
+    }
+    let left = trace[(row + k - 1i64).to_u64()]
+    let right = trace[(row + k + 1i64).to_u64()]
+    if left < right {
+        (k + 1i64, right, true)
+    } else {
+        (k - 1i64, left, false)
+    }
+}
+
+priv fn walk_back(trace: Vec<i64>, steps: i64, diagonal: i64, a0: u64, b0: u64, mut e: EditFlags) {
+    let d = steps
+    let k = diagonal
+    while d > 0i64 {
+        let (pk, px, down) = came_from(trace, d, k)
+        if down {
+            e.ins[b0 + (px - pk).to_u64()] = true
+        } else {
+            e.del[a0 + px.to_u64()] = true
+        }
+        k = pk
+        d -= 1i64
+    }
+}
+
+priv fn myers_range(a: Vec<u64>, a_lo: u64, a_hi: u64, b: Vec<u64>, b_lo: u64, b_hi: u64, mut e: EditFlags) {
+    let a0 = a_lo
+    let b0 = b_lo
+    let a1 = a_hi
+    let b1 = b_hi
+    while a0 < a1 && b0 < b1 && a[a0] == b[b0] { a0 += 1u64; b0 += 1u64 }
+    while a0 < a1 && b0 < b1 && a[a1 - 1u64] == b[b1 - 1u64] { a1 -= 1u64; b1 -= 1u64 }
+    if a0 < a1 && b0 < b1 {
+        let n = (a1 - a0).to_i64()
+        let m = (b1 - b0).to_i64()
+        let trace: Vec<i64> = []
+        let limit = MYERS_MAX_EDITS
+        for step in 0..limit + 1u64 {
+            let d = step.to_i64()
+            for slot in 0..2u64 * step + 1u64 {
+                let k = slot.to_i64() - d
+                if slot % 2u64 == 1u64 {
+                    trace.push(-1i64)
+                    continue
+                }
+                let x: i64 = if d == 0i64 {
+                    0i64
+                } else {
+                    let (_, px, down) = came_from(trace, d, k)
+                    if down { px } else { px + 1i64 }
+                }
+                while x < n && x - k < m && x - k >= 0i64 && a[a0 + x.to_u64()] == b[b0 + (x - k).to_u64()] {
+                    x += 1i64
+                }
+                trace.push(x)
+                if x >= n && x - k >= m {
+                    walk_back(trace, d, k, a0, b0, mut e)
+                    return
+                }
+            }
+        }
+        // Budget exceeded: treat remaining middle as one changed hunk.
+        for i in a0..a1 { e.del[i] = true }
+        for j in b0..b1 { e.ins[j] = true }
+        return
+    }
+    for i in a0..a1 { e.del[i] = true }
+    for j in b0..b1 { e.ins[j] = true }
+}
+
+/// Half-open edit hunk mapping `base[b_start..b_end]` to `side[s_start..s_end]`.
+@derive(Copy)
+priv struct DiffHunk {
+    b_start: u64
+    b_end: u64
+    s_start: u64
+    s_end: u64
+}
+
+priv fn compute_hunks(base_ids: Vec<u64>, side_ids: Vec<u64>, num_kinds: u64) -> Vec<DiffHunk> {
+    let e = EditFlags {
+        del: Vec.filled<bool>(base_ids.len(), false)
+        ins: Vec.filled<bool>(side_ids.len(), false)
+    }
+
+    // Patience anchors: lines appearing exactly once in both base and side.
+    let in_a: Vec<u64> = Vec.filled<u64>(num_kinds, 0u64)
+    let in_b: Vec<u64> = Vec.filled<u64>(num_kinds, 0u64)
+    let at_b: Vec<u64> = Vec.filled<u64>(num_kinds, 0u64)
+    for x in base_ids { in_a[x] += 1u64 }
+    for j in 0..side_ids.len() {
+        in_b[side_ids[j]] += 1u64
+        at_b[side_ids[j]] = j
+    }
+
+    let olds: Vec<u64> = []
+    let news: Vec<u64> = []
+    let prev: Vec<u64> = []
+    let piles: Vec<u64> = []
+    for i in 0..base_ids.len() {
+        let id = base_ids[i]
+        if in_a[id] != 1u64 || in_b[id] != 1u64 { continue }
+        let j = at_b[id]
+        let lo: u64 = 0
+        let hi: u64 = piles.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            if news[piles[mid]] < j { lo = mid + 1u64 } else { hi = mid }
+        }
+        let me = olds.len()
+        let k = if lo > 0u64 { piles[lo - 1u64] } else { me }
+        olds.push(i)
+        news.push(j)
+        prev.push(k)
+        if lo == piles.len() { piles.push(me) } else { piles[lo] = me }
+    }
+
+    let chain: Vec<u64> = []
+    if !piles.is_empty() {
+        let k = piles[piles.len() - 1u64]
+        loop {
+            chain.push(k)
+            if prev[k] == k { break }
+            k = prev[k]
+        }
+        chain.reverse()
+    }
+
+    let i: u64 = 0
+    let j: u64 = 0
+    for k in chain {
+        myers_range(base_ids, i, olds[k], side_ids, j, news[k], mut e)
+        i = olds[k] + 1u64
+        j = news[k] + 1u64
+    }
+    myers_range(base_ids, i, base_ids.len(), side_ids, j, side_ids.len(), mut e)
+
+    // Convert EditFlags into coalesced half-open DiffHunks.
+    let hunks: Vec<DiffHunk> = []
+    let bi: u64 = 0
+    let si: u64 = 0
+    let nb = base_ids.len()
+    let ns = side_ids.len()
+    while bi < nb || si < ns {
+        if bi < nb && si < ns && !e.del[bi] && !e.ins[si] {
+            bi += 1u64
+            si += 1u64
+            continue
+        }
+        let bs = bi
+        let ss = si
+        while (bi < nb && e.del[bi]) || (si < ns && e.ins[si]) {
+            if bi < nb && e.del[bi] { bi += 1u64 }
+            if si < ns && e.ins[si] { si += 1u64 }
+        }
+        hunks.push(DiffHunk { b_start: bs, b_end: bi, s_start: ss, s_end: si })
+    }
+    hunks
+}
+
+priv fn ranges_equal(a: Vec<u64>, a_lo: u64, a_hi: u64, b: Vec<u64>, b_lo: u64, b_hi: u64) -> bool {
+    if (a_hi - a_lo) != (b_hi - b_lo) { return false }
+    let len = a_hi - a_lo
+    let i: u64 = 0
+    while i < len {
+        if a[a_lo + i] != b[b_lo + i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn emit_lines(mut out: std.text.Builder, src: str, lines: Vec<LineSlice>, lo: u64, hi: u64) {
+    if lo >= hi { return }
+    let start_byte = lines[lo].lo
+    let end_byte = lines[hi - 1u64].end
+    if end_byte > start_byte {
+        out.push_str(src[start_byte..end_byte])
+    }
+}
+
+priv fn emit_conflict_section(mut out: std.text.Builder, src: str, lines: Vec<LineSlice>, lo: u64, hi: u64, marker_eol: str) {
+    if lo >= hi { return }
+    let start_byte = lines[lo].lo
+    let end_byte = lines[hi - 1u64].end
+    if end_byte > start_byte {
+        let slice = src[start_byte..end_byte]
+        out.push_str(slice)
+        if !ends_with_eol(slice) {
+            out.push_str(marker_eol)
+        }
+    }
+}
+
+priv fn emit_marker_line(mut out: std.text.Builder, prefix: str, label: str, eol: str) {
+    out.push_str(prefix)
+    if label.len() > 0u64 {
+        out.push_str(" ")
+        out.push_str(label)
+    }
+    out.push_str(eol)
+}
+
+/// True 3-way line auto-merge engine.
+///
+/// Aligns `ours` and `theirs` against `base` using hash-interned patience-anchored
+/// Myers diffing, then walks synchronized diff3 regions:
+/// - Regions changed on only one side are auto-merged cleanly.
+/// - Regions where both sides made identical edits are auto-merged cleanly.
+/// - Regions where both sides diverged differently emit valid conflict marker blocks
+///   (`<<<<<<<` / optional `|||||||` / `=======` / `>>>>>>>`) that round-trip cleanly
+///   through `scan_conflicts` and `resolve_conflict`.
+pub fn merge_three_way(
+    base: str,
+    ours: str,
+    theirs: str,
+    ours_label: str,
+    theirs_label: str,
+    include_base: bool,
+) -> Merge3Result {
+    let base_lines = split_line_slices(base)
+    let ours_lines = split_line_slices(ours)
+    let theirs_lines = split_line_slices(theirs)
+
+    let marker_eol: str = match detect_eol(ours) {
+        .Some(e) => e
+        .None => match detect_eol(base) {
+            .Some(e) => e
+            .None => match detect_eol(theirs) {
+                .Some(e) => e
+                .None => "\n"
+            }
+        }
+    }
+
+    let table = LineInterner { heads: Map.new(), reps: [] }
+    let base_ids = intern_doc(mut table, base, ours, theirs, 0u8, base, base_lines)
+    let ours_ids = intern_doc(mut table, base, ours, theirs, 1u8, ours, ours_lines)
+    let theirs_ids = intern_doc(mut table, base, ours, theirs, 2u8, theirs, theirs_lines)
+    let num_kinds = table.reps.len()
+
+    let o_hunks = compute_hunks(base_ids, ours_ids, num_kinds)
+    let t_hunks = compute_hunks(base_ids, theirs_ids, num_kinds)
+
+    let out = std.text.Builder.with_capacity(base.len() + ours.len())
+    let b_pos: u64 = 0
+    let oi: u64 = 0
+    let ti: u64 = 0
+    let o_offset: i64 = 0
+    let t_offset: i64 = 0
+    let conflicts: u64 = 0
+    let auto_merged: u64 = 0
+
+    while oi < o_hunks.len() || ti < t_hunks.len() {
+        // Choose the earliest starting hunk between ours and theirs.
+        let pick_ours = if oi >= o_hunks.len() {
+            false
+        } else if ti >= t_hunks.len() {
+            true
+        } else {
+            o_hunks[oi].b_start <= t_hunks[ti].b_start
+        }
+
+        let reg_bs: u64 = if pick_ours { o_hunks[oi].b_start } else { t_hunks[ti].b_start }
+        let reg_be: u64 = if pick_ours { o_hunks[oi].b_end } else { t_hunks[ti].b_end }
+        let o_changed = pick_ours
+        let t_changed = !pick_ours
+
+        // Emit unchanged base lines before this region.
+        if reg_bs > b_pos {
+            emit_lines(mut out, base, base_lines, b_pos, reg_bs)
+        }
+
+        if pick_ours {
+            o_offset = o_hunks[oi].s_end.to_i64() - o_hunks[oi].b_end.to_i64()
+            oi += 1u64
+        } else {
+            t_offset = t_hunks[ti].s_end.to_i64() - t_hunks[ti].b_end.to_i64()
+            ti += 1u64
+        }
+
+        // Absorb any overlapping or directly adjacent hunks from either side.
+        // Conservative <= boundary matches GNU diff3 / git merge-file semantics.
+        loop {
+            let grew = false
+            if oi < o_hunks.len() && o_hunks[oi].b_start <= reg_be {
+                let h = o_hunks[oi]
+                if h.b_end > reg_be { reg_be = h.b_end }
+                o_offset = h.s_end.to_i64() - h.b_end.to_i64()
+                o_changed = true
+                oi += 1u64
+                grew = true
+            }
+            if ti < t_hunks.len() && t_hunks[ti].b_start <= reg_be {
+                let h = t_hunks[ti]
+                if h.b_end > reg_be { reg_be = h.b_end }
+                t_offset = h.s_end.to_i64() - h.b_end.to_i64()
+                t_changed = true
+                ti += 1u64
+                grew = true
+            }
+            if !grew { break }
+        }
+
+        // Compute corresponding line ranges in ours and theirs.
+        // For a side with hunks absorbed up to reg_be, its offset at reg_be equals `*_offset`.
+        // For a side with NO hunks in this region, compute its offset from the previous hunk.
+        let o_end_i = reg_be.to_i64() + o_offset
+        let t_end_i = reg_be.to_i64() + t_offset
+        let o_start_i = if oi > 0u64 && o_hunks[oi - 1u64].b_start >= reg_bs {
+            // Find the start offset before the first absorbed ours hunk.
+            let k = oi - 1u64
+            while k > 0u64 && o_hunks[k - 1u64].b_start >= reg_bs {
+                k -= 1u64
+            }
+            let prev_off: i64 = if k > 0u64 {
+                o_hunks[k - 1u64].s_end.to_i64() - o_hunks[k - 1u64].b_end.to_i64()
+            } else {
+                0i64
+            }
+            reg_bs.to_i64() + prev_off
+        } else {
+            reg_bs.to_i64() + o_offset
+        }
+        let t_start_i = if ti > 0u64 && t_hunks[ti - 1u64].b_start >= reg_bs {
+            let k = ti - 1u64
+            while k > 0u64 && t_hunks[k - 1u64].b_start >= reg_bs {
+                k -= 1u64
+            }
+            let prev_off: i64 = if k > 0u64 {
+                t_hunks[k - 1u64].s_end.to_i64() - t_hunks[k - 1u64].b_end.to_i64()
+            } else {
+                0i64
+            }
+            reg_bs.to_i64() + prev_off
+        } else {
+            reg_bs.to_i64() + t_offset
+        }
+
+        let o_lo = o_start_i.to_u64()
+        let o_hi = o_end_i.to_u64()
+        let t_lo = t_start_i.to_u64()
+        let t_hi = t_end_i.to_u64()
+
+        if o_changed && !t_changed {
+            emit_lines(mut out, ours, ours_lines, o_lo, o_hi)
+            auto_merged += 1u64
+        } else if t_changed && !o_changed {
+            emit_lines(mut out, theirs, theirs_lines, t_lo, t_hi)
+            auto_merged += 1u64
+        } else if ranges_equal(ours_ids, o_lo, o_hi, theirs_ids, t_lo, t_hi) {
+            emit_lines(mut out, ours, ours_lines, o_lo, o_hi)
+            auto_merged += 1u64
+        } else {
+            emit_marker_line(mut out, "<<<<<<<", ours_label, marker_eol)
+            emit_conflict_section(mut out, ours, ours_lines, o_lo, o_hi, marker_eol)
+            if include_base {
+                emit_marker_line(mut out, "|||||||", "base", marker_eol)
+                emit_conflict_section(mut out, base, base_lines, reg_bs, reg_be, marker_eol)
+            }
+            out.push_str("=======")
+            out.push_str(marker_eol)
+            emit_conflict_section(mut out, theirs, theirs_lines, t_lo, t_hi, marker_eol)
+            emit_marker_line(mut out, ">>>>>>>", theirs_label, marker_eol)
+            conflicts += 1u64
+        }
+
+        b_pos = reg_be
+    }
+
+    if b_pos < base_lines.len() {
+        emit_lines(mut out, base, base_lines, b_pos, base_lines.len())
+    }
+
+    Merge3Result {
+        text: out.finish()
+        conflict_count: conflicts
+        auto_merged_hunks: auto_merged
+        has_conflicts: conflicts > 0u64
+    }
+}

@@ -24,7 +24,11 @@ static inline uint32_t ui_win_sanitize_caller_face(uint32_t face) {
     if (face > UI_FACE_TABULAR_MONO && face < UI_FACE_USER) return 0u;
     return face < UI_FACE_SLOTS ? face : 0u;
 }
-// TextRun.align: bits 0..1 horizontal align (0..2), bits 4..5 backdrop polarity, bit 7 overlay.
+// TextRun.align: bits 0..1 horizontal align (0..2; 3 = left-aligned UI_RUN_NO_ELLIPSIS),
+// bits 4..5 backdrop polarity, bit 7 overlay.
+#ifndef UI_RUN_NO_ELLIPSIS
+#define UI_RUN_NO_ELLIPSIS   0x03u
+#endif
 #ifndef UI_RUN_ON_LIGHT
 #define UI_RUN_ON_LIGHT      0x10u
 #endif

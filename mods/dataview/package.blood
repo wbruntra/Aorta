@@ -1,0 +1,6 @@
+/// `aorta.dataview`: structured RFC 4180 CSV/TSV table viewer engine and safe SVG live preview
+/// inspector & sanitizer. Pure Blood over UTF-8 text; all exported types satisfy `std.Storable`.
+Package {
+    name: "aorta.dataview"
+    test_caps: [.Clock]
+}

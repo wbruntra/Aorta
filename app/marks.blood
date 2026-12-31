@@ -108,3 +108,164 @@ pub fn App.marks_gutter_badge(s: App, b: Buffer, row: u64, row_top: f32, row_h: 
     let marked = row < b.rows() && aorta.bookmarks.is_bookmarked(s.bookmarks, b.id, row)
     aorta.bookmarks.gutter_badge(row_top, row_h, gutter_w, marked)
 }
+
+/// Resolve a gutter pointer position to a 0-based row index inside `b`.
+pub fn App.marks_gutter_row_at(s: App, b: Buffer, pointer_y: f32, scroll_y: f32, row_h: f32) -> Option<u64> {
+    let _ = s
+    aorta.bookmarks.gutter_row_at(pointer_y, scroll_y, row_h, b.rows())
+}
+
+/// Theme-paired bookmark badge, preview and row palette matching the active dark/light theme.
+pub fn App.marks_badge_style(s: App) -> aorta.bookmarks.BadgeStyle {
+    aorta.bookmarks.badge_style(s.pal.dark)
+}
+
+priv fn marks_buffer_path(b: Buffer) -> str {
+    match b.path {
+        .Some(p) => p.clone()
+        .None => "".clone()
+    }
+}
+
+priv fn marks_line_text(b: Buffer, line: u64) -> str {
+    if line >= b.rows() { return "".clone() }
+    let (lo, hi) = b.row_span(line)
+    b.slice(lo, hi)
+}
+
+/// File-group header view model (relative path, directory, count pill, aria label) for `b`.
+pub fn App.marks_file_header(s: App, b: Buffer) -> aorta.bookmarks.FileHeader {
+    let count = aorta.bookmarks.doc_len(s.bookmarks, b.id)
+    aorta.bookmarks.file_header(marks_buffer_path(b), s.root, count)
+}
+
+/// Bookmark row view models for `b` (normalized line preview, 1-based `:line` pill, theme colors).
+pub fn App.marks_bookmark_rows(s: App, b: Buffer) -> Vec<aorta.bookmarks.BookmarkRow> {
+    let marks = aorta.bookmarks.list(s.bookmarks, b.id)
+    let file = marks_buffer_path(b)
+    let label = aorta.bookmarks.path_basename(aorta.bookmarks.relative_path(file, s.root))
+    let out: Vec<aorta.bookmarks.BookmarkRow> = []
+    for m in marks {
+        out.push(aorta.bookmarks.bookmark_row(label.clone(), m, marks_line_text(b, m.line), aorta.bookmarks.UI_PREVIEW_MAX_CHARS, s.pal.dark))
+    }
+    out
+}
+
+/// File-grouped bookmark view models across all open buffers that contain at least one bookmark.
+pub fn App.marks_bookmark_groups(s: App) -> Vec<aorta.bookmarks.BookmarkGroup> {
+    let out: Vec<aorta.bookmarks.BookmarkGroup> = []
+    for i in 0..s.bufs.len() {
+        let marks = aorta.bookmarks.list(s.bookmarks, s.bufs[i].id)
+        if marks.is_empty() { continue }
+        let texts: Vec<str> = []
+        for m in marks { texts.push(marks_line_text(s.bufs[i], m.line)) }
+        out.push(aorta.bookmarks.file_group(s.bufs[i].id, marks_buffer_path(s.bufs[i]), s.root, marks, texts, aorta.bookmarks.UI_PREVIEW_MAX_CHARS, s.pal.dark))
+    }
+    out
+}
+
+/// File-grouped bookmark view models filtered by `query` (case-insensitive match against path,
+/// label, `:line` pill or line preview). Recomputes each group's count pill after filtering.
+pub fn App.marks_bookmark_groups_filtered(s: App, query: str) -> Vec<aorta.bookmarks.BookmarkGroup> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return s.marks_bookmark_groups() }
+    let out: Vec<aorta.bookmarks.BookmarkGroup> = []
+    for g in s.marks_bookmark_groups() {
+        let header_hit = output_match(g.rel_path, trimmed) || output_match(g.name, trimmed)
+        let kept: Vec<aorta.bookmarks.BookmarkRow> = []
+        for r in g.rows {
+            if header_hit || output_match(r.label, trimmed) || output_match(r.preview, trimmed) || output_match(r.line_pill, trimmed) {
+                kept.push(aorta.bookmarks.BookmarkRow {
+                    line: r.line
+                    display_line: r.display_line
+                    col: r.col
+                    label: r.label.clone()
+                    preview: r.preview.clone()
+                    truncated: r.truncated
+                    line_pill: r.line_pill.clone()
+                    pill_w: r.pill_w
+                    pill_right_inset: r.pill_right_inset
+                    label_fg: r.label_fg
+                    preview_fg: r.preview_fg
+                    pill_fg: r.pill_fg
+                    pill_bg: r.pill_bg
+                    pill_border: r.pill_border
+                    row_bg: r.row_bg
+                    aria_label: r.aria_label.clone()
+                })
+            }
+        }
+        if kept.is_empty() { continue }
+        let h = aorta.bookmarks.file_header(g.file, s.root, kept.len())
+        out.push(aorta.bookmarks.BookmarkGroup {
+            doc: g.doc
+            file: h.file
+            name: h.name
+            rel_path: h.rel_path
+            dir_path: h.dir_path
+            count: h.count
+            count_text: h.count_text
+            aria_label: h.aria_label
+            rows: kept
+        })
+    }
+    out
+}
+
+/// Empty-state presentation for the Bookmarks view, matching the active theme and filter state.
+pub fn App.marks_empty_state(s: App, filtered: bool) -> aorta.bookmarks.EmptyState {
+    aorta.bookmarks.empty_state(s.pal.dark, filtered)
+}
+
+test "marks: bookmark view models expose gutter geometry, headers, rows, groups and empty states" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.root = "/work/proj"
+        s.new_file()
+        s.bufs[0].path = .Some("/work/proj/src/main.blood")
+        s.bufs[0].insert("  let   alpha = 1\n\nlet beta = 2\n")
+        s.new_file()
+        s.bufs[1].path = .Some("/work/proj/src/other.blood")
+        s.bufs[1].insert("fn helper() {}\n")
+        s.settle(false)
+
+        let _ = aorta.bookmarks.toggle(mut s.bookmarks, s.bufs[0].id, 0u64, 0u64)
+        let _ = aorta.bookmarks.toggle(mut s.bookmarks, s.bufs[0].id, 1u64, 0u64)
+        s.marks_sync()
+
+        // Gutter badge geometry and hit-testing.
+        let on = s.marks_gutter_badge(s.bufs[0], 0u64, 48.0, aorta.bookmarks.UI_ROW_H, aorta.bookmarks.UI_GUTTER_W)
+        let off = s.marks_gutter_badge(s.bufs[0], 2u64, 96.0, aorta.bookmarks.UI_ROW_H, aorta.bookmarks.UI_GUTTER_W)
+        assert on.visible && on.marked && on.size == aorta.bookmarks.UI_BADGE_SIZE
+        assert !off.visible && !off.marked && off.size == aorta.bookmarks.UI_BADGE_SIZE
+        assert s.marks_gutter_row_at(s.bufs[0], 26.0, 0.0, aorta.bookmarks.UI_ROW_H) is .Some(row) && row == 1u64
+        assert s.marks_gutter_row_at(s.bufs[0], 200.0, 0.0, aorta.bookmarks.UI_ROW_H) is .None
+
+        // File header and row view models.
+        let hdr = s.marks_file_header(s.bufs[0])
+        assert hdr.name == "main.blood" && hdr.dir_path == "src" && hdr.rel_path == "src/main.blood"
+        assert hdr.count == 2u64 && hdr.count_text == "2"
+
+        let rows = s.marks_bookmark_rows(s.bufs[0])
+        assert rows.len() == 2u64
+        assert rows[0].display_line == 1u64 && rows[0].line_pill == ":1" && rows[0].preview == "let alpha = 1"
+        assert rows[1].display_line == 2u64 && rows[1].line_pill == ":2" && rows[1].preview == "(blank line)"
+        assert rows[0].label == "main.blood"
+
+        // Grouping skips buffers without bookmarks; filtering updates header count pills.
+        let groups = s.marks_bookmark_groups()
+        assert groups.len() == 1u64 && groups[0].count == 2u64 && groups[0].count_text == "2"
+        let filt = s.marks_bookmark_groups_filtered("alpha")
+        assert filt.len() == 1u64 && filt[0].count == 1u64 && filt[0].count_text == "1"
+        assert filt[0].rows[0].line_pill == ":1"
+        assert s.marks_bookmark_groups_filtered("missing").is_empty()
+
+        // Badge style and empty states track theme polarity and filter state.
+        let st = s.marks_badge_style()
+        assert st.fg != st.bg && st.label_fg != st.preview_fg
+        let empty = s.marks_empty_state(false)
+        let empty_filt = s.marks_empty_state(true)
+        assert empty.visible && !empty.filtered && empty.title == "No bookmarks yet"
+        assert empty_filt.visible && empty_filt.filtered && empty_filt.title == "No matching bookmarks"
+    }
+}

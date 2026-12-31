@@ -1,0 +1,6 @@
+/// `aorta.coverage`: LCOV (`lcov.info`) coverage parser, per-file gutter marks with O(log n)
+/// viewport binary-search queries, and bottom-up directory/file coverage summary tree.
+/// Pure owned state (`std.Storable`) and functions; the app draws gutter indicators and tree rows.
+Package {
+    name: "aorta.coverage"
+}

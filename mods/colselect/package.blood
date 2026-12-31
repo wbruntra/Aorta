@@ -1,0 +1,7 @@
+/// `aorta.colselect`: VS Code / RSCode rectangular column/box selection and multi-cursor
+/// text transform engine. Pure Blood with zero external dependencies; every exported type
+/// satisfies `std.Storable`.
+Package {
+    name: "aorta.colselect"
+    test_caps: [.Clock]
+}

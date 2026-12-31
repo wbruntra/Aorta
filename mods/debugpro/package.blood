@@ -1,0 +1,6 @@
+/// `aorta.debugpro`: VS Code / DAP conditional, hit-count and logpoint breakpoints,
+/// exception breakpoint filters, inline variable values and a disassembly view model.
+/// Pure state and functions (all `std.Storable`); the app talks to the debug adapter.
+Package {
+    name: "aorta.debugpro"
+}

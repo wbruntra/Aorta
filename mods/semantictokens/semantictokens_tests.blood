@@ -1,0 +1,283 @@
+namespace aorta.semantictokens
+
+priv fn sample_legend() -> Result<SemanticLegend, Fault> {
+    SemanticLegend.new(["variable", "function", "widget"], ["readonly", "declaration", "local"])
+}
+
+test "all standard types and modifiers map by server order" {
+    let names: Vec<str> = [
+        "namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter",
+        "variable", "property", "enumMember", "event", "function", "method", "macro", "keyword",
+        "modifier", "comment", "string", "number", "regexp", "operator", "decorator"
+    ]
+    let kinds: Vec<TokenType> = [
+        .Namespace, .Type, .Class, .Enum, .Interface, .Struct, .TypeParameter, .Parameter,
+        .Variable, .Property, .EnumMember, .Event, .Function, .Method, .Macro, .Keyword,
+        .Modifier, .Comment, .String, .Number, .Regexp, .Operator, .Decorator
+    ]
+    let modifiers: Vec<str> = [
+        "declaration", "definition", "readonly", "static", "deprecated", "abstract",
+        "async", "modification", "documentation", "defaultLibrary"
+    ]
+    let .Ok(l) = SemanticLegend.standard() else { assert false; return }
+    for i in 0..names.len() {
+        assert l.token_type(names[i]) == .Some(kinds[i])
+        let .Ok(v) = decode_tokens([0,0,1,i,1023], l) else { assert false; return }
+        assert v[0].token_type == kinds[i]
+    }
+    assert decode_tokens([0,0,1,23,0], l) is .Err { .. }
+    assert decode_tokens([0,0,1,0,1024], l) is .Err { .. }
+    for i in 0..modifiers.len() { assert l.modifier_bit(modifiers[i]) == .Some(1u32 << i.to_u32()) }
+}
+
+test "custom names stay distinct and lookup does not guess missing entries" {
+    let .Ok(l) = SemanticLegend.new(["widget", "event", "field"], ["local", "static"]) else { assert false; return }
+    assert l.token_type("widget") == .Some(.Custom(0))
+    assert l.token_type("field") == .Some(.Custom(2))
+    assert l.token_type("event") == .Some(.Event)
+    assert l.token_type("Event") == .None
+    assert l.modifier_bit("local") == .Some(1)
+    assert l.modifier_bit("readonly") == .None
+}
+
+test "invalid legends and unrepresentable bit positions are refused" {
+    assert SemanticLegend.new(["type", "type"], []) is .Err { .. }
+    assert SemanticLegend.new([""], []) is .Err { .. }
+    assert SemanticLegend.new([], ["a", "a"]) is .Err { .. }
+    let names: Vec<str> = []
+    for i in 0..31u64 {
+        let name = "mod".clone()
+        name.push_u64(i)
+        names.push(move name)
+    }
+    let .Ok(l) = SemanticLegend.new(["type"], names) else { assert false; return }
+    assert l.modifier_bit("mod30") == .Some(1073741824)
+    assert decode_tokens([0,0,1,0,2147483647], l) is .Ok { .. }
+    names.push("extra")
+    assert SemanticLegend.new(["type"], names) is .Err { .. }
+}
+
+test "relative offsets use the previous start and reset on a new line" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let .Ok(v) = decode_tokens([2,5,3,1,3, 0,4,2,0,0, 3,1,4,2,4], l) else { assert false; return }
+    assert v.len() == 3
+    assert v[0] == SemanticToken { line: 2, start: 5, length: 3, token_type: .Function, modifier_mask: 3 }
+    assert v[1].line == 2 && v[1].start == 9
+    assert v[2] == SemanticToken { line: 5, start: 1, length: 4, token_type: .Custom(2), modifier_mask: 4 }
+}
+
+test "empty response is valid and every truncated tail is rejected" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let .Ok(empty) = decode_tokens([], l) else { assert false; return }
+    assert empty.is_empty()
+    let data: Vec<u64> = [0,0,1,0,0, 0,1,1,0,0]
+    for i in 6..10u64 { assert decode_tokens(data.slice(0, i), l) is .Err { .. } }
+}
+
+test "overlap and empty tokens fail while touching tokens succeed" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    assert decode_tokens([0,0,0,0,0], l) is .Err { .. }
+    assert decode_tokens([0,0,2,0,0, 0,1,2,0,0], l) is .Err { .. }
+    assert decode_tokens([0,0,2,0,0, 0,2,2,0,0], l) is .Ok { .. }
+}
+
+test "every wire field is bounded before narrowing" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    for i in 0..5u64 {
+        let data: Vec<u64> = [0,0,1,0,0]
+        data[i] = u64.MAX
+        assert decode_tokens(data, l) is .Err { .. }
+    }
+    assert decode_tokens([0,0,1,3,0], l) is .Err { .. }
+    assert decode_tokens([0,0,1,0,8], l) is .Err { .. }
+}
+
+test "accumulated line start and end positions stay within uinteger" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    assert decode_tokens([MAX_UNIT,0,1,0,0, 1,0,1,0,0], l) is .Err { .. }
+    assert decode_tokens([0,1,1,0,0, 0,MAX_UNIT,1,0,0], l) is .Err { .. }
+    assert decode_tokens([0,MAX_UNIT,1,0,0], l) is .Err { .. }
+    assert decode_tokens([MAX_UNIT,1,MAX_UNIT - 1,0,0], l) is .Ok { .. }
+}
+
+priv fn edit(start: u64, delete_count: u64, move data: Vec<u64>) -> SemanticTokensEdit {
+    SemanticTokensEdit { start, delete_count, data }
+}
+
+test "delete replace and append refer to original integer offsets" {
+    let base: Vec<u64> = [0,1,2,3,4,5]
+    let changes = [edit(0,2,[]), edit(3,1,[9,8]), edit(6,0,[7])]
+    let .Ok(out) = apply_delta_edits(base, changes) else { assert false; return }
+    assert out == [2u64,9,8,4,5,7]
+    assert base == [0u64,1,2,3,4,5]
+}
+
+test "unordered splices sort stably including coincident insertions" {
+    let changes = [edit(2,1,[7]), edit(1,0,[4]), edit(0,1,[]), edit(1,0,[5])]
+    let .Ok(out) = apply_delta_edits([1,2,3], changes) else { assert false; return }
+    assert out == [4u64,5,2,7]
+}
+
+test "bad edit bounds overflow and intersecting deletion ranges fail" {
+    let base: Vec<u64> = [1,2,3]
+    assert apply_delta_edits(base, [edit(4,0,[])]) is .Err { .. }
+    assert apply_delta_edits(base, [edit(3,1,[])]) is .Err { .. }
+    assert apply_delta_edits(base, [edit(1,u64.MAX,[])]) is .Err { .. }
+    assert apply_delta_edits(base, [edit(u64.MAX,0,[])]) is .Err { .. }
+    assert apply_delta_edits(base, [edit(1,2,[]), edit(0,2,[])]) is .Err { .. }
+}
+
+test "incremental responses require and update result IDs including empty bases" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let s = SemanticTokens.new(move l)
+    assert s.delta([], .Some("early")) is .Err { .. }
+    assert s.full([], .Some("a")) is .Ok { .. }
+    assert s.tokens_on_line(0).len() == 0
+    assert s.delta([edit(0,0,[0,2,3,0,1])], .Some("b")) is .Ok { .. }
+    assert s.result_id() == .Some("b")
+    assert s.delta([], .Some("c")) is .Ok { .. }
+    assert s.result_id() == .Some("c")
+    assert s.tokens_on_line(0)[0].start == 2
+    assert s.delta([edit(0,5,[])], .None) is .Ok { .. }
+    assert s.result_id() == .None
+    assert s.delta([], .Some("stale")) is .Err { .. }
+}
+
+test "failed edits and failed full responses preserve the whole previous base" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let s = SemanticTokens.new(move l)
+    assert s.full([0,4,1,1,0, 0,5,3,0,0], .Some("one")) is .Ok { .. }
+    assert s.delta([edit(2,1,[0])], .Some("bad")) is .Err { .. }
+    assert s.delta([edit(3,1,[])], .Some("short")) is .Err { .. }
+    assert s.delta([edit(11,0,[])], .Some("past")) is .Err { .. }
+    assert s.full([1,2,3], .None) is .Err { .. }
+    assert s.result_id() == .Some("one")
+    assert s.tokens_on_line(0)[1].start == 9
+    assert s.delta([edit(1,1,[6])], .Some("two")) is .Ok { .. }
+    assert s.tokens_on_line(0)[1].start == 11
+    assert s.result_id() == .Some("two")
+}
+
+test "delta insertion shifts later lines and a second delta uses the new base" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let s = SemanticTokens.new(move l)
+    assert s.full([0,0,1,0,0, 2,3,2,1,0], .Some("a")) is .Ok { .. }
+    // The mask change points into the old second token, after the insertion site.
+    assert s.delta([edit(9,1,[2]), edit(5,0,[1,2,1,2,4])], .Some("b")) is .Ok { .. }
+    assert s.tokens_in_range(0,3).len() == 3
+    assert s.tokens_on_line(1)[0].token_type == .Custom(2)
+    assert s.tokens_on_line(2).len() == 0
+    assert s.tokens_on_line(3)[0].modifier_mask == 2
+    assert s.delta([edit(5,5,[])], .Some("c")) is .Ok { .. }
+    assert s.tokens_in_range(0,3).len() == 2
+    assert s.tokens_on_line(2)[0].modifier_mask == 2
+    assert s.tokens_on_line(3).len() == 0
+}
+
+test "line queries handle repeated lines gaps and inclusive endpoints" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let s = SemanticTokens.new(move l)
+    assert s.full([2,2,1,0,0, 0,3,1,1,1, 3,0,1,2,0, 4,1,2,0,0], .None) is .Ok { .. }
+    assert s.tokens_on_line(1).len() == 0
+    assert s.tokens_on_line(2).len() == 2
+    assert s.tokens_on_line(2)[1].start == 5
+    assert s.tokens_in_range(2,5).len() == 3
+    assert s.tokens_in_range(3,4).len() == 0
+    assert s.tokens_in_range(5,2).len() == 0
+    assert s.tokens_in_range(9,u64.MAX).len() == 1
+    assert s.tokens_on_line(u64.MAX).len() == 0
+}
+
+priv fn style(red: u8) -> SemanticStyle {
+    SemanticStyle { foreground: Rgb { r: red, g: 25, b: 77 } }
+}
+
+priv fn rule(move selector: str, red: u8) -> ThemeRule {
+    ThemeRule { selector, style: style(red) }
+}
+
+test "more specific selectors survive later general rules and extra bits" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let rules = [
+        rule("function.declaration.readonly", 4), rule("function.declaration", 3),
+        rule("function", 2), rule("*.readonly", 1)
+    ]
+    let .Ok(r) = SemanticStyleResolver.new(l, rules, style(0)) else { assert false; return }
+    assert r.resolve(.Function, 7) == style(4)
+    assert r.resolve(.Function, 2) == style(3)
+    assert r.resolve(.Function, 0) == style(2)
+    assert r.resolve(.Variable, 3) == style(1)
+    assert r.resolve(.Variable, 0) == style(0)
+}
+
+test "last rule breaks equal specificity ties and wildcard supplies a default" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let rules = [rule("variable", 1), rule("*.declaration", 2), rule("*.readonly", 3), rule("*", 4)]
+    let .Ok(r) = SemanticStyleResolver.new(l, rules, style(0)) else { assert false; return }
+    assert r.resolve(.Variable, 2) == style(2)
+    assert r.resolve(.Function, 3) == style(3)
+    assert r.resolve(.Function, 0) == style(4)
+}
+
+test "custom token and modifier select RGB and all font flags" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let marked = SemanticStyle {
+        foreground: Rgb { r: 255, g: 123, b: 45 },
+        bold: true, italic: true, underline: true, strikethrough: true
+    }
+    let rules = [ThemeRule { selector: "widget.local", style: marked }]
+    let .Ok(r) = SemanticStyleResolver.new(l, rules, style(0)) else { assert false; return }
+    let s = SemanticTokens.new(move l)
+    assert s.full([0,0,1,2,4], .None) is .Ok { .. }
+    let t = s.tokens_on_line(0)[0]
+    assert r.resolve(t.token_type, t.modifier_mask) == marked
+    assert r.resolve(.Custom(1), 4) == style(0)
+}
+
+test "unknown or duplicate selector terms never broaden a rule" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let invalid: Vec<str> = ["", "unknown", ".local", "variable.", "*.missing", "variable.local.local", "*..local"]
+    for selector in invalid {
+        assert SemanticStyleResolver.new(l, [rule(selector.clone(), 1)], style(0)) is .Err { .. }
+    }
+}
+
+test "benchmark 50000 tokens full decode delta and 500 viewport line queries" {
+    let .Ok(l) = sample_legend() else { assert false; return }
+    let s = SemanticTokens.new(move l)
+    let data: Vec<u64> = Vec.with_capacity(250_000)
+    for i in 0..50_000u64 {
+        data.push(if i % 10 == 0 && i > 0 { 1 } else { 0 })
+        data.push(if i % 10 == 0 { 0 } else { 3 })
+        data.push(2)
+        data.push(i % 3)
+        data.push(i % 8)
+    }
+    provide { std.sys.Clock.Live } {
+        let t0 = std.time.Timer.start()
+        assert s.full(move data, .Some("full")) is .Ok { .. }
+        let full_ns = t0.elapsed_ns()
+        assert s.tokens_in_range(0,4999).len() == 50_000
+        let t1 = std.time.Timer.start()
+        assert s.delta([edit(125_001,1,[7])], .Some("delta")) is .Ok { .. }
+        let delta_ns = t1.elapsed_ns()
+        assert s.result_id() == .Some("delta")
+        let t2 = std.time.Timer.start()
+        let total: u64 = 0
+        for i in 0..500u64 {
+            let line = i * 10
+            let row = s.tokens_on_line(line)
+            assert row.len() == 10 && row[0].line.to_u64() == line
+            let last: u32 = if line == 2500 { 34 } else { 27 }
+            assert row[9].start == last
+            total += row.len()
+        }
+        let query_ns = t2.elapsed_ns()
+        assert total == 5000
+        dbg("semantic tokens full, delta, 500 lookups (ns)")
+        dbg(full_ns)
+        dbg(delta_ns)
+        dbg(query_ns)
+    }
+    ()
+}

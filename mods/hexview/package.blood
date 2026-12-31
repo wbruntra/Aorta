@@ -1,0 +1,9 @@
+/// `aorta.hexview`: virtualized 16-byte-per-row hex and ASCII binary editor engine with cursor
+/// navigation, nibble editing, selection ranges, grouped undo/redo, sparse dirty-byte tracking,
+/// little/big-endian Data Inspector decoding, SIMD-accelerated byte/ASCII search, and UI layout
+/// and row-formatting helpers. Pure Blood over raw `[u8]` / `std.bytes.Bytes`; all types satisfy
+/// `std.Storable`.
+Package {
+    name: "aorta.hexview"
+    test_caps: [.Clock]
+}

@@ -96,6 +96,8 @@ priv fn runtime_setting_keys(text: str) -> RuntimeSettingKeys {
 /// and apply the side effects the editor obeys at once: word wrap state and indentation of
 /// buffers that use the default indentation.
 pub fn App.settings_sync_prefs(mut s: App) {
+    let prev_font_size = s.prefs.font_size
+    let prev_font_family = s.prefs.font_family.clone()
     let user_keys = runtime_setting_keys(s.settings_page.user.text)
     let workspace_keys = runtime_setting_keys(s.settings_page.workspace.text)
     let user_linked = user_keys.linked && linked_setting(s.settings_page.user.text, false)
@@ -109,6 +111,7 @@ pub fn App.settings_sync_prefs(mut s: App) {
             "editor.fontSize" => match setting_at(s.settings_page, i) { .Float(x) => s.prefs.font_size = x.to_f32(), _ => {} }
             "editor.tabSize" => match setting_at(s.settings_page, i) { .Int(n) => s.prefs.tab_size = n, _ => {} }
             "editor.insertSpaces" => match setting_at(s.settings_page, i) { .Bool(b) => s.prefs.insert_spaces = b, _ => {} }
+            "editor.vimMode" => match setting_at(s.settings_page, i) { .Bool(b) => s.prefs.vim_mode = b, _ => {} }
             "editor.lineNumbers" => match setting_at(s.settings_page, i) {
                 .Choice(c) => {
                     s.prefs.line_numbers = match c { "off" => .Off, "relative" => .Relative, "interval" => .Interval, _ => .On }
@@ -125,6 +128,10 @@ pub fn App.settings_sync_prefs(mut s: App) {
             }
             "editor.wordWrapColumn" => match setting_at(s.settings_page, i) {
                 .Int(n) => { s.prefs.word_wrap_column = n; s.wrap_ready = false }
+                _ => {}
+            }
+            "editor.rulers" => match setting_at(s.settings_page, i) {
+                .Text(t) => s.prefs.rulers = aorta.preferences.parse_rulers_text(t)
                 _ => {}
             }
             "terminal.integrated.fontSize" => match setting_at(s.settings_page, i) {
@@ -149,6 +156,13 @@ pub fn App.settings_sync_prefs(mut s: App) {
         s.prefs_sync_extra("")
     }
     // <<< vscode import
+    if s.prefs.font_size != prev_font_size || s.prefs.font_family != prev_font_family {
+        s.cell = 0.0
+        s.ux.font_cell_base = 0.0
+        s.wrap_ready = false
+    }
+    s.vim.apply_preferences(s.prefs)
+    if !s.vim.enabled { s.vim_visual = .None }
     // Buffers whose indentation came from the defaults (no .editorconfig, no detected style)
     // follow the new tab size and Insert Spaces setting.
     for i in 0..s.bufs.len() {
@@ -520,5 +534,44 @@ test "settings: modal keeps the v0.1.6 polish wired to the active palette withou
         assert w.rect_of(aorta.settingsui.gear_id(ui.Id.root(), 0u64)) is .Some(_)
         // The TOC active pill (rounded background) and filter chip render inside the modal body.
         assert w.node_count() > 40u64
+    }
+}
+
+test "settings: editor.fontSize and fontFamily changes invalidate s.cell and editor.rulers syncs live" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-settings-rulers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let _ = try { std.sys.Fs.make_dir_all(std.path.join(dir.path(), "User"))?; true } catch { std.sys.IoError { .. } => false }
+        let up = settings_user_path(dir.path())
+        std.sys.write_text(up.clone(), "{\n  \"editor.fontSize\": 14,\n  \"editor.rulers\": [80, 120]\n}\n".clone())?
+        let s = App {}
+        s.settings_load_at(dir.path())
+        assert s.prefs.font_size == 14.0f32 && s.prefs.rulers == [80u64, 120u64]
+
+        // Simulate a measured cell width; changing fontSize 14 -> 16 must reset s.cell to 0.0.
+        s.cell = 8.4
+        s.ux.font_cell_base = 8.4
+        s.wrap_ready = true
+        let cmds = ui.Cmds.new<Msg>()
+        s.settings_open = true
+        s.update(.Settings { act: .NumberInput { key: "editor.fontSize".clone(), text: "16".clone() } }, mut cmds)
+        assert s.prefs.font_size == 16.0f32 && s.cell == 0.0 && s.ux.font_cell_base == 0.0 && !s.wrap_ready
+
+        // Unrelated setting change keeps the measured cell intact.
+        s.cell = 9.6
+        s.update(.Settings { act: .TextInput { key: "editor.rulers".clone(), text: "100, 80, 80".clone() } }, mut cmds)
+        assert s.prefs.rulers == [80u64, 100u64] && s.cell == 9.6
+        assert std.sys.Fs.read_text(up.clone())?.contains("\"editor.rulers\": [80, 100]")
+
+        // Clearing rulers empties s.prefs.rulers and writes [].
+        s.update(.Settings { act: .TextInput { key: "editor.rulers".clone(), text: "".clone() } }, mut cmds)
+        assert s.prefs.rulers.is_empty()
+        assert std.sys.Fs.read_text(up)?.contains("\"editor.rulers\": []")
+
+        // Changing fontFamily also resets s.cell to 0.0.
+        s.cell = 9.6
+        s.settings_page.user.text = "{\"editor.fontSize\": 16, \"editor.fontFamily\": \"Iosevka\"}"
+        s.settings_sync_prefs()
+        assert s.prefs.font_family == "Iosevka" && s.cell == 0.0
     }
 }

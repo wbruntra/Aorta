@@ -1,0 +1,4 @@
+/// Bracket pair color spans and scope guide geometry for editor viewports.
+Package {
+    name: "aorta.bracketcolor"
+}

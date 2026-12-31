@@ -1,0 +1,1987 @@
+/// `aorta.remote`: VS Code Remote SSH, WSL, and Dev Containers configuration,
+/// URI codec, compact status-bar authority badges, and safe process argv builders.
+///
+/// Pure data and validation only: never spawns `ssh`, `wsl.exe`, or container CLIs,
+/// never opens sockets, and never modifies user files.
+namespace aorta.remote
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// Why a remote configuration, path, URI, or launch plan was rejected.
+@derive(Eq, Show)
+pub enum RemoteError {
+    EmptyInput { what: str }
+    InvalidSshAlias { alias: str, reason: str }
+    BadSshConfigLine { line: u64, message: str }
+    UnsupportedSshDirective { line: u64, directive: str }
+    BadSshField { alias: str, field: str, value: str, reason: str }
+    BadProgram { value: str }
+    InvalidWslEncoding { reason: str }
+    InvalidWslLine { line: u64, text: str }
+    InvalidWslDistro { distro: str, reason: str }
+    InvalidPath { path: str, reason: str }
+    JsonParseError { message: str, line: u64, column: u64 }
+    InvalidDevContainer { reason: str }
+    InvalidRemoteUri { uri: str, reason: str }
+}
+
+/// Human-readable error summary.
+pub fn RemoteError.message(e: RemoteError) -> str {
+    match e {
+        .EmptyInput { what } => "${what} must not be empty."
+        .InvalidSshAlias { alias, reason } => "Invalid SSH host alias \"${alias}\": ${reason}."
+        .BadSshConfigLine { line, message } => "SSH config line ${line}: ${message}."
+        .UnsupportedSshDirective { line, directive } => "SSH config line ${line}: directive \"${directive}\" is not supported."
+        .BadSshField { alias, field, value, reason } => "SSH ${field} \"${value}\" for \"${alias}\" is invalid: ${reason}."
+        .BadProgram { value } => "Invalid program name \"${value}\"."
+        .InvalidWslEncoding { reason } => "Invalid WSL output encoding: ${reason}."
+        .InvalidWslLine { line, text } => "Invalid WSL list line ${line}: \"${text}\"."
+        .InvalidWslDistro { distro, reason } => "Invalid WSL distro \"${distro}\": ${reason}."
+        .InvalidPath { path, reason } => "Invalid path \"${path}\": ${reason}."
+        .JsonParseError { message, line, column } => "JSONC error at ${line}:${column}: ${message}."
+        .InvalidDevContainer { reason } => "Invalid devcontainer.json: ${reason}."
+        .InvalidRemoteUri { uri, reason } => "Invalid remote URI \"${uri}\": ${reason}."
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared byte / text helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_space(b: u8) -> bool { b == 32u8 || b == 9u8 }
+
+priv fn is_control(b: u8) -> bool { b < 32u8 || b == 127u8 }
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn has_control(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if is_control(s.byte(i)) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn has_space_or_control(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_control(b) || is_space(b) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn has_shell_meta(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 59u8 || b == 38u8 || b == 124u8 || b == 36u8 || b == 96u8
+            || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 || b == 40u8 || b == 41u8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn parse_port_u16(raw: str) -> Option<u16> {
+    if raw.is_empty() { return .None }
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        i += 1
+    }
+    let n: u64 = try { std.num.parse_u64(raw)? } catch { _ => return .None }
+    if n < 1u64 || n > 65535u64 { return .None }
+    .Some(n.to_u16())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Part 1: ~/.ssh/config Parser, Host Resolver & Safe ssh Argv Builder
+// ---------------------------------------------------------------------------------------------
+
+/// An SSH port forward (`LocalForward` or `RemoteForward`).
+@derive(Eq, Show)
+pub struct SshForward {
+    pub bind_spec: str
+    pub target: str
+}
+
+/// Format as the `-L` / `-R` argument (`<bind_spec>:<target>`).
+pub fn SshForward.cli_arg(f: SshForward) -> str {
+    "${f.bind_spec}:${f.target}"
+}
+
+/// A generic `key value` SSH config option passed through as `-o key=value`.
+@derive(Eq, Show)
+pub struct SshOption {
+    pub key: str
+    pub value: str
+}
+
+/// One global section (empty `patterns`) or one `Host <patterns...>` block.
+@derive(Eq, Show)
+pub struct SshHostBlock {
+    pub patterns: Vec<str>
+    pub hostname: Option<str> = .None
+    pub user: Option<str> = .None
+    pub port: Option<str> = .None
+    pub identity_files: Vec<str> = []
+    pub proxy_jump: Option<str> = .None
+    pub forward_agent: Option<str> = .None
+    pub local_forwards: Vec<SshForward> = []
+    pub remote_forwards: Vec<SshForward> = []
+    pub options: Vec<SshOption> = []
+}
+
+/// Parsed OpenSSH client config (`~/.ssh/config`). Block 0 is the global section.
+@derive(Eq, Show)
+pub struct SshConfig {
+    pub blocks: Vec<SshHostBlock>
+}
+
+/// Resolved, validated SSH host ready for argv construction.
+@derive(Eq, Show)
+pub struct ResolvedSshHost {
+    pub alias: str
+    pub hostname: str
+    pub user: Option<str> = .None
+    pub port: Option<u16> = .None
+    pub identity_files: Vec<str> = []
+    pub proxy_jump: Option<str> = .None
+    pub forward_agent: Option<bool> = .None
+    pub local_forwards: Vec<SshForward> = []
+    pub remote_forwards: Vec<SshForward> = []
+    pub options: Vec<SshOption> = []
+}
+
+priv fn clean_ssh_line(raw: str, line: u64) -> str fails { RemoteError } {
+    let s = raw.trim()
+    let n = s.len()
+    let i: u64 = 0
+    let quote: u8 = 0u8
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if b == 92u8 && quote == 34u8 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == quote { quote = 0u8 }
+        } else if (b == 34u8 || b == 39u8)
+            && (i == 0u64 || is_space(s.byte(i - 1u64)) || s.byte(i - 1u64) == 61u8) {
+            quote = b
+        } else if b == 35u8 && (i == 0u64 || is_space(s.byte(i - 1u64))) {
+            return s[0..i].trim()
+        }
+        i += 1
+    }
+    if quote != 0u8 { fail .BadSshConfigLine { line, message: "unterminated quoted value" } }
+    s
+}
+
+priv fn split_ssh_kv(line: str) -> (str, str) {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == 61u8 || is_space(b) { break }
+        i += 1
+    }
+    let key = line[0..i].clone()
+    let j = i
+    while j < n && is_space(line.byte(j)) { j += 1 }
+    let k = if j < n && line.byte(j) == 61u8 { j + 1 } else { j }
+    let p = k
+    while p < n && is_space(line.byte(p)) { p += 1 }
+    let value = if p < n { line[p..n].trim() } else { "" }
+    (key, value)
+}
+
+priv fn unescape_dq(inner: str) -> str {
+    if !inner.contains("\\") { return inner.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == 92u8 && i + 1 < inner.len() {
+            let next = inner.byte(i + 1u64)
+            if next == 34u8 || next == 92u8 {
+                out.push_byte(next)
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn unquote_ssh(raw: str) -> str {
+    let s = raw.trim()
+    let n = s.len()
+    if n >= 2 && s.byte(0) == 34u8 && s.byte(n - 1) == 34u8 { return unescape_dq(s[1..n - 1].clone()) }
+    if n >= 2 && s.byte(0) == 39u8 && s.byte(n - 1) == 39u8 { return s[1..n - 1].clone() }
+    s.clone()
+}
+
+priv fn split_ssh_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_space(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 34u8 || b == 39u8 {
+            let start = i + 1
+            i = start
+            while i < n {
+                let c = s.byte(i)
+                if c == 92u8 && b == 34u8 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if c == b { break }
+                i += 1
+            }
+            let piece = s[start..i].clone()
+            out.push(if b == 34u8 { unescape_dq(piece) } else { piece })
+            if i < n { i += 1 }
+        } else {
+            let start = i
+            while i < n && !is_space(s.byte(i)) { i += 1 }
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_ssh_forward_line(value: str, line: u64, directive: str) -> SshForward fails { RemoteError } {
+    let parts = split_ssh_words(value)
+    if parts.len() != 2 {
+        fail .BadSshConfigLine { line, message: "${directive} requires <bind_spec> <target>" }
+    }
+    SshForward { bind_spec: parts[0].clone(), target: parts[1].clone() }
+}
+
+/// Parse OpenSSH client config text (`~/.ssh/config`). Block 0 holds global directives
+/// before the first `Host` section.
+pub fn parse_ssh_config(text: str) -> SshConfig fails { RemoteError } {
+    let blocks: Vec<SshHostBlock> = []
+    blocks.push(SshHostBlock { patterns: [] })
+    let lines = text.lines()
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let line = clean_ssh_line(lines[idx], line_no)?
+        if line.is_empty() { continue }
+        let (key, value) = split_ssh_kv(line)
+        if key.is_empty() {
+            fail .BadSshConfigLine { line: line_no, message: "missing directive name" }
+        }
+        let k = std.text.ascii_lower_str(key)
+        let last = blocks.len() - 1
+        if k == "host" {
+            let pats = split_ssh_words(value)
+            if pats.is_empty() {
+                fail .BadSshConfigLine { line: line_no, message: "Host requires at least one pattern" }
+            }
+            blocks.push(SshHostBlock { patterns: move pats })
+        } else if k == "hostname" {
+            if blocks[last].hostname is .None { blocks[last].hostname = .Some(unquote_ssh(value)) }
+        } else if k == "user" {
+            if blocks[last].user is .None { blocks[last].user = .Some(unquote_ssh(value)) }
+        } else if k == "port" {
+            if blocks[last].port is .None { blocks[last].port = .Some(unquote_ssh(value)) }
+        } else if k == "identityfile" {
+            blocks[last].identity_files.push(unquote_ssh(value))
+        } else if k == "proxyjump" {
+            if blocks[last].proxy_jump is .None { blocks[last].proxy_jump = .Some(unquote_ssh(value)) }
+        } else if k == "forwardagent" {
+            if blocks[last].forward_agent is .None { blocks[last].forward_agent = .Some(unquote_ssh(value)) }
+        } else if k == "localforward" {
+            blocks[last].local_forwards.push(parse_ssh_forward_line(value, line_no, "LocalForward")?)
+        } else if k == "remoteforward" {
+            blocks[last].remote_forwards.push(parse_ssh_forward_line(value, line_no, "RemoteForward")?)
+        } else if k == "include" || k == "match" {
+            fail .UnsupportedSshDirective { line: line_no, directive: key.clone() }
+        } else {
+            blocks[last].options.push(SshOption { key: key.clone(), value: unquote_ssh(value) })
+        }
+    }
+    SshConfig { blocks: move blocks }
+}
+
+/// Read and parse an OpenSSH client config file (such as `~/.ssh/config`).
+pub fn load_ssh_config(path: str) -> SshConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, RemoteError } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_ssh_config(text)?
+}
+
+priv fn class_hit(pat: str, open: u64, ch: u8) -> (bool, u64) {
+    let n = pat.len()
+    let i = open + 1
+    if i >= n { return (false, open + 1) }
+    let negate = pat.byte(i) == 33u8 || pat.byte(i) == 94u8
+    if negate { i += 1 }
+    let hit = false
+    let first = true
+    let close = false
+    while i < n {
+        let b = pat.byte(i)
+        if b == 93u8 && !first {
+            close = true
+            break
+        }
+        if i + 2 < n && pat.byte(i + 1) == 45u8 && pat.byte(i + 2) != 93u8 {
+            let lo = b
+            let hi = pat.byte(i + 2)
+            if ch >= lo && ch <= hi { hit = true }
+            i += 3
+        } else {
+            if ch == b { hit = true }
+            i += 1
+        }
+        first = false
+    }
+    if !close { return (false, open + 1) }
+    (if negate { !hit } else { hit }, i + 1)
+}
+
+/// OpenSSH glob matcher: supports `*`, `?`, and `[...]` character classes (with `[!...]`/`[^...]`).
+pub fn ssh_glob_match(pat: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: i64 = -1
+    let mark: u64 = 0
+    while t < text.len() {
+        if p < pat.len() {
+            let c = pat.byte(p)
+            if c == 42u8 {
+                star = p.to_i64()
+                mark = t
+                p += 1
+                continue
+            }
+            if c == 63u8 {
+                p += 1
+                t += 1
+                continue
+            }
+            if c == 91u8 {
+                let (ok, next) = class_hit(pat, p, text.byte(t))
+                if ok {
+                    p = next
+                    t += 1
+                    continue
+                }
+            } else if c == text.byte(t) {
+                p += 1
+                t += 1
+                continue
+            }
+        }
+        if star >= 0 {
+            mark += 1
+            t = mark
+            p = star.to_u64() + 1
+            continue
+        }
+        return false
+    }
+    while p < pat.len() && pat.byte(p) == 42u8 { p += 1 }
+    p == pat.len()
+}
+
+priv fn ssh_block_matches(patterns: Vec<str>, alias: str) -> bool {
+    let positive = false
+    for pat in patterns {
+        let p: str = pat.clone()
+        if p.is_empty() { continue }
+        if p.byte(0) == 33u8 {
+            if ssh_glob_match(p[1..p.len()], alias) { return false }
+        } else if ssh_glob_match(p, alias) {
+            positive = true
+        }
+    }
+    positive
+}
+
+priv fn ssh_alias_problem(alias: str) -> Option<str> {
+    if alias.is_empty() { return .Some("it is empty") }
+    if alias.len() > 253 { return .Some("it exceeds 253 bytes") }
+    let i: u64 = 0
+    while i < alias.len() {
+        let b = alias.byte(i)
+        if b <= 32u8 || b == 127u8 { return .Some("it contains whitespace or a control character") }
+        if b >= 128u8 { return .Some("it must be ASCII") }
+        if b == 42u8 || b == 63u8 || b == 91u8 || b == 93u8 || b == 33u8 {
+            return .Some("it contains a wildcard (* ? [ ] !)")
+        }
+        if b == 64u8 || b == 47u8 || b == 92u8 || b == 61u8 || b == 35u8 || b == 34u8 || b == 39u8 {
+            return .Some("it contains a reserved character")
+        }
+        if b == 59u8 || b == 38u8 || b == 124u8 || b == 36u8 || b == 96u8 {
+            return .Some("it contains a shell metacharacter")
+        }
+        i += 1
+    }
+    if alias.byte(0) == 45u8 { return .Some("it starts with '-'") }
+    .None
+}
+
+/// True when `alias` is a valid concrete SSH destination/alias.
+pub fn valid_ssh_alias(alias: str) -> bool {
+    ssh_alias_problem(alias) is .None
+}
+
+/// Concrete host aliases declared in `Host` lines, in config order without duplicates.
+pub fn ssh_host_aliases(cfg: SshConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in cfg.blocks {
+        for pat in b.patterns {
+            let p: str = pat.clone()
+            if p.is_empty() || p.byte(0) == 33u8 || !valid_ssh_alias(p) { continue }
+            if !out.contains(p) { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+priv fn check_ssh_host_value(alias: str, field: str, v: str, allow_at: bool) fails { RemoteError } {
+    if v.is_empty() {
+        fail .BadSshField { alias: alias.clone(), field: field.clone(), value: v.clone(), reason: "it is empty" }
+    }
+    if has_space_or_control(v) {
+        fail .BadSshField { alias: alias.clone(), field: field.clone(), value: v.clone(), reason: "contains whitespace or control character" }
+    }
+    if v.byte(0) == 45u8 {
+        fail .BadSshField { alias: alias.clone(), field: field.clone(), value: v.clone(), reason: "starts with '-'" }
+    }
+    if has_shell_meta(v) {
+        fail .BadSshField { alias: alias.clone(), field: field.clone(), value: v.clone(), reason: "contains shell metacharacters" }
+    }
+    if !allow_at && v.contains("@") {
+        fail .BadSshField { alias: alias.clone(), field: field.clone(), value: v.clone(), reason: "contains '@'" }
+    }
+}
+
+priv fn check_ssh_forward(alias: str, field: str, f: SshForward) fails { RemoteError } {
+    check_ssh_host_value(alias, field, f.bind_spec, false)?
+    check_ssh_host_value(alias, field, f.target, false)?
+}
+
+priv fn check_ssh_option(alias: str, key: str, value: str) fails { RemoteError } {
+    let ok_start = !key.is_empty() && ((key.byte(0) >= 65u8 && key.byte(0) <= 90u8) || (key.byte(0) >= 97u8 && key.byte(0) <= 122u8))
+    if !ok_start {
+        fail .BadSshField { alias: alias.clone(), field: "option", value: key.clone(), reason: "invalid option key" }
+    }
+    let i: u64 = 1
+    while i < key.len() {
+        let b = key.byte(i)
+        let alnum = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if !alnum {
+            fail .BadSshField { alias: alias.clone(), field: "option", value: key.clone(), reason: "invalid option key" }
+        }
+        i += 1
+    }
+    if value.is_empty() || has_control(value) {
+        fail .BadSshField { alias: alias.clone(), field: key.clone(), value: value.clone(), reason: "empty or contains control characters" }
+    }
+}
+
+priv fn parse_forward_agent(alias: str, raw: str) -> bool fails { RemoteError } {
+    if eq_ascii_ci(raw, "yes") || eq_ascii_ci(raw, "true") { return true }
+    if eq_ascii_ci(raw, "no") || eq_ascii_ci(raw, "false") { return false }
+    fail .BadSshField { alias: alias.clone(), field: "ForwardAgent", value: raw.clone(), reason: "expected yes or no" }
+}
+
+priv fn has_option_key(opts: Vec<SshOption>, key: str) -> bool {
+    for o in opts {
+        if eq_ascii_ci(o.key, key) { return true }
+    }
+    false
+}
+
+/// Validate a resolved SSH host against option injection, control characters, and invalid ports.
+pub fn validate_ssh_host(r: ResolvedSshHost) fails { RemoteError } {
+    if r.alias.is_empty() { fail .EmptyInput { what: "SSH alias" } }
+    if ssh_alias_problem(r.alias) is .Some(reason) {
+        fail .InvalidSshAlias { alias: r.alias.clone(), reason }
+    }
+    check_ssh_host_value(r.alias, "HostName", r.hostname, false)?
+    if r.user is .Some(u) { check_ssh_host_value(r.alias, "User", u, false)? }
+    if r.port is .Some(p) {
+        if p == 0u16 {
+            fail .BadSshField { alias: r.alias.clone(), field: "Port", value: "0", reason: "must be 1..65535" }
+        }
+    }
+    if r.proxy_jump is .Some(j) { check_ssh_host_value(r.alias, "ProxyJump", j, true)? }
+    for id in r.identity_files {
+        if id.is_empty() || has_control(id) {
+            fail .BadSshField { alias: r.alias.clone(), field: "IdentityFile", value: id.clone(), reason: "empty or contains control characters" }
+        }
+    }
+    for lf in r.local_forwards { check_ssh_forward(r.alias, "LocalForward", lf)? }
+    for rf in r.remote_forwards { check_ssh_forward(r.alias, "RemoteForward", rf)? }
+    for o in r.options { check_ssh_option(r.alias, o.key, o.value)? }
+}
+
+/// Resolve `alias` using OpenSSH first-match-wins rules.
+/// Global directives before the first `Host` and every matching `Host` block contribute in file
+/// order; `IdentityFile`, `LocalForward`, and `RemoteForward` accumulate across matching blocks.
+pub fn resolve_ssh_host(cfg: SshConfig, alias: str) -> ResolvedSshHost fails { RemoteError } {
+    if alias.is_empty() { fail .EmptyInput { what: "SSH alias" } }
+    if ssh_alias_problem(alias) is .Some(reason) {
+        fail .InvalidSshAlias { alias: alias.clone(), reason }
+    }
+    let hostname: Option<str> = .None
+    let user: Option<str> = .None
+    let port_raw: Option<str> = .None
+    let proxy_jump: Option<str> = .None
+    let forward_agent_raw: Option<str> = .None
+    let identity_files: Vec<str> = []
+    let local_forwards: Vec<SshForward> = []
+    let remote_forwards: Vec<SshForward> = []
+    let options: Vec<SshOption> = []
+
+    for b in cfg.blocks {
+        if !b.patterns.is_empty() && !ssh_block_matches(b.patterns, alias) { continue }
+        if hostname is .None && b.hostname is .Some(v) { hostname = .Some(v.clone()) }
+        if user is .None && b.user is .Some(v) { user = .Some(v.clone()) }
+        if port_raw is .None && b.port is .Some(v) { port_raw = .Some(v.clone()) }
+        if proxy_jump is .None && b.proxy_jump is .Some(v) { proxy_jump = .Some(v.clone()) }
+        if forward_agent_raw is .None && b.forward_agent is .Some(v) { forward_agent_raw = .Some(v.clone()) }
+        for id in b.identity_files { identity_files.push(id.clone()) }
+        for lf in b.local_forwards { local_forwards.push(SshForward { bind_spec: lf.bind_spec.clone(), target: lf.target.clone() }) }
+        for rf in b.remote_forwards { remote_forwards.push(SshForward { bind_spec: rf.bind_spec.clone(), target: rf.target.clone() }) }
+        for o in b.options {
+            if !has_option_key(options, o.key) {
+                options.push(SshOption { key: o.key.clone(), value: o.value.clone() })
+            }
+        }
+    }
+
+    let port: Option<u16> = if port_raw is .Some(p) {
+        let parsed = parse_port_u16(p)
+        if parsed is .None {
+            fail .BadSshField { alias: alias.clone(), field: "Port", value: p.clone(), reason: "must be 1..65535" }
+        }
+        parsed
+    } else {
+        .None
+    }
+
+    let forward_agent: Option<bool> = if forward_agent_raw is .Some(fa) {
+        .Some(parse_forward_agent(alias, fa)?)
+    } else {
+        .None
+    }
+
+    let resolved = ResolvedSshHost {
+        alias: alias.clone(),
+        hostname: if hostname is .Some(h) { h } else { alias.clone() },
+        user,
+        port,
+        identity_files: move identity_files,
+        proxy_jump,
+        forward_agent,
+        local_forwards: move local_forwards,
+        remote_forwards: move remote_forwards,
+        options: move options,
+    }
+    validate_ssh_host(resolved)?
+    resolved
+}
+
+/// Build safe `ssh` argument vector (excluding the `ssh` program name).
+/// Every flag and value is an independent argv element; `-F none` prevents `ssh` from
+/// re-parsing config files, and no shell is ever invoked.
+pub fn build_ssh_args(r: ResolvedSshHost, remote_command: Vec<str> = []) -> Vec<str> fails { RemoteError } {
+    validate_ssh_host(r)?
+    let out: Vec<str> = ["-F", "none"]
+    if r.user is .Some(u) {
+        out.push("-l")
+        out.push(u.clone())
+    }
+    if r.port is .Some(p) {
+        out.push("-p")
+        out.push("${p.to_u64()}")
+    }
+    if r.proxy_jump is .Some(j) {
+        out.push("-J")
+        out.push(j.clone())
+    }
+    if r.forward_agent is .Some(fa) {
+        if fa {
+            out.push("-A")
+        } else {
+            out.push("-o")
+            out.push("ForwardAgent=no")
+        }
+    }
+    for id in r.identity_files {
+        out.push("-i")
+        out.push(id.clone())
+    }
+    for lf in r.local_forwards {
+        out.push("-L")
+        out.push(lf.cli_arg())
+    }
+    for rf in r.remote_forwards {
+        out.push("-R")
+        out.push(rf.cli_arg())
+    }
+    for o in r.options {
+        out.push("-o")
+        out.push("${o.key}=${o.value}")
+    }
+    out.push("--")
+    out.push(r.hostname.clone())
+    for arg in remote_command {
+        if has_control(arg) {
+            fail .BadSshField { alias: r.alias.clone(), field: "remote_command", value: arg.clone(), reason: "contains control characters" }
+        }
+        out.push(arg.clone())
+    }
+    out
+}
+
+priv fn check_program(program: str) fails { RemoteError } {
+    if program.is_empty() || has_space_or_control(program) || has_shell_meta(program) {
+        fail .BadProgram { value: program.clone() }
+    }
+}
+
+/// Build the full `ssh` argv including `program` as element 0.
+pub fn build_ssh_argv(r: ResolvedSshHost, program: str = "ssh", remote_command: Vec<str> = []) -> Vec<str> fails { RemoteError } {
+    check_program(program)?
+    let args = build_ssh_args(r, remote_command)?
+    let out: Vec<str> = [program.clone()]
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Part 2: WSL & Dev Containers Engine
+// ---------------------------------------------------------------------------------------------
+
+/// State reported by `wsl.exe --list --verbose`.
+@derive(Eq, Show)
+pub enum WslState {
+    Running
+    Stopped
+    Installing
+    Other { raw: str }
+}
+
+/// One WSL distribution entry from `wsl.exe --list --verbose`.
+@derive(Eq, Show)
+pub struct WslDistro {
+    pub name: str
+    pub is_default: bool
+    pub state: WslState
+    pub version: u8
+}
+
+priv fn looks_like_utf16le_no_bom(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 2 || (n % 2) != 0 { return false }
+    let odd_nul: u64 = 0
+    let even_nz: u64 = 0
+    let i: u64 = 0
+    let limit = if n < 64 { n } else { 64 }
+    while i + 1 < limit {
+        if bytes[i] != 0u8 { even_nz += 1 }
+        if bytes[i + 1] == 0u8 { odd_nul += 1 }
+        i += 2
+    }
+    odd_nul > 0 && even_nz > 0
+}
+
+priv fn decode_utf16le_units(bytes: [u8], start: u64) -> str fails { RemoteError } {
+    let n = bytes.len()
+    if ((n - start) % 2) != 0 {
+        fail .InvalidWslEncoding { reason: "odd byte length for UTF-16LE" }
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < n {
+        let lo = bytes[i].to_u32()
+        let hi = bytes[i + 1].to_u32()
+        let u = lo | (hi << 8u32)
+        i += 2
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i + 1 >= n {
+                fail .InvalidWslEncoding { reason: "truncated UTF-16LE surrogate pair" }
+            }
+            let lo2 = bytes[i].to_u32()
+            let hi2 = bytes[i + 1].to_u32()
+            let low = lo2 | (hi2 << 8u32)
+            if low < 0xDC00u32 || low > 0xDFFFu32 {
+                fail .InvalidWslEncoding { reason: "unpaired UTF-16LE high surrogate" }
+            }
+            i += 2
+            let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+            let _ = out.push_scalar(cp)
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            fail .InvalidWslEncoding { reason: "unpaired UTF-16LE low surrogate" }
+        } else {
+            let _ = out.push_scalar(u)
+        }
+    }
+    try { out.into_str()? } catch {
+        _ => fail .InvalidWslEncoding { reason: "failed UTF-8 conversion" }
+    }
+}
+
+/// Decode raw stdout bytes from `wsl.exe --list --verbose`.
+/// Accepts UTF-16LE (with `FF FE` BOM or BOM-less NUL-interleaved ASCII/UTF-16LE) and UTF-8 (with or without BOM).
+pub fn decode_wsl_output(bytes: [u8]) -> str fails { RemoteError } {
+    let n = bytes.len()
+    if n == 0 { return "" }
+    if n >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 {
+        return decode_utf16le_units(bytes, 2)?
+    }
+    if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        let out = std.bytes.Bytes.with_capacity(n - 3)
+        out.push_bytes(bytes[3..n])
+        return try { out.into_str()? } catch {
+            _ => fail .InvalidWslEncoding { reason: "invalid UTF-8 after BOM" }
+        }
+    }
+    if looks_like_utf16le_no_bom(bytes) {
+        return decode_utf16le_units(bytes, 0)?
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(bytes)
+    try { out.into_str()? } catch {
+        _ => fail .InvalidWslEncoding { reason: "invalid UTF-8 bytes" }
+    }
+}
+
+priv fn parse_wsl_state(raw: str) -> WslState {
+    if eq_ascii_ci(raw, "Running") { return .Running }
+    if eq_ascii_ci(raw, "Stopped") { return .Stopped }
+    if eq_ascii_ci(raw, "Installing") { return .Installing }
+    .Other { raw: raw.clone() }
+}
+
+priv fn is_wsl_header(line: str) -> bool {
+    let words = std.text.split_whitespace(line)
+    if words.len() != 3 { return false }
+    eq_ascii_ci(words[0], "NAME") && eq_ascii_ci(words[1], "STATE") && eq_ascii_ci(words[2], "VERSION")
+}
+
+/// Parse decoded text from `wsl.exe --list --verbose`.
+pub fn parse_wsl_list_text(text: str) -> Vec<WslDistro> fails { RemoteError } {
+    let out: Vec<WslDistro> = []
+    let lines = text.lines()
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let raw_line = lines[idx].trim()
+        if raw_line.is_empty() { continue }
+        if is_wsl_header(raw_line) { continue }
+        let is_default = false
+        let body = if raw_line.byte(0) == 42u8 {
+            is_default = true
+            raw_line[1..raw_line.len()].trim()
+        } else {
+            raw_line.clone()
+        }
+        if body.is_empty() { fail .InvalidWslLine { line: line_no, text: raw_line.clone() } }
+
+        // Parse from the right: <name>   <state>   <version>
+        let n = body.len()
+        let ver_end = n
+        let i = ver_end
+        while i > 0 && !is_space(body.byte(i - 1)) { i -= 1 }
+        let ver_str = body[i..ver_end].clone()
+        let ver_u64 = try { std.num.parse_u64(ver_str)? } catch {
+            _ => fail .InvalidWslLine { line: line_no, text: raw_line.clone() }
+        }
+        if ver_u64 == 0u64 || ver_u64 > 255u64 {
+            fail .InvalidWslLine { line: line_no, text: raw_line.clone() }
+        }
+
+        let j = i
+        while j > 0 && is_space(body.byte(j - 1)) { j -= 1 }
+        if j == 0 { fail .InvalidWslLine { line: line_no, text: raw_line.clone() } }
+        let state_end = j
+        while j > 0 && !is_space(body.byte(j - 1)) { j -= 1 }
+        let state_str = body[j..state_end].clone()
+        let name = body[0..j].trim()
+        if name.is_empty() { fail .InvalidWslLine { line: line_no, text: raw_line.clone() } }
+
+        out.push(WslDistro {
+            name: move name,
+            is_default,
+            state: parse_wsl_state(state_str),
+            version: ver_u64.to_u8(),
+        })
+    }
+    out
+}
+
+/// Parse raw `wsl.exe --list --verbose` output (UTF-16LE BOM, UTF-16LE NUL-interleaved, or UTF-8).
+pub fn parse_wsl_list(bytes: [u8]) -> Vec<WslDistro> fails { RemoteError } {
+    let text = decode_wsl_output(bytes)?
+    parse_wsl_list_text(text)?
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_sep(b: u8) -> bool { b == 47u8 || b == 92u8 }
+
+priv fn strip_win_device_prefix(path: str) -> str {
+    if path.len() >= 4 && is_sep(path.byte(0)) && is_sep(path.byte(1)) && path.byte(2) == 63u8 && is_sep(path.byte(3)) {
+        return path[4..path.len()].clone()
+    }
+    path.clone()
+}
+
+/// Convert a Windows path (`C:\Users\dev`, `C:/...`, `\\?\C:\...`, `\\wsl.localhost\<distro>\...`,
+/// or `\\wsl$\<distro>\...`) into a WSL path (`/mnt/c/Users/dev` or `/...`).
+pub fn windows_to_wsl_path(path: str) -> str fails { RemoteError } {
+    if path.is_empty() { fail .InvalidPath { path: path.clone(), reason: "path is empty" } }
+    if has_control(path) { fail .InvalidPath { path: path.clone(), reason: "contains control characters" } }
+    let p = strip_win_device_prefix(path)
+
+    // Drive path: C:\... or C:/... or bare C:
+    if p.len() >= 2 && is_ascii_letter(p.byte(0)) && p.byte(1) == 58u8 {
+        let drive = ascii_lower(p.byte(0))
+        if p.len() > 2 && !is_sep(p.byte(2)) {
+            fail .InvalidPath { path: path.clone(), reason: "drive-relative Windows path is not supported" }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("/mnt/")
+        out.push_byte(drive)
+        if p.len() > 3 {
+            let rest = p[3..p.len()].clone().replace("\\", "/")
+            if !rest.is_empty() {
+                out.push_byte(47u8)
+                out.push_str(rest)
+            }
+        }
+        return try { out.into_str()? } catch {
+            _ => fail .InvalidPath { path: path.clone(), reason: "invalid UTF-8" }
+        }
+    }
+
+    // WSL UNC path: \\wsl.localhost\<distro>\... or \\wsl$\<distro>\...
+    if p.len() >= 2 && is_sep(p.byte(0)) && is_sep(p.byte(1)) {
+        let norm = p.replace("\\", "/")
+        let body = norm[2..norm.len()]
+        let cut = body.find("/") ?? body.len()
+        let host = body[0..cut]
+        if eq_ascii_ci(host, "wsl.localhost") || eq_ascii_ci(host, "wsl$") {
+            if cut >= body.len() {
+                fail .InvalidPath { path: path.clone(), reason: "missing WSL distro in UNC path" }
+            }
+            let after_host = body[cut + 1..body.len()]
+            let distro_cut = after_host.find("/") ?? after_host.len()
+            if distro_cut == 0 {
+                fail .InvalidPath { path: path.clone(), reason: "empty WSL distro in UNC path" }
+            }
+            if distro_cut >= after_host.len() { return "/" }
+            return after_host[distro_cut..after_host.len()].clone()
+        }
+        fail .InvalidPath { path: path.clone(), reason: "non-WSL UNC path cannot map to WSL mount" }
+    }
+
+    fail .InvalidPath { path: path.clone(), reason: "expected a Windows drive or WSL UNC path" }
+}
+
+/// Convert a WSL path (`/mnt/c/...` or `/home/...` with `distro`) into a Windows path.
+pub fn wsl_to_windows_path(path: str, distro: Option<str> = .None) -> str fails { RemoteError } {
+    if path.is_empty() { fail .InvalidPath { path: path.clone(), reason: "path is empty" } }
+    if has_control(path) { fail .InvalidPath { path: path.clone(), reason: "contains control characters" } }
+    if path.byte(0) != 47u8 {
+        fail .InvalidPath { path: path.clone(), reason: "WSL path must be absolute (start with '/')" }
+    }
+
+    // Match /mnt/<single-ascii-letter> followed by end or '/'
+    if path.len() >= 6 && path[0..5] == "/mnt/" && is_ascii_letter(path.byte(5)) {
+        if path.len() == 6 || path.byte(6) == 47u8 {
+            let drive = ascii_upper(path.byte(5))
+            let out = std.bytes.Bytes.new()
+            out.push_byte(drive)
+            out.push_str(":\\")
+            if path.len() > 7 {
+                out.push_str(path[7..path.len()].clone().replace("/", "\\"))
+            }
+            return try { out.into_str()? } catch {
+                _ => fail .InvalidPath { path: path.clone(), reason: "invalid UTF-8" }
+            }
+        }
+    }
+
+    if distro is .Some(d) {
+        check_wsl_distro(d)?
+        let out = std.bytes.Bytes.new()
+        out.push_str("\\\\wsl.localhost\\")
+        out.push_str(d)
+        if path.len() > 1 {
+            out.push_str(path.replace("/", "\\"))
+        }
+        return try { out.into_str()? } catch {
+            _ => fail .InvalidPath { path: path.clone(), reason: "invalid UTF-8" }
+        }
+    }
+
+    fail .InvalidPath { path: path.clone(), reason: "non-/mnt WSL path requires a distro name to form \\\\wsl.localhost\\<distro>\\..." }
+}
+
+priv fn check_wsl_distro(distro: str) fails { RemoteError } {
+    if distro.is_empty() { fail .InvalidWslDistro { distro: distro.clone(), reason: "it is empty" } }
+    if has_space_or_control(distro) || has_shell_meta(distro) || distro.byte(0) == 45u8
+        || distro.contains("/") || distro.contains("\\") {
+        fail .InvalidWslDistro { distro: distro.clone(), reason: "contains invalid characters" }
+    }
+}
+
+/// Build safe `wsl.exe` arguments (`-d <distro> [--cd <dir>] [-- <command...>]`) without `wsl.exe`.
+pub fn build_wsl_args(distro: str, dir: Option<str> = .None, command: Vec<str> = []) -> Vec<str> fails { RemoteError } {
+    check_wsl_distro(distro)?
+    let out: Vec<str> = ["-d", distro.clone()]
+    if dir is .Some(d) {
+        if d.is_empty() || has_control(d) || d.byte(0) == 45u8 {
+            fail .InvalidPath { path: d.clone(), reason: "invalid --cd directory" }
+        }
+        out.push("--cd")
+        out.push(d.clone())
+    }
+    if !command.is_empty() {
+        out.push("--")
+        for c in command {
+            if has_control(c) {
+                fail .InvalidPath { path: c.clone(), reason: "command argument contains control characters" }
+            }
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Build full `wsl.exe` argv including the executable name (default `"wsl.exe"`).
+pub fn build_wsl_argv(distro: str, dir: Option<str> = .None, command: Vec<str> = [], program: str = "wsl.exe") -> Vec<str> fails { RemoteError } {
+    check_program(program)?
+    let args = build_wsl_args(distro, dir, command)?
+    let out: Vec<str> = [program.clone()]
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSONC parser (for devcontainer.json)
+// ---------------------------------------------------------------------------------------------
+
+priv struct JsonMember {
+    key: str
+    value: JsonValue
+}
+
+priv enum JsonValue {
+    Null
+    Bool { value: bool }
+    Number { text: str }
+    Str { value: str }
+    Array { items: Vec<JsonValue> }
+    Object { members: Vec<JsonMember> }
+}
+
+priv fn JsonValue.member(j: JsonValue, key: str) -> Option<JsonValue> {
+    match j {
+        .Object { members } => {
+            let i = members.len()
+            while i > 0 {
+                i -= 1
+                if members[i].key == key { return .Some(members[i].value.clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv struct JsonParser {
+    s: view str
+    at: u64
+}
+
+priv const MAX_JSON_DEPTH: u64 = 64
+
+priv fn json_line_column(text: str, offset: u64) -> (u64, u64) {
+    let at = if offset < text.len() { offset } else { text.len() }
+    let line: u64 = 1
+    let col: u64 = 1
+    let i: u64 = if text.len() >= 3 && text.byte(0) == 0xEFu8 && text.byte(1) == 0xBBu8 && text.byte(2) == 0xBFu8 { 3 } else { 0 }
+    while i < at {
+        let c = text.byte(i)
+        if c == 13u8 {
+            line += 1
+            col = 1
+        } else if c == 10u8 {
+            if i == 0 || text.byte(i - 1) != 13u8 { line += 1 }
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    (line, col)
+}
+
+priv fn JsonParser.fail_at(p: JsonParser, message: str) -> JsonValue fails { RemoteError } {
+    let (line, column) = json_line_column(p.s, p.at)
+    fail .JsonParseError { message: message.clone(), line, column }
+}
+
+priv fn JsonParser.skip_bom(mut p: JsonParser) {
+    if p.s.len() >= 3 && p.s.byte(0) == 0xEFu8 && p.s.byte(1) == 0xBBu8 && p.s.byte(2) == 0xBFu8 {
+        p.at = 3
+    }
+}
+
+priv fn JsonParser.skip_trivia(mut p: JsonParser) fails { RemoteError } {
+    loop {
+        while p.at < p.s.len() {
+            let c = p.s.byte(p.at)
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p.at += 1 } else { break }
+        }
+        if p.at + 1 < p.s.len() && p.s.byte(p.at) == 47u8 {
+            let next = p.s.byte(p.at + 1)
+            if next == 47u8 {
+                p.at += 2
+                while p.at < p.s.len() && p.s.byte(p.at) != 10u8 && p.s.byte(p.at) != 13u8 { p.at += 1 }
+                continue
+            }
+            if next == 42u8 {
+                p.at += 2
+                let closed = false
+                while p.at + 1 < p.s.len() {
+                    if p.s.byte(p.at) == 42u8 && p.s.byte(p.at + 1) == 47u8 {
+                        p.at += 2
+                        closed = true
+                        break
+                    }
+                    p.at += 1
+                }
+                if !closed {
+                    p.at = p.s.len()
+                    let _ = p.fail_at("unterminated /* */ comment")?
+                }
+                continue
+            }
+        }
+        break
+    }
+}
+
+priv fn hex_val(c: u8) -> u32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_u32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_u32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_u32() }
+    999u32
+}
+
+priv fn JsonParser.hex4(mut p: JsonParser) -> u32 fails { RemoteError } {
+    if p.at + 4 > p.s.len() { let _ = p.fail_at("incomplete \\u escape")? }
+    let v: u32 = 0
+    let k: u64 = 0
+    while k < 4 {
+        let d = hex_val(p.s.byte(p.at + k))
+        if d > 15u32 { let _ = p.fail_at("invalid \\u hex escape")? }
+        v = v * 16u32 + d
+        k += 1
+    }
+    p.at += 4
+    v
+}
+
+priv fn JsonParser.string(mut p: JsonParser) -> str fails { RemoteError } {
+    p.at += 1
+    let out = std.text.Builder.new()
+    let run = p.at
+    loop {
+        if p.at >= p.s.len() { let _ = p.fail_at("unterminated string")? }
+        let c = p.s.byte(p.at)
+        if c == 34u8 {
+            if p.at > run { out.push_str(p.s[run..p.at]) }
+            p.at += 1
+            return out.finish()
+        }
+        if c < 32u8 { let _ = p.fail_at("raw control character in string")? }
+        if c != 92u8 {
+            p.at += 1
+            continue
+        }
+        if p.at > run { out.push_str(p.s[run..p.at]) }
+        p.at += 1
+        if p.at >= p.s.len() { let _ = p.fail_at("unterminated escape")? }
+        let e = p.s.byte(p.at)
+        p.at += 1
+        if e == 34u8 { out.push_str("\"") }
+        else if e == 92u8 { out.push_str("\\") }
+        else if e == 47u8 { out.push_str("/") }
+        else if e == 98u8 { out.push_scalar(8u32) }
+        else if e == 102u8 { out.push_scalar(12u32) }
+        else if e == 110u8 { out.push_scalar(10u32) }
+        else if e == 114u8 { out.push_scalar(13u32) }
+        else if e == 116u8 { out.push_scalar(9u32) }
+        else if e == 117u8 {
+            let cp = p.hex4()?
+            if cp >= 0xD800u32 && cp < 0xDC00u32 {
+                if p.at + 1 < p.s.len() && p.s.byte(p.at) == 92u8 && p.s.byte(p.at + 1) == 117u8 {
+                    let save = p.at
+                    p.at += 2
+                    let lo = p.hex4()?
+                    if lo >= 0xDC00u32 && lo < 0xE000u32 {
+                        out.push_scalar(0x10000u32 + ((cp - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                    } else {
+                        p.at = save
+                        out.push_scalar(0xFFFDu32)
+                    }
+                } else {
+                    out.push_scalar(0xFFFDu32)
+                }
+            } else if cp >= 0xDC00u32 && cp < 0xE000u32 {
+                out.push_scalar(0xFFFDu32)
+            } else {
+                out.push_scalar(cp)
+            }
+        } else {
+            p.at -= 1
+            let _ = p.fail_at("unknown string escape")?
+        }
+        run = p.at
+    }
+    out.finish()
+}
+
+priv fn JsonParser.literal(mut p: JsonParser, word: str) fails { RemoteError } {
+    if p.at + word.len() > p.s.len() || p.s[p.at..p.at + word.len()] != word {
+        let _ = p.fail_at("expected JSON value")?
+    }
+    p.at += word.len()
+}
+
+priv fn JsonParser.number(mut p: JsonParser) -> JsonValue fails { RemoteError } {
+    let start = p.at
+    if p.at < p.s.len() && p.s.byte(p.at) == 45u8 { p.at += 1 }
+    if p.at >= p.s.len() { let _ = p.fail_at("incomplete number")? }
+    if p.s.byte(p.at) == 48u8 {
+        p.at += 1
+    } else if p.s.byte(p.at) >= 49u8 && p.s.byte(p.at) <= 57u8 {
+        while p.at < p.s.len() && p.s.byte(p.at) >= 48u8 && p.s.byte(p.at) <= 57u8 { p.at += 1 }
+    } else {
+        let _ = p.fail_at("invalid number")?
+    }
+    if p.at < p.s.len() && p.s.byte(p.at) == 46u8 {
+        p.at += 1
+        let d = p.at
+        while p.at < p.s.len() && p.s.byte(p.at) >= 48u8 && p.s.byte(p.at) <= 57u8 { p.at += 1 }
+        if p.at == d { let _ = p.fail_at("missing fraction digits")? }
+    }
+    if p.at < p.s.len() && (p.s.byte(p.at) == 101u8 || p.s.byte(p.at) == 69u8) {
+        p.at += 1
+        if p.at < p.s.len() && (p.s.byte(p.at) == 43u8 || p.s.byte(p.at) == 45u8) { p.at += 1 }
+        let d = p.at
+        while p.at < p.s.len() && p.s.byte(p.at) >= 48u8 && p.s.byte(p.at) <= 57u8 { p.at += 1 }
+        if p.at == d { let _ = p.fail_at("missing exponent digits")? }
+    }
+    .Number { text: p.s[start..p.at].clone() }
+}
+
+priv fn JsonParser.array(mut p: JsonParser, depth: u64) -> JsonValue fails { RemoteError } {
+    p.at += 1
+    let items: Vec<JsonValue> = []
+    p.skip_trivia()?
+    if p.at < p.s.len() && p.s.byte(p.at) == 93u8 {
+        p.at += 1
+        return .Array { items }
+    }
+    loop {
+        items.push(p.value(depth + 1)?)
+        p.skip_trivia()?
+        if p.at >= p.s.len() { let _ = p.fail_at("unterminated array")? }
+        let c = p.s.byte(p.at)
+        if c == 44u8 {
+            p.at += 1
+            p.skip_trivia()?
+            if p.at < p.s.len() && p.s.byte(p.at) == 93u8 {
+                p.at += 1
+                return .Array { items }
+            }
+            continue
+        }
+        if c == 93u8 {
+            p.at += 1
+            return .Array { items }
+        }
+        let _ = p.fail_at("expected ',' or ']' in array")?
+    }
+}
+
+priv fn JsonParser.object(mut p: JsonParser, depth: u64) -> JsonValue fails { RemoteError } {
+    p.at += 1
+    let members: Vec<JsonMember> = []
+    p.skip_trivia()?
+    if p.at < p.s.len() && p.s.byte(p.at) == 125u8 {
+        p.at += 1
+        return .Object { members }
+    }
+    loop {
+        p.skip_trivia()?
+        if p.at >= p.s.len() || p.s.byte(p.at) != 34u8 {
+            let _ = p.fail_at("expected quoted property name")?
+        }
+        let key = p.string()?
+        p.skip_trivia()?
+        if p.at >= p.s.len() || p.s.byte(p.at) != 58u8 {
+            let _ = p.fail_at("expected ':' after property name")?
+        }
+        p.at += 1
+        p.skip_trivia()?
+        let value = p.value(depth + 1)?
+        members.push(JsonMember { key, value })
+        p.skip_trivia()?
+        if p.at >= p.s.len() { let _ = p.fail_at("unterminated object")? }
+        let c = p.s.byte(p.at)
+        if c == 44u8 {
+            p.at += 1
+            p.skip_trivia()?
+            if p.at < p.s.len() && p.s.byte(p.at) == 125u8 {
+                p.at += 1
+                return .Object { members }
+            }
+            continue
+        }
+        if c == 125u8 {
+            p.at += 1
+            return .Object { members }
+        }
+        let _ = p.fail_at("expected ',' or '}' in object")?
+    }
+}
+
+priv fn JsonParser.value(mut p: JsonParser, depth: u64) -> JsonValue fails { RemoteError } {
+    if depth > MAX_JSON_DEPTH { return p.fail_at("JSONC nested too deeply")? }
+    if p.at >= p.s.len() { return p.fail_at("expected JSON value")? }
+    let c = p.s.byte(p.at)
+    if c == 123u8 { return p.object(depth)? }
+    if c == 91u8 { return p.array(depth)? }
+    if c == 34u8 { return .Str { value: p.string()? } }
+    if c == 116u8 { p.literal("true")?; return .Bool { value: true } }
+    if c == 102u8 { p.literal("false")?; return .Bool { value: false } }
+    if c == 110u8 { p.literal("null")?; return .Null }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) { return p.number()? }
+    p.fail_at("expected JSON value")?
+}
+
+priv fn parse_jsonc_value(text: str) -> JsonValue fails { RemoteError } {
+    let p = JsonParser { s: text, at: 0 }
+    p.skip_bom()
+    p.skip_trivia()?
+    if p.at >= p.s.len() { let _ = p.fail_at("empty JSONC document")? }
+    let v = p.value(0)?
+    p.skip_trivia()?
+    if p.at < p.s.len() { let _ = p.fail_at("unexpected trailing content after JSON value")? }
+    v
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dev Containers (.devcontainer/devcontainer.json)
+// ---------------------------------------------------------------------------------------------
+
+/// Port entry in `devcontainer.json` `forwardPorts` (`3000` or `"db:5432"`).
+@derive(Eq, Show)
+pub enum PortForwardTarget {
+    Port { port: u16 }
+    HostPort { host: str, port: u16 }
+}
+
+/// Key/value environment entry in `remoteEnv` / `containerEnv` / `build.args`.
+@derive(Eq, Show)
+pub struct DevContainerEnv {
+    pub key: str
+    pub value: Option<str>
+}
+
+/// One entry in an object-valued lifecycle command.
+@derive(Eq, Show)
+pub struct DevContainerNamedCommand {
+    pub name: str
+    pub command: str
+}
+
+/// Lifecycle command (`postCreateCommand`, etc.) parsed as data; never executed.
+@derive(Eq, Show)
+pub enum DevContainerCommand {
+    Shell { command: str }
+    Args { args: Vec<str> }
+    Parallel { entries: Vec<DevContainerNamedCommand> }
+}
+
+/// `build` section of `devcontainer.json`.
+@derive(Eq, Show)
+pub struct DevContainerBuild {
+    pub dockerfile: Option<str> = .None
+    pub context: Option<str> = .None
+    pub target: Option<str> = .None
+    pub args: Vec<DevContainerEnv> = []
+}
+
+/// Parsed `.devcontainer/devcontainer.json` metadata.
+@derive(Eq, Show)
+pub struct DevContainerConfig {
+    pub name: Option<str> = .None
+    pub image: Option<str> = .None
+    pub build: Option<DevContainerBuild> = .None
+    pub docker_compose_files: Vec<str> = []
+    pub service: Option<str> = .None
+    pub workspace_folder: Option<str> = .None
+    pub workspace_mount: Option<str> = .None
+    pub remote_user: Option<str> = .None
+    pub container_user: Option<str> = .None
+    pub forward_ports: Vec<PortForwardTarget> = []
+    pub remote_env: Vec<DevContainerEnv> = []
+    pub container_env: Vec<DevContainerEnv> = []
+    pub features: Vec<str> = []
+    pub vscode_extensions: Vec<str> = []
+    pub run_args: Vec<str> = []
+    pub mounts: Vec<str> = []
+    pub shutdown_action: Option<str> = .None
+    pub initialize_command: Option<DevContainerCommand> = .None
+    pub on_create_command: Option<DevContainerCommand> = .None
+    pub post_create_command: Option<DevContainerCommand> = .None
+    pub post_start_command: Option<DevContainerCommand> = .None
+    pub post_attach_command: Option<DevContainerCommand> = .None
+}
+
+priv fn opt_json_str(obj: JsonValue, key: str) -> Option<str> fails { RemoteError } {
+    if obj.member(key) is .Some(v) {
+        match v {
+            .Str { value } => return .Some(value.clone())
+            .Null => return .None
+            _ => fail .InvalidDevContainer { reason: "field \"${key}\" must be a string" }
+        }
+    }
+    .None
+}
+
+priv fn json_str_list(obj: JsonValue, key: str) -> Vec<str> fails { RemoteError } {
+    let out: Vec<str> = []
+    if obj.member(key) is .Some(v) {
+        match v {
+            .Array { items } => {
+                for item in items {
+                    match item {
+                        .Str { value } => out.push(value.clone())
+                        _ => fail .InvalidDevContainer { reason: "elements of \"${key}\" must be strings" }
+                    }
+                }
+            }
+            .Null => ()
+            _ => fail .InvalidDevContainer { reason: "field \"${key}\" must be an array" }
+        }
+    }
+    out
+}
+
+priv fn json_str_or_list(obj: JsonValue, key: str) -> Vec<str> fails { RemoteError } {
+    let out: Vec<str> = []
+    if obj.member(key) is .Some(v) {
+        match v {
+            .Str { value } => out.push(value.clone())
+            .Array { items } => {
+                for item in items {
+                    match item {
+                        .Str { value } => out.push(value.clone())
+                        _ => fail .InvalidDevContainer { reason: "elements of \"${key}\" must be strings" }
+                    }
+                }
+            }
+            .Null => ()
+            _ => fail .InvalidDevContainer { reason: "field \"${key}\" must be a string or array" }
+        }
+    }
+    out
+}
+
+priv fn json_env_map(obj: JsonValue, key: str) -> Vec<DevContainerEnv> fails { RemoteError } {
+    let out: Vec<DevContainerEnv> = []
+    if obj.member(key) is .Some(v) {
+        match v {
+            .Object { members } => {
+                for m in members {
+                    match m.value {
+                        .Str { value } => out.push(DevContainerEnv { key: m.key.clone(), value: .Some(value.clone()) })
+                        .Null => out.push(DevContainerEnv { key: m.key.clone(), value: .None })
+                        _ => fail .InvalidDevContainer { reason: "env value for \"${m.key}\" in \"${key}\" must be string or null" }
+                    }
+                }
+            }
+            .Null => ()
+            _ => fail .InvalidDevContainer { reason: "field \"${key}\" must be an object" }
+        }
+    }
+    out
+}
+
+priv fn parse_port_target(item: JsonValue) -> PortForwardTarget fails { RemoteError } {
+    match item {
+        .Number { text } => {
+            if parse_port_u16(text) is .Some(p) { return .Port { port: p } }
+            fail .InvalidDevContainer { reason: "invalid forwardPorts port \"${text}\"" }
+        }
+        .Str { value } => {
+            if parse_port_u16(value) is .Some(p) { return .Port { port: p } }
+            if value.contains(":") {
+                let pair = try { std.text.rsplit_once(value, ":")? } catch {
+                    _ => fail .InvalidDevContainer { reason: "invalid forwardPorts host:port \"${value}\"" }
+                }
+                if !pair.before.is_empty() && parse_port_u16(pair.after) is .Some(p) {
+                    return .HostPort { host: pair.before, port: p }
+                }
+            }
+            fail .InvalidDevContainer { reason: "invalid forwardPorts entry \"${value}\"" }
+        }
+        _ => fail .InvalidDevContainer { reason: "forwardPorts entries must be port numbers or strings" }
+    }
+}
+
+priv fn parse_lifecycle_cmd(obj: JsonValue, key: str) -> Option<DevContainerCommand> fails { RemoteError } {
+    if obj.member(key) is .Some(v) {
+        match v {
+            .Null => return .None
+            .Str { value } => return .Some(.Shell { command: value.clone() })
+            .Array { items } => {
+                let args: Vec<str> = []
+                for it in items {
+                    match it {
+                        .Str { value } => args.push(value.clone())
+                        _ => fail .InvalidDevContainer { reason: "array elements in \"${key}\" must be strings" }
+                    }
+                }
+                return .Some(.Args { args: move args })
+            }
+            .Object { members } => {
+                let entries: Vec<DevContainerNamedCommand> = []
+                for m in members {
+                    match m.value {
+                        .Str { value } => entries.push(DevContainerNamedCommand { name: m.key.clone(), command: value.clone() })
+                        _ => fail .InvalidDevContainer { reason: "parallel command \"${m.key}\" in \"${key}\" must be a string" }
+                    }
+                }
+                return .Some(.Parallel { entries: move entries })
+            }
+            _ => fail .InvalidDevContainer { reason: "field \"${key}\" must be string, array, or object" }
+        }
+    }
+    .None
+}
+
+/// Parse a `.devcontainer/devcontainer.json` JSONC document.
+pub fn parse_devcontainer_jsonc(text: str) -> DevContainerConfig fails { RemoteError } {
+    let root = parse_jsonc_value(text)?
+    match root {
+        .Object { .. } => ()
+        _ => fail .InvalidDevContainer { reason: "top-level value must be a JSON object" }
+    }
+
+    let name = opt_json_str(root, "name")?
+    let image = opt_json_str(root, "image")?
+
+    let build: Option<DevContainerBuild> = if root.member("build") is .Some(bv) {
+        match bv {
+            .Object { .. } => {
+                let df = opt_json_str(bv, "dockerfile")?
+                let ctx = opt_json_str(bv, "context")?
+                let tgt = opt_json_str(bv, "target")?
+                let bargs = json_env_map(bv, "args")?
+                .Some(DevContainerBuild { dockerfile: df, context: ctx, target: tgt, args: move bargs })
+            }
+            .Null => .None
+            _ => fail .InvalidDevContainer { reason: "field \"build\" must be an object" }
+        }
+    } else {
+        let legacy_df = opt_json_str(root, "dockerFile")?
+        let legacy_ctx = opt_json_str(root, "context")?
+        if legacy_df is .Some(_) || legacy_ctx is .Some(_) {
+            .Some(DevContainerBuild { dockerfile: legacy_df, context: legacy_ctx, target: .None, args: [] })
+        } else {
+            .None
+        }
+    }
+
+    let docker_compose_files = json_str_or_list(root, "dockerComposeFile")?
+    let service = opt_json_str(root, "service")?
+    let workspace_folder = opt_json_str(root, "workspaceFolder")?
+    let workspace_mount = opt_json_str(root, "workspaceMount")?
+    let remote_user = opt_json_str(root, "remoteUser")?
+    let container_user = opt_json_str(root, "containerUser")?
+
+    let forward_ports: Vec<PortForwardTarget> = []
+    if root.member("forwardPorts") is .Some(fpv) {
+        match fpv {
+            .Array { items } => {
+                for it in items { forward_ports.push(parse_port_target(it)?) }
+            }
+            .Null => ()
+            _ => fail .InvalidDevContainer { reason: "field \"forwardPorts\" must be an array" }
+        }
+    }
+
+    let remote_env = json_env_map(root, "remoteEnv")?
+    let container_env = json_env_map(root, "containerEnv")?
+
+    let features: Vec<str> = []
+    if root.member("features") is .Some(fv) {
+        match fv {
+            .Object { members } => {
+                for m in members { features.push(m.key.clone()) }
+            }
+            .Null => ()
+            _ => fail .InvalidDevContainer { reason: "field \"features\" must be an object" }
+        }
+    }
+
+    let vscode_extensions: Vec<str> = []
+    if root.member("customizations") is .Some(cv) {
+        if cv is .Object { .. } {
+            if cv.member("vscode") is .Some(vv) {
+                if vv is .Object { .. } {
+                    for ext in json_str_list(vv, "extensions")? {
+                        if !vscode_extensions.contains(ext) { vscode_extensions.push(ext.clone()) }
+                    }
+                }
+            }
+        }
+    }
+    for ext in json_str_list(root, "extensions")? {
+        if !vscode_extensions.contains(ext) { vscode_extensions.push(ext.clone()) }
+    }
+
+    let run_args = json_str_list(root, "runArgs")?
+    let mounts = json_str_list(root, "mounts")?
+    let shutdown_action = opt_json_str(root, "shutdownAction")?
+
+    DevContainerConfig {
+        name,
+        image,
+        build,
+        docker_compose_files: move docker_compose_files,
+        service,
+        workspace_folder,
+        workspace_mount,
+        remote_user,
+        container_user,
+        forward_ports: move forward_ports,
+        remote_env: move remote_env,
+        container_env: move container_env,
+        features: move features,
+        vscode_extensions: move vscode_extensions,
+        run_args: move run_args,
+        mounts: move mounts,
+        shutdown_action,
+        initialize_command: parse_lifecycle_cmd(root, "initializeCommand")?,
+        on_create_command: parse_lifecycle_cmd(root, "onCreateCommand")?,
+        post_create_command: parse_lifecycle_cmd(root, "postCreateCommand")?,
+        post_start_command: parse_lifecycle_cmd(root, "postStartCommand")?,
+        post_attach_command: parse_lifecycle_cmd(root, "postAttachCommand")?,
+    }
+}
+
+/// Read and parse `.devcontainer/devcontainer.json` from disk.
+pub fn load_devcontainer(path: str) -> DevContainerConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, RemoteError } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_devcontainer_jsonc(text)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Part 3: Remote URI Codec & Compact Status-Bar Authority Badges
+// ---------------------------------------------------------------------------------------------
+
+/// Supported remote URI scheme.
+@derive(Copy, Eq, Show)
+pub enum RemoteScheme {
+    AortaRemote
+    VscodeRemote
+}
+
+/// Kind of remote connection.
+@derive(Copy, Eq, Show)
+pub enum RemoteKind {
+    Ssh
+    Wsl
+    DevContainer
+}
+
+/// Parsed authority inside `aorta-remote://` or `vscode-remote://`.
+@derive(Eq, Show)
+pub enum RemoteAuthority {
+    SshRemote { host: str }
+    Wsl { distro: str }
+    DevContainer { target: str }
+}
+
+/// Parsed remote workspace or file URI.
+@derive(Eq, Show)
+pub struct RemoteUri {
+    pub scheme: RemoteScheme
+    pub authority: RemoteAuthority
+    pub path: str
+    pub query: Option<str> = .None
+    pub fragment: Option<str> = .None
+}
+
+/// Decoded metadata from a VS Code hex-encoded or JSON `dev-container+` authority payload.
+@derive(Eq, Show)
+pub struct DevContainerAuthorityInfo {
+    pub host_path: Option<str> = .None
+    pub container_name: Option<str> = .None
+    pub config_file: Option<str> = .None
+    pub raw_decoded: str
+}
+
+/// Compact status-bar authority badge ready for rendering.
+@derive(Eq, Show)
+pub struct AuthorityBadge {
+    pub kind: RemoteKind
+    pub label: str
+    pub detail: str
+}
+
+priv fn hex_upper(n: u8) -> u8 { if n < 10u8 { 48u8 + n } else { 55u8 + n } }
+
+priv fn hex_lower(n: u8) -> u8 { if n < 10u8 { 48u8 + n } else { 87u8 + n } }
+
+priv fn unhex(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+priv fn is_uri_unreserved(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+        || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+}
+
+priv fn encode_uri_component(s: str, keep_slash: bool, keep_colon: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_uri_unreserved(c) || (keep_slash && c == 47u8) || (keep_colon && c == 58u8) {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper(c >> 4u8))
+            out.push_byte(hex_upper(c & 15u8))
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn decode_uri_part(raw: str, uri: str) -> str fails { RemoteError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == 37u8 {
+            if i + 2 >= raw.len() {
+                fail .InvalidRemoteUri { uri: uri.clone(), reason: "truncated percent escape" }
+            }
+            let .Some(hi) = unhex(raw.byte(i + 1)) else {
+                fail .InvalidRemoteUri { uri: uri.clone(), reason: "invalid percent escape" }
+            }
+            let .Some(lo) = unhex(raw.byte(i + 2)) else {
+                fail .InvalidRemoteUri { uri: uri.clone(), reason: "invalid percent escape" }
+            }
+            c = hi * 16u8 + lo
+            i += 2
+        }
+        if c == 0u8 {
+            fail .InvalidRemoteUri { uri: uri.clone(), reason: "NUL byte is not allowed in URI" }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    try { out.into_str()? } catch {
+        _ => fail .InvalidRemoteUri { uri: uri.clone(), reason: "percent-decoded bytes are not valid UTF-8" }
+    }
+}
+
+/// Encode UTF-8 text as lowercase hex (the format VS Code uses for `dev-container+<hex>`).
+pub fn encode_devcontainer_hex(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2u64)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        out.push_byte(hex_lower(b >> 4u8))
+        out.push_byte(hex_lower(b & 15u8))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Attempt to decode a `dev-container+` authority payload (hex-encoded JSON/path or plain JSON).
+pub fn decode_devcontainer_authority(target: str) -> Option<DevContainerAuthorityInfo> {
+    if target.is_empty() { return .None }
+    let decoded_str: str = if (target.len() % 2u64) == 0u64 {
+        let out = std.bytes.Bytes.with_capacity(target.len() / 2u64)
+        let i: u64 = 0
+        let all_hex = true
+        while i + 1 < target.len() {
+            let h1 = unhex(target.byte(i))
+            let h2 = unhex(target.byte(i + 1))
+            if h1 is .Some(a) && h2 is .Some(b) {
+                out.push_byte(a * 16u8 + b)
+            } else {
+                all_hex = false
+                break
+            }
+            i += 2
+        }
+        if all_hex {
+            try { out.into_str()? } catch { _ => target.clone() }
+        } else {
+            target.clone()
+        }
+    } else {
+        target.clone()
+    }
+
+    let trimmed = decoded_str.trim()
+    if trimmed.starts_with("{") {
+        let parsed: Option<JsonValue> = try { .Some(parse_jsonc_value(trimmed)?) } catch { _ => .None }
+        if parsed is .Some(obj) {
+            let host_path = try { opt_json_str(obj, "hostPath")? } catch { _ => .None }
+            let container_name = try { opt_json_str(obj, "containerName")? } catch { _ => .None }
+            let config_file = try { opt_json_str(obj, "configFile")? } catch { _ => .None }
+            return .Some(DevContainerAuthorityInfo {
+                host_path,
+                container_name,
+                config_file,
+                raw_decoded: decoded_str,
+            })
+        }
+    }
+    .Some(DevContainerAuthorityInfo {
+        host_path: .None,
+        container_name: .None,
+        config_file: .None,
+        raw_decoded: decoded_str,
+    })
+}
+
+/// Parse an `aorta-remote://` or `vscode-remote://` URI (`ssh-remote+`, `wsl+`, `dev-container+`).
+pub fn parse_remote_uri(uri: str) -> RemoteUri fails { RemoteError } {
+    if uri.is_empty() { fail .InvalidRemoteUri { uri: uri.clone(), reason: "URI is empty" } }
+    let scheme_end: u64 = try { uri.find("://")? } catch {
+        _ => fail .InvalidRemoteUri { uri: uri.clone(), reason: "missing '://'" }
+    }
+    let scheme_str = uri[0..scheme_end]
+    let scheme: RemoteScheme = if eq_ascii_ci(scheme_str, "aorta-remote") {
+        .AortaRemote
+    } else if eq_ascii_ci(scheme_str, "vscode-remote") {
+        .VscodeRemote
+    } else {
+        fail .InvalidRemoteUri { uri: uri.clone(), reason: "unsupported scheme \"${scheme_str}\"" }
+    }
+
+    let rest = uri[scheme_end + 3..uri.len()]
+    let auth_end = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let c = rest.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            auth_end = i
+            break
+        }
+        i += 1
+    }
+    let raw_auth = rest[0..auth_end]
+    if raw_auth.is_empty() {
+        fail .InvalidRemoteUri { uri: uri.clone(), reason: "missing remote authority" }
+    }
+    let auth = decode_uri_part(raw_auth, uri)?
+
+    let authority: RemoteAuthority = if auth.starts_with("ssh-remote+") {
+        let host = auth[11..auth.len()].clone()
+        if host.is_empty() { fail .InvalidRemoteUri { uri: uri.clone(), reason: "empty ssh-remote+ host" } }
+        .SshRemote { host }
+    } else if auth.starts_with("wsl+") {
+        let distro = auth[4..auth.len()].clone()
+        if distro.is_empty() { fail .InvalidRemoteUri { uri: uri.clone(), reason: "empty wsl+ distro" } }
+        .Wsl { distro }
+    } else if auth.starts_with("dev-container+") {
+        let target = auth[14..auth.len()].clone()
+        if target.is_empty() { fail .InvalidRemoteUri { uri: uri.clone(), reason: "empty dev-container+ target" } }
+        .DevContainer { target }
+    } else {
+        fail .InvalidRemoteUri { uri: uri.clone(), reason: "unknown authority prefix in \"${auth}\"" }
+    }
+
+    let tail = rest[auth_end..rest.len()]
+    let frag_pos: Option<u64> = try { .Some(tail.find("#")?) } catch { _ => .None }
+    let before_frag = if frag_pos is .Some(fp) { tail[0..fp] } else { tail }
+    let fragment: Option<str> = if frag_pos is .Some(fp) {
+        .Some(decode_uri_part(tail[fp + 1..tail.len()], uri)?)
+    } else {
+        .None
+    }
+
+    let q_pos: Option<u64> = try { .Some(before_frag.find("?")?) } catch { _ => .None }
+    let raw_path = if q_pos is .Some(qp) { before_frag[0..qp] } else { before_frag }
+    let query: Option<str> = if q_pos is .Some(qp) {
+        .Some(decode_uri_part(before_frag[qp + 1..before_frag.len()], uri)?)
+    } else {
+        .None
+    }
+
+    let path = decode_uri_part(raw_path, uri)?
+    RemoteUri { scheme, authority, path, query, fragment }
+}
+
+/// Format a `RemoteUri` back into canonical `aorta-remote://` or `vscode-remote://` form.
+pub fn format_remote_uri(uri: RemoteUri) -> str {
+    let out = std.bytes.Bytes.new()
+    match uri.scheme {
+        .AortaRemote => out.push_str("aorta-remote://")
+        .VscodeRemote => out.push_str("vscode-remote://")
+    }
+    match uri.authority {
+        .SshRemote { host } => {
+            out.push_str("ssh-remote+")
+            out.push_str(encode_uri_component(host, false, false))
+        }
+        .Wsl { distro } => {
+            out.push_str("wsl+")
+            out.push_str(encode_uri_component(distro, false, false))
+        }
+        .DevContainer { target } => {
+            out.push_str("dev-container+")
+            out.push_str(encode_uri_component(target, false, false))
+        }
+    }
+    if !uri.path.is_empty() {
+        if uri.path.byte(0) != 47u8 { out.push_byte(47u8) }
+        out.push_str(encode_uri_component(uri.path, true, true))
+    }
+    if uri.query is .Some(q) {
+        out.push_byte(63u8)
+        out.push_str(encode_uri_component(q, false, false))
+    }
+    if uri.fragment is .Some(f) {
+        out.push_byte(35u8)
+        out.push_str(encode_uri_component(f, false, false))
+    }
+    out.into_str_lossy()
+}
+
+priv fn path_basename(p: str) -> str {
+    let trimmed = p.trim()
+    while trimmed.len() > 1 && (trimmed.byte(trimmed.len() - 1) == 47u8 || trimmed.byte(trimmed.len() - 1) == 92u8) {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    let i = trimmed.len()
+    while i > 0 {
+        let c = trimmed.byte(i - 1)
+        if c == 47u8 || c == 92u8 { return trimmed[i..trimmed.len()].clone() }
+        i -= 1
+    }
+    trimmed
+}
+
+priv fn truncate_badge(s: str, max_len: u64) -> str {
+    if max_len == 0u64 || s.len() <= max_len { return s.clone() }
+    if max_len <= 3u64 {
+        let k = max_len
+        while k > 0 && !s.is_char_boundary(k) { k -= 1 }
+        return s[0..k].clone()
+    }
+    let cut = max_len - 3u64
+    while cut > 0 && !s.is_char_boundary(cut) { cut -= 1 }
+    "${s[0..cut]}..."
+}
+
+priv fn devcontainer_display_name(target: str, container_name: Option<str>) -> str {
+    if container_name is .Some(cn) {
+        let t = cn.trim()
+        if !t.is_empty() { return t }
+    }
+    if decode_devcontainer_authority(target) is .Some(info) {
+        if info.container_name is .Some(cn) && !cn.is_empty() { return cn }
+        if info.host_path is .Some(hp) && !hp.is_empty() {
+            let base = path_basename(hp)
+            if !base.is_empty() { return base }
+        }
+        if !info.raw_decoded.is_empty() && !info.raw_decoded.starts_with("{") {
+            let base = path_basename(info.raw_decoded)
+            if !base.is_empty() { return base }
+        }
+    }
+    target.clone()
+}
+
+/// Format a compact status-bar authority badge (`"SSH: host"`, `"WSL: distro"`, `"Container: name"`).
+/// When `max_len > 0`, truncates with `"..."` on UTF-8 boundaries.
+pub fn format_authority_badge(authority: RemoteAuthority, container_name: Option<str> = .None, max_len: u64 = 0u64) -> str {
+    let raw = match authority {
+        .SshRemote { host } => "SSH: ${host}"
+        .Wsl { distro } => "WSL: ${distro}"
+        .DevContainer { target } => "Container: ${devcontainer_display_name(target, container_name)}"
+    }
+    truncate_badge(raw, max_len)
+}
+
+/// Build a full `AuthorityBadge` (kind, compact label, and hover detail) for a `RemoteUri`.
+pub fn authority_badge(uri: RemoteUri, container_name: Option<str> = .None, max_len: u64 = 0u64) -> AuthorityBadge {
+    let label = format_authority_badge(uri.authority, container_name, max_len)
+    let path_suffix = if uri.path.is_empty() { "" } else { " (${uri.path})" }
+    match uri.authority {
+        .SshRemote { host } => AuthorityBadge {
+            kind: .Ssh,
+            label,
+            detail: "Remote SSH: ${host}${path_suffix}",
+        }
+        .Wsl { distro } => AuthorityBadge {
+            kind: .Wsl,
+            label,
+            detail: "WSL: ${distro}${path_suffix}",
+        }
+        .DevContainer { target } => AuthorityBadge {
+            kind: .DevContainer,
+            label,
+            detail: "Dev Container: ${devcontainer_display_name(target, container_name)}${path_suffix}",
+        }
+    }
+}

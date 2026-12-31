@@ -1,0 +1,504 @@
+namespace aorta.editorpro
+
+priv fn assert_storable<T: std.Storable>(_x: view T) {}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = std.text.with_capacity(s.len() * count)
+    for _ in 0..count {
+        out.push(s)
+    }
+    out
+}
+
+priv fn assert_no_overlaps(store: FoldingStore) {
+    let n = store.ranges.len()
+    for i in 0..n {
+        let a = store.ranges[i]
+        assert a.end_line > a.start_line
+        if i + 1u64 < n {
+            let b = store.ranges[i + 1u64]
+            assert a.start_line < b.start_line
+        }
+        for j in (i + 1u64)..n {
+            let b = store.ranges[j]
+            if b.start_line <= a.end_line {
+                assert b.end_line <= a.end_line
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 1. Render Whitespace Tests
+// ============================================================================
+
+test "whitespace .None emits nothing and clears pre-existing buffer" {
+    let out: Vec<WhitespaceMark> = [
+        WhitespaceMark { byte_offset: 0u64, visual_col: 0u64, kind: .SpaceDot },
+    ]
+    whitespace_marks_into("   \t  hello  ", .None, [], 4u64, mut out)
+    assert out.len() == 0u64
+}
+
+test "whitespace .All emits SpaceDot and TabArrow with tab stops and UTF-8 scalar cols" {
+    let out: Vec<WhitespaceMark> = []
+    // " \t\u{e9} \t" -> byte 0:' '(col 0), byte 1:'\t'(col 1 -> next stop 4),
+    // bytes 2..4:'é'(col 4 -> 5), byte 4:' '(col 5), byte 5:'\t'(col 6 -> next stop 8)
+    whitespace_marks_into(" \t\u{e9} \t", .All, [], 4u64, mut out)
+    assert out.len() == 4u64
+    assert out[0] == WhitespaceMark { byte_offset: 0u64, visual_col: 0u64, kind: .SpaceDot }
+    assert out[1] == WhitespaceMark { byte_offset: 1u64, visual_col: 1u64, kind: .TabArrow }
+    assert out[2] == WhitespaceMark { byte_offset: 4u64, visual_col: 5u64, kind: .SpaceDot }
+    assert out[3] == WhitespaceMark { byte_offset: 5u64, visual_col: 6u64, kind: .TabArrow }
+}
+
+test "whitespace .Trailing emits trailing whitespace and treats whitespace-only lines as trailing" {
+    let out: Vec<WhitespaceMark> = []
+    whitespace_marks_into("  foo bar  \t \r\n", .Trailing, [], 4u64, mut out)
+    assert out.len() == 4u64
+    assert out[0] == WhitespaceMark { byte_offset: 9u64, visual_col: 9u64, kind: .SpaceDot }
+    assert out[1] == WhitespaceMark { byte_offset: 10u64, visual_col: 10u64, kind: .SpaceDot }
+    assert out[2] == WhitespaceMark { byte_offset: 11u64, visual_col: 11u64, kind: .TabArrow }
+    assert out[3] == WhitespaceMark { byte_offset: 12u64, visual_col: 12u64, kind: .SpaceDot }
+
+    // Whitespace-only line: every space/tab is trailing.
+    whitespace_marks_into("  \t ", .Trailing, [], 4u64, mut out)
+    assert out.len() == 4u64
+    assert out[2] == WhitespaceMark { byte_offset: 2u64, visual_col: 2u64, kind: .TabArrow }
+    assert out[3] == WhitespaceMark { byte_offset: 3u64, visual_col: 4u64, kind: .SpaceDot }
+}
+
+test "whitespace .Boundary skips only isolated internal spaces" {
+    let out: Vec<WhitespaceMark> = []
+    //  01 234 5678 90 1
+    // "  a b  c\td  "
+    // leading: 0,1; single internal: 3 (skipped); 2+ run: 5,6; tab: 8; trailing: 10,11
+    whitespace_marks_into("  a b  c\td  ", .Boundary, [], 4u64, mut out)
+    assert out.len() == 7u64
+    assert out[0].byte_offset == 0u64 && out[0].kind == .SpaceDot
+    assert out[1].byte_offset == 1u64 && out[1].kind == .SpaceDot
+    assert out[2].byte_offset == 5u64 && out[2].kind == .SpaceDot
+    assert out[3].byte_offset == 6u64 && out[3].kind == .SpaceDot
+    assert out[4].byte_offset == 8u64 && out[4].kind == .TabArrow && out[4].visual_col == 8u64
+    assert out[5].byte_offset == 10u64 && out[5].kind == .SpaceDot && out[5].visual_col == 13u64
+    assert out[6].byte_offset == 11u64 && out[6].kind == .SpaceDot && out[6].visual_col == 14u64
+
+    whitespace_marks_into("a \t b", .Boundary, [], 4u64, mut out)
+    assert out.len() == 3u64
+    assert out[0] == WhitespaceMark { byte_offset: 1u64, visual_col: 1u64, kind: .SpaceDot }
+    assert out[1] == WhitespaceMark { byte_offset: 2u64, visual_col: 2u64, kind: .TabArrow }
+    assert out[2] == WhitespaceMark { byte_offset: 3u64, visual_col: 4u64, kind: .SpaceDot }
+}
+
+test "whitespace .Selection emits only marks inside active selection spans" {
+    let out: Vec<WhitespaceMark> = []
+    let sels: Vec<(u64, u64)> = [(2u64, 5u64), (8u64, 11u64)]
+    // "  \t a b  \t "
+    // indices: 0:' ', 1:' ', 2:'\t', 3:' ', 4:'a', 5:' ', 6:'b', 7:' ', 8:' ', 9:'\t', 10:' '
+    whitespace_marks_into("  \t a b  \t ", .Selection, sels, 4u64, mut out)
+    assert out.len() == 5u64
+    assert out[0] == WhitespaceMark { byte_offset: 2u64, visual_col: 2u64, kind: .TabArrow }
+    assert out[1] == WhitespaceMark { byte_offset: 3u64, visual_col: 4u64, kind: .SpaceDot }
+    assert out[2] == WhitespaceMark { byte_offset: 8u64, visual_col: 9u64, kind: .SpaceDot }
+    assert out[3] == WhitespaceMark { byte_offset: 9u64, visual_col: 10u64, kind: .TabArrow }
+    assert out[4] == WhitespaceMark { byte_offset: 10u64, visual_col: 12u64, kind: .SpaceDot }
+
+    // Empty selection list emits 0 marks.
+    whitespace_marks_into("   \t   ", .Selection, [], 4u64, mut out)
+    assert out.len() == 0u64
+}
+
+test "whitespace_marks_into hot loop allocates zero heap bytes after buffer reservation" {
+    let line = "    let value\t=  compute(a, b)   // trailing  "
+    let out: Vec<WhitespaceMark> = Vec.with_capacity(64u64)
+    let sels: Vec<(u64, u64)> = [(0u64, 20u64)]
+    // Warm up once
+    whitespace_marks_into(line, .Boundary, sels, 4u64, mut out)
+
+    let allocs_before = std.perf.heap_allocs()
+    let bytes_before = std.perf.heap_bytes()
+    for _ in 0..1000 {
+        whitespace_marks_into(line, .Boundary, sels, 4u64, mut out)
+        whitespace_marks_into(line, .Selection, sels, 4u64, mut out)
+        whitespace_marks_into(line, .Trailing, sels, 4u64, mut out)
+        whitespace_marks_into(line, .All, sels, 4u64, mut out)
+    }
+    let allocs_after = std.perf.heap_allocs()
+    let bytes_after = std.perf.heap_bytes()
+    assert allocs_after == allocs_before
+    assert bytes_after == bytes_before
+    assert out.len() == 15u64
+}
+
+// ============================================================================
+// 2. Invisible, Control & Trojan-Source Bidi Unicode Detector Tests
+// ============================================================================
+
+test "unicode hazards flag Trojan-Source Bidi overrides and isolates with SecurityBidi" {
+    let text = "if access == \u{202E}\"admin\"\u{202C} && \u{2066}x\u{2069} {}"
+    let hazards = scan_unicode_hazards(text)
+    assert hazards.len() == 4u64
+
+    assert hazards[0].codepoint == 0x202Eu32
+    assert hazards[0].kind == .BidiControl
+    assert hazards[0].severity == .SecurityBidi
+    assert hazards[0].label == "[U+202E]"
+    assert hazards[0].byte_len == 3u64
+
+    assert hazards[1].codepoint == 0x202Cu32
+    assert hazards[1].severity == .SecurityBidi
+    assert hazards[1].label == "[U+202C]"
+
+    assert hazards[2].codepoint == 0x2066u32
+    assert hazards[2].severity == .SecurityBidi
+    assert hazards[2].label == "[U+2066]"
+
+    assert hazards[3].codepoint == 0x2069u32
+    assert hazards[3].severity == .SecurityBidi
+    assert hazards[3].label == "[U+2069]"
+
+    // Also verify U+202A..U+202D and U+2067..U+2068
+    let more = scan_unicode_hazards("\u{202A}\u{202B}\u{202D}\u{2067}\u{2068}")
+    assert more.len() == 5u64
+    for h in more {
+        assert h.severity == .SecurityBidi
+        assert h.kind == .BidiControl
+    }
+}
+
+test "unicode hazards detect zero-width chars and mid-file FEFF while ignoring leading BOM" {
+    let with_bom = "\u{FEFF}let x\u{200B}y\u{200C}z\u{200D}w\u{FEFF};"
+    let hazards = scan_unicode_hazards(with_bom)
+    assert hazards.len() == 4u64
+
+    assert hazards[0].codepoint == 0x200Bu32
+    assert hazards[0].kind == .ZeroWidth
+    assert hazards[0].severity == .Warning
+    assert hazards[0].label == "[U+200B]"
+    assert hazards[0].byte_offset == 8u64 // 3-byte BOM + "let x" (5 bytes)
+    assert hazards[0].col == 6u64
+
+    assert hazards[1].codepoint == 0x200Cu32 && hazards[1].label == "[U+200C]"
+    assert hazards[2].codepoint == 0x200Du32 && hazards[2].label == "[U+200D]"
+    assert hazards[3].codepoint == 0xFEFFu32 && hazards[3].label == "[U+FEFF]"
+    assert hazards[3].kind == .ZeroWidth
+    assert hazards[3].severity == .Warning
+}
+
+test "unicode hazards detect NBSP and C0/C1 control chars while permitting tab, CR, LF" {
+    let text = "\tline1\r\nline2\u{00A0}end\u{0007}\u{007F}\u{0085}"
+    let hazards = scan_unicode_hazards(text)
+    assert hazards.len() == 4u64
+
+    assert hazards[0].codepoint == 0x00A0u32
+    assert hazards[0].kind == .NonBreakingSpace
+    assert hazards[0].severity == .Warning
+    assert hazards[0].label == "[U+00A0]"
+    assert hazards[0].line == 1u64
+    assert hazards[0].col == 5u64
+    assert hazards[0].byte_len == 2u64
+
+    assert hazards[1].codepoint == 0x0007u32
+    assert hazards[1].kind == .ControlChar
+    assert hazards[1].label == "[U+0007]"
+    assert hazards[1].byte_len == 1u64
+
+    assert hazards[2].codepoint == 0x007Fu32
+    assert hazards[2].kind == .ControlChar
+    assert hazards[2].label == "[U+007F]"
+
+    assert hazards[3].codepoint == 0x0085u32
+    assert hazards[3].kind == .ControlChar
+    assert hazards[3].label == "[U+0085]"
+    assert hazards[3].byte_len == 2u64
+}
+
+test "unicode hazards track byte offsets and columns accurately across multi-byte UTF-8" {
+    let text = "\u{1F600}a\r\n\u{00E9}\u{200B}b"
+    let hazards = scan_unicode_hazards(text)
+    assert hazards.len() == 1u64
+    assert hazards[0].line == 1u64
+    assert hazards[0].col == 1u64
+    // line 0: 4 (emoji) + 1 ('a') + 2 (\r\n) = 7; line 1: 2 ('é') -> byte_offset 9
+    assert hazards[0].byte_offset == 9u64
+    assert hazards[0].codepoint == 0x200Bu32
+}
+
+test "unicode scanner reuses its output and flags invisible format characters" {
+    let hazards: Vec<UnicodeHazard> = Vec.with_capacity(5u64)
+    scan_unicode_hazards_into("a\r\u{2060}\u{2061}\u{2062}\u{2063}\u{2064}", mut hazards)
+    assert hazards.len() == 5u64
+    for i in 0..5u64 {
+        assert hazards[i].codepoint == 0x2060u32 + i.to_u32()
+        assert hazards[i].byte_offset == 2u64 + i * 3u64
+        assert hazards[i].line == 1u64 && hazards[i].col == i
+        assert hazards[i].kind == .ZeroWidth && hazards[i].severity == .Warning
+    }
+    scan_unicode_hazards_into("regular text", mut hazards)
+    assert hazards.len() == 0u64 && hazards.cap() >= 5u64
+}
+
+// ============================================================================
+// 3. LSP Folding Ranges, #region Markers & Indentation Merger Tests
+// ============================================================================
+
+test "parse_lsp_folding_ranges handles array, JSON-RPC envelope, kinds, and collapsedText" {
+    let arr_json = "[{\"startLine\":0,\"endLine\":3,\"kind\":\"imports\"},{\"startLine\":5,\"endLine\":9,\"kind\":\"comment\",\"collapsedText\":\"/* doc */\"},{\"startLine\":10,\"endLine\":20,\"kind\":\"region\"},{\"startLine\":22,\"endLine\":30},{\"startLine\":31,\"endLine\":31}]"
+    let parsed: Vec<FoldingRange> = match parse_lsp_folding_ranges(arr_json) {
+        .Ok(r) => r
+        .Err(_) => { assert false; [] }
+    }
+    assert parsed.len() == 4u64
+    assert parsed[0].start_line == 0u64 && parsed[0].end_line == 3u64 && parsed[0].kind == .Imports && parsed[0].source == .Lsp
+    assert parsed[1].start_line == 5u64 && parsed[1].end_line == 9u64 && parsed[1].kind == .Comment && parsed[1].collapsed_text == .Some("/* doc */")
+    assert parsed[2].start_line == 10u64 && parsed[2].end_line == 20u64 && parsed[2].kind == .Region
+    assert parsed[3].start_line == 22u64 && parsed[3].end_line == 30u64 && parsed[3].kind == .Other
+
+    // JSON-RPC envelope & null result
+    let rpc_json = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":[{\"startLine\":2,\"endLine\":8,\"kind\":\"region\"}]}"
+    let rpc: Vec<FoldingRange> = match parse_lsp_folding_ranges(rpc_json) {
+        .Ok(r) => r
+        .Err(_) => { assert false; [] }
+    }
+    assert rpc.len() == 1u64 && rpc[0].start_line == 2u64 && rpc[0].end_line == 8u64
+
+    let null_res: Vec<FoldingRange> = match parse_lsp_folding_ranges("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":null}") {
+        .Ok(r) => r
+        .Err(_) => { assert false; [] }
+    }
+    assert null_res.len() == 0u64
+
+    // Malformed JSON returns Err
+    assert parse_lsp_folding_ranges("{bad json").is_ok() == false
+}
+
+test "scan_region_markers pairs nested #region, // region, and /* #region */ markers" {
+    let text = std.text.join([
+        "#region Outer",
+        "  // region InnerA",
+        "  let a = 1",
+        "  // endregion",
+        "  /* #region InnerB */",
+        "  let b = 2",
+        "  /* #endregion */",
+        "  // regional comment should not match",
+        "#endregion",
+    ], "\n")
+    let markers = scan_region_markers(text)
+    assert markers.len() == 3u64
+    assert markers[0].start_line == 0u64 && markers[0].end_line == 8u64 && markers[0].kind == .Region && markers[0].source == .Marker
+    assert markers[1].start_line == 1u64 && markers[1].end_line == 3u64 && markers[1].kind == .Region
+    assert markers[2].start_line == 4u64 && markers[2].end_line == 6u64 && markers[2].kind == .Region
+}
+
+test "scan_indent_folding_ranges computes nested blocks with tabs and blank lines" {
+    let text = std.text.join([
+        "fn top() {",
+        "    if a {",
+        "\t\tdeep()",
+        "",
+        "    }",
+        "}",
+    ], "\n")
+    let indents = scan_indent_folding_ranges(text, 4u64)
+    assert indents.len() == 2u64
+    assert indents[0].start_line == 0u64 && indents[0].end_line == 4u64 && indents[0].source == .Indent
+    assert indents[1].start_line == 1u64 && indents[1].end_line == 2u64 && indents[1].source == .Indent
+}
+
+test "FoldingStore uses the same lines for LSP, markers, and indent across mixed endings" {
+    let text = "#endregion\r#region outer\r\nfn main()\n    run()\r#endregion\r\n#region unmatched"
+    let lsp: Vec<FoldingRange> = [FoldingRange { start_line: 0u64, end_line: 5u64, source: .Lsp }]
+    let store = FoldingStore.merge(text, lsp, 4u64)
+    assert store.line_count == 6u64 && store.len() == 3u64
+    assert store.ranges[0].source == .Lsp
+    assert store.ranges[1].start_line == 1u64 && store.ranges[1].end_line == 4u64
+    assert store.ranges[1].source == .Marker && store.parent(1u64) == .Some(0u64)
+    assert store.ranges[2].start_line == 2u64 && store.ranges[2].end_line == 3u64
+    assert store.ranges[2].source == .Indent && store.parent(2u64) == .Some(1u64)
+}
+
+test "merge_folding_ranges integrates LSP, markers, and indent without overlapping broken ranges" {
+    let text = std.text.join([
+        "import a",          // 0 (LSP imports 0..1)
+        "import b",          // 1
+        "/* doc",            // 2 (LSP comment 2..4)
+        " * line",           // 3
+        " */",               // 4
+        "#region Group",     // 5 (Marker region 5..11)
+        "fn work() {",       // 6 (Indent 6..9, LSP 6..10 takes precedence)
+        "    if ok {",       // 7 (Indent 7..8)
+        "        run()",     // 8
+        "    }",             // 9
+        "}",                 // 10
+        "#endregion",        // 11 (End of marker range)
+    ], "\n")
+    // LSP supplies imports (0..1), comment (2..4), and a function range (6..10).
+    let lsp_json = "[{\"startLine\":0,\"endLine\":1,\"kind\":\"imports\"},{\"startLine\":2,\"endLine\":4,\"kind\":\"comment\"},{\"startLine\":6,\"endLine\":10}]"
+    let store = match FoldingStore.merge_json(text, lsp_json, 4u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; FoldingStore.new() }
+    }
+    assert_no_overlaps(store)
+    // Expect: (0..1 Imports/Lsp), (2..4 Comment/Lsp), (5..11 Region/Marker), (6..10 Other/Lsp), (7..8 Other/Indent)
+    assert store.len() == 5u64
+    assert store.ranges[0].start_line == 0u64 && store.ranges[0].end_line == 1u64 && store.ranges[0].kind == .Imports && store.ranges[0].source == .Lsp
+    assert store.ranges[1].start_line == 2u64 && store.ranges[1].end_line == 4u64 && store.ranges[1].kind == .Comment && store.ranges[1].source == .Lsp
+    assert store.ranges[2].start_line == 5u64 && store.ranges[2].end_line == 11u64 && store.ranges[2].kind == .Region && store.ranges[2].source == .Marker
+    assert store.ranges[3].start_line == 6u64 && store.ranges[3].end_line == 10u64 && store.ranges[3].source == .Lsp
+    assert store.ranges[4].start_line == 7u64 && store.ranges[4].end_line == 8u64 && store.ranges[4].source == .Indent
+
+    // Explicit broken overlap test: secondary crossing primary's boundary must be dropped.
+    let prim: Vec<FoldingRange> = [
+        FoldingRange { start_line: 2u64, end_line: 6u64, kind: .Other, source: .Lsp },
+    ]
+    let sec: Vec<FoldingRange> = [
+        FoldingRange { start_line: 1u64, end_line: 4u64, kind: .Region, source: .Marker }, // crosses start 2..6
+        FoldingRange { start_line: 4u64, end_line: 8u64, kind: .Region, source: .Marker }, // crosses end 2..6
+        FoldingRange { start_line: 3u64, end_line: 5u64, kind: .Region, source: .Marker }, // strictly nested inside 2..6
+    ]
+    let merged = merge_folding_ranges(prim, sec, 20u64)
+    assert merged.len() == 2u64
+    assert merged[0].start_line == 2u64 && merged[0].end_line == 6u64
+    assert merged[1].start_line == 3u64 && merged[1].end_line == 5u64
+}
+
+test "fold merge prefers wider compatible ranges and rejects crossing inclusive boundaries" {
+    let primary: Vec<FoldingRange> = [
+        FoldingRange { start_line: 2u64, end_line: 4u64, source: .Lsp },
+        FoldingRange { start_line: 2u64, end_line: 6u64, source: .Lsp },
+        FoldingRange { start_line: 7u64, end_line: 99u64, source: .Lsp },
+    ]
+    let secondary: Vec<FoldingRange> = [
+        FoldingRange { start_line: 0u64, end_line: 5u64 },
+        FoldingRange { start_line: 0u64, end_line: 6u64 },
+        FoldingRange { start_line: 2u64, end_line: 3u64 },
+        FoldingRange { start_line: 3u64, end_line: 6u64 },
+        FoldingRange { start_line: 6u64, end_line: 8u64 },
+        FoldingRange { start_line: 8u64, end_line: 9u64 },
+    ]
+    let merged = merge_folding_ranges(primary, secondary, 10u64)
+    assert merged.len() == 4u64
+    assert merged[0].start_line == 0u64 && merged[0].end_line == 6u64
+    assert merged[1].start_line == 2u64 && merged[1].end_line == 6u64 && merged[1].source == .Lsp
+    assert merged[2].start_line == 3u64 && merged[2].end_line == 6u64
+    assert merged[3].start_line == 8u64 && merged[3].end_line == 9u64
+}
+
+test "FoldingStore satisfies std.Storable and survives std.hot box storage" {
+    let store = FoldingStore.merge("#region A\n  x\n#endregion\n", [], 4u64)
+    assert_storable(store)
+    let h = std.hot.box_new<FoldingStore>(move store)
+    defer std.hot.box_drop<FoldingStore>(h)
+    let taken = std.hot.box_take<FoldingStore>(h)
+    taken.fold_all_regions()
+    assert taken.collapsed_count() == 1u64
+    std.hot.box_put<FoldingStore>(h, move taken)
+    let check = std.hot.box_take<FoldingStore>(h)
+    assert check.len() == 1u64 && check.ranges[0].collapsed
+    std.hot.box_put<FoldingStore>(h, move check)
+}
+
+test "FoldingStore fold_all_comments, fold_all_imports, and fold_all_regions" {
+    let ranges: Vec<FoldingRange> = [
+        FoldingRange { start_line: 0u64, end_line: 2u64, kind: .Imports, source: .Lsp },
+        FoldingRange { start_line: 3u64, end_line: 5u64, kind: .Comment, source: .Lsp },
+        FoldingRange { start_line: 6u64, end_line: 15u64, kind: .Region, source: .Marker },
+        FoldingRange { start_line: 7u64, end_line: 10u64, kind: .Comment, source: .Lsp },
+        FoldingRange { start_line: 11u64, end_line: 14u64, kind: .Other, source: .Indent },
+    ]
+    let store = FoldingStore.from_ranges(move ranges, 20u64)
+
+    store.fold_all_imports()
+    assert store.ranges[0].collapsed && !store.ranges[1].collapsed && !store.ranges[2].collapsed
+    assert store.collapsed_count() == 1u64
+
+    store.unfold_all()
+    store.fold_all_comments()
+    assert !store.ranges[0].collapsed && store.ranges[1].collapsed && !store.ranges[2].collapsed && store.ranges[3].collapsed && !store.ranges[4].collapsed
+    assert store.collapsed_count() == 2u64
+
+    store.unfold_all()
+    store.fold_all_regions()
+    assert !store.ranges[0].collapsed && !store.ranges[1].collapsed && store.ranges[2].collapsed && !store.ranges[3].collapsed && !store.ranges[4].collapsed
+    assert store.collapsed_count() == 1u64
+}
+
+test "FoldingStore fold_level(n), parent hierarchy, find_range, and is_line_hidden" {
+    let ranges: Vec<FoldingRange> = [
+        FoldingRange { start_line: 0u64, end_line: 12u64, kind: .Region, source: .Marker }, // idx 0, level 1
+        FoldingRange { start_line: 1u64, end_line: 9u64, kind: .Other, source: .Lsp },     // idx 1, level 2
+        FoldingRange { start_line: 2u64, end_line: 5u64, kind: .Other, source: .Indent },  // idx 2, level 3
+        FoldingRange { start_line: 6u64, end_line: 8u64, kind: .Comment, source: .Lsp },   // idx 3, level 3
+        FoldingRange { start_line: 14u64, end_line: 18u64, kind: .Imports, source: .Lsp }, // idx 4, level 1
+    ]
+    let store = FoldingStore.from_ranges(move ranges, 20u64)
+    assert store.level(0u64) == 1u64 && store.parent(0u64) == .None
+    assert store.level(1u64) == 2u64 && store.parent(1u64) == .Some(0u64)
+    assert store.level(2u64) == 3u64 && store.parent(2u64) == .Some(1u64)
+    assert store.level(3u64) == 3u64 && store.parent(3u64) == .Some(1u64)
+    assert store.level(4u64) == 1u64 && store.parent(4u64) == .None
+
+    assert store.find_range(3u64) == .Some(2u64)
+    assert store.find_range(10u64) == .Some(0u64)
+    assert store.find_range(13u64) == .None
+
+    store.fold_level(3u64)
+    assert !store.ranges[0].collapsed && !store.ranges[1].collapsed
+    assert store.ranges[2].collapsed && store.ranges[3].collapsed && !store.ranges[4].collapsed
+    assert !store.is_line_hidden(2u64)
+    assert store.is_line_hidden(3u64)
+    assert store.is_line_hidden(5u64)
+    assert !store.is_line_hidden(6u64)
+    assert store.is_line_hidden(7u64)
+
+    store.unfold_level(3u64)
+    assert store.collapsed_count() == 0u64
+
+    store.fold_level(1u64)
+    assert store.ranges[0].collapsed && store.ranges[4].collapsed && !store.ranges[1].collapsed
+    assert !store.is_line_hidden(0u64)
+    assert store.is_line_hidden(1u64)
+    assert store.is_line_hidden(12u64)
+    assert !store.is_line_hidden(13u64)
+    assert store.is_line_hidden(15u64)
+}
+
+// ============================================================================
+// 4. Performance Tests
+// ============================================================================
+
+test "native perf: whitespace_marks_into on 100k-byte line across 100 frames with zero allocations" {
+    let chunk = "  alpha\tbeta  gamma delta epsilon  " // 35 bytes
+    let long_line = repeat_str(chunk, 2900u64) // 101,500 bytes
+    let out: Vec<WhitespaceMark> = Vec.with_capacity(32768u64)
+    let sels: Vec<(u64, u64)> = [(0u64, 50000u64)]
+
+    whitespace_marks_into(long_line, .Boundary, sels, 4u64, mut out)
+    let expected_len = out.len()
+    assert expected_len > 10000u64
+
+    let t0 = std.perf.now_ns()
+    let allocs_before = std.perf.heap_allocs()
+    for _ in 0..100 {
+        whitespace_marks_into(long_line, .Boundary, sels, 4u64, mut out)
+    }
+    let allocs_after = std.perf.heap_allocs()
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    assert allocs_after == allocs_before
+    assert out.len() == expected_len
+    assert elapsed_ms < 5000u64
+}
+
+test "native perf: scan_unicode_hazards and FoldingStore.merge on 10k-line document" {
+    let block = "#region Block\nfn f() {\n    let x = 1\n    if x > 0 {\n        return x\n    }\n}\n#endregion\n"
+    let doc = repeat_str(block, 1250u64) // 10,000 lines
+    let t0 = std.perf.now_ns()
+    let hazards = scan_unicode_hazards(doc)
+    let store = FoldingStore.merge(doc, [], 4u64)
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    assert hazards.len() == 0u64
+    assert store.len() == 3750u64
+    assert_no_overlaps(store)
+    assert elapsed_ms < 5000u64
+}

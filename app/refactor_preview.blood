@@ -1,0 +1,235 @@
+/// Pure app adapter for selecting LSP workspace edits in the Refactor Preview tree.
+namespace aorta.app
+
+@derive(Copy, Eq)
+pub enum RefactorPreviewFocus {
+    File { file: u64 }
+    Edit { file: u64, edit: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum RefactorPreviewNav { Previous, Next, First, Last }
+
+pub struct RefactorPreviewAdapter {
+    priv model: aorta.workspaceedit.RefactorPreview
+    priv focused: Option<RefactorPreviewFocus> = .None
+    priv selected_edits: u64 = 0
+    priv selected_files: u64 = 0
+}
+
+/// The app represents the text portion of an LSP WorkspaceEdit as FileChange entries.
+pub fn RefactorPreviewAdapter.open(
+    changes: [aorta.workspaceedit.FileChange], snapshots: [aorta.workspaceedit.Document],
+) -> Result<RefactorPreviewAdapter, aorta.workspaceedit.Problem> {
+    let model = aorta.workspaceedit.refactor_preview(snapshots, changes)?
+    let p = RefactorPreviewAdapter { model }
+    p.update_counts()
+    if p.selected_files > 0 { p.focused = .Some(.File { file: 0 }) }
+    .Ok(p)
+}
+
+pub fn RefactorPreviewAdapter.rows(p: RefactorPreviewAdapter) -> Vec<aorta.workspaceedit.RefactorRow> {
+    p.model.rows()
+}
+
+pub fn RefactorPreviewAdapter.skipped(p: RefactorPreviewAdapter) -> Vec<aorta.workspaceedit.Skipped> {
+    p.model.skipped.clone()
+}
+
+pub fn RefactorPreviewAdapter.focus(p: RefactorPreviewAdapter) -> Option<RefactorPreviewFocus> { p.focused }
+
+priv fn refactor_row_focus(row: aorta.workspaceedit.RefactorRow) -> RefactorPreviewFocus {
+    match row {
+        .File { file, .. } => .File { file }
+        .Edit { file, edit, .. } => .Edit { file, edit }
+    }
+}
+
+/// Walk visible rows only, clamping at either end. The focused identity survives changes
+/// in row positions when another file is collapsed or expanded.
+pub fn RefactorPreviewAdapter.navigate(mut p: RefactorPreviewAdapter, action: RefactorPreviewNav) -> Option<RefactorPreviewFocus> {
+    let rows = p.rows()
+    if rows.is_empty() { return .None }
+    let last = rows.len() - 1
+    let current: u64 = 0
+    for i in 0..rows.len() {
+        if p.focused == .Some(refactor_row_focus(rows[i])) {
+            current = i
+            break
+        }
+    }
+    let next = match action {
+        .Previous => current.saturating_sub(1u64)
+        .Next => std.num.min(current + 1, last)
+        .First => 0
+        .Last => last
+    }
+    p.focused = .Some(refactor_row_focus(rows[next]))
+    p.focused
+}
+
+pub fn RefactorPreviewAdapter.toggle_edit(mut p: RefactorPreviewAdapter, file: u64, edit: u64) {
+    p.model.toggle_edit(file, edit)
+    p.update_counts()
+}
+
+pub fn RefactorPreviewAdapter.toggle_file(mut p: RefactorPreviewAdapter, file: u64) {
+    p.model.toggle_file(file)
+    p.update_counts()
+}
+
+pub fn RefactorPreviewAdapter.toggle_focused(mut p: RefactorPreviewAdapter) {
+    match p.focused {
+        .Some(.File { file }) => p.toggle_file(file)
+        .Some(.Edit { file, edit }) => p.toggle_edit(file, edit)
+        .None => {}
+    }
+}
+
+pub fn RefactorPreviewAdapter.toggle_collapsed(mut p: RefactorPreviewAdapter, file: u64) {
+    p.model.toggle_collapsed(file)
+    if p.focused is .Some(.Edit { file: parent, .. }) && file == parent {
+        p.focused = .Some(.File { file })
+    }
+}
+
+pub fn RefactorPreviewAdapter.set_all(mut p: RefactorPreviewAdapter, checked: bool) {
+    p.model.set_all(checked)
+    p.update_counts()
+}
+
+/// Update the pill on selection changes so displaying it does not copy replacement text.
+priv fn RefactorPreviewAdapter.update_counts(mut p: RefactorPreviewAdapter) {
+    let paths: Set<str> = Set.new<str>()
+    let edits: u64 = 0
+    for change in p.model.selected_changes() {
+        let _ = paths.insert_str_view(change.path)
+        edits += change.edits.len()
+    }
+    p.selected_edits = edits
+    p.selected_files = paths.len()
+}
+
+pub fn RefactorPreviewAdapter.summary(p: RefactorPreviewAdapter) -> str {
+    let edits = p.selected_edits
+    let files = p.selected_files
+    let edit_unit = if edits == 1 { "edit" } else { "edits" }
+    let file_unit = if files == 1 { "file" } else { "files" }
+    "$edits $edit_unit in $files $file_unit"
+}
+
+/// Return only checked edits, in WorkspaceEdit input order, pinned to the shown revisions.
+pub fn RefactorPreviewAdapter.build_workspace_edit(p: RefactorPreviewAdapter) -> Vec<aorta.workspaceedit.FileChange> {
+    p.model.selected_changes()
+}
+
+priv fn refactor_preview_requires_storable<T: std.Storable>() {}
+
+priv fn preview_adapter_edit(line: u64, replacement: str) -> aorta.workspaceedit.TextEdit {
+    aorta.workspaceedit.TextEdit {
+        range: aorta.workspaceedit.Range {
+            start: aorta.workspaceedit.Position { line, character: 0 }
+            end: aorta.workspaceedit.Position { line, character: 3 }
+        }
+        new_text: replacement.clone()
+    }
+}
+
+priv fn preview_adapter_documents() -> Vec<aorta.workspaceedit.Document> {
+    [
+        aorta.workspaceedit.Document { path: "a.txt", rev: 7, text: "old\nold" },
+        aorta.workspaceedit.Document { path: "b.txt", rev: 8, text: "old" },
+    ]
+}
+
+priv fn preview_adapter_fixture() -> Result<RefactorPreviewAdapter, aorta.workspaceedit.Problem> {
+    RefactorPreviewAdapter.open([
+        aorta.workspaceedit.FileChange { path: "a.txt", rev: .None, edits: [preview_adapter_edit(1, "second")] },
+        aorta.workspaceedit.FileChange { path: "b.txt", rev: .Some(8), edits: [preview_adapter_edit(0, "third")] },
+        aorta.workspaceedit.FileChange { path: "a.txt", rev: .Some(7), edits: [preview_adapter_edit(0, "first")] },
+    ], preview_adapter_documents())
+}
+
+test "refactor_preview opens checked file and edit rows with exact inline text" {
+    refactor_preview_requires_storable<RefactorPreviewAdapter>()
+    let .Ok(p) = preview_adapter_fixture() else { assert false; return }
+    assert p.focus() is .Some(.File { file: 0 })
+    let rows = p.rows()
+    assert rows.len() == 5 && p.summary() == "3 edits in 2 files"
+    assert rows[0] is .File { path: "a.txt", check: .All, collapsed: false, .. }
+    let .Edit { checked, inline, .. } = rows[1] else { assert false; return }
+    assert checked && inline.first_line == 1 && inline.strikethrough == "old" && inline.replacement == "first"
+}
+
+test "refactor_preview individual and file toggles produce all three file check states" {
+    let .Ok(p) = preview_adapter_fixture() else { assert false; return }
+    p.toggle_edit(0, 0)
+    assert p.rows()[0] is .File { check: .Partial, .. }
+    p.toggle_file(0)
+    assert p.rows()[0] is .File { check: .All, .. }
+    p.toggle_file(0)
+    assert p.rows()[0] is .File { check: .None, .. }
+    assert p.summary() == "1 edit in 1 file"
+}
+
+test "refactor_preview select and deselect all include collapsed edits" {
+    let .Ok(p) = preview_adapter_fixture() else { assert false; return }
+    p.toggle_collapsed(0)
+    assert p.rows().len() == 3
+    p.set_all(false)
+    assert p.rows()[0] is .File { check: .None, collapsed: true, .. }
+    assert p.summary() == "0 edits in 0 files" && p.build_workspace_edit().is_empty()
+    p.set_all(true)
+    assert p.summary() == "3 edits in 2 files"
+    assert p.rows()[0] is .File { check: .All, collapsed: true, .. }
+    assert p.build_workspace_edit().len() == 3
+}
+
+test "refactor_preview navigation skips collapsed rows and keeps valid focus" {
+    let .Ok(p) = preview_adapter_fixture() else { assert false; return }
+    assert p.navigate(.Previous) is .Some(.File { file: 0 })
+    assert p.navigate(.Next) is .Some(.Edit { file: 0, edit: 0 })
+    p.toggle_focused()
+    assert p.rows()[1] is .Edit { checked: false, .. }
+    p.toggle_collapsed(0)
+    assert p.focus() is .Some(.File { file: 0 })
+    assert p.navigate(.Next) is .Some(.File { file: 1 })
+    p.toggle_collapsed(0)
+    assert p.focus() is .Some(.File { file: 1 })
+    assert p.navigate(.Last) is .Some(.Edit { file: 1, edit: 0 })
+    assert p.navigate(.Next) is .Some(.Edit { file: 1, edit: 0 })
+    assert p.navigate(.First) is .Some(.File { file: 0 })
+}
+
+test "refactor_preview filters with original group order and preview revisions" {
+    let .Ok(p) = preview_adapter_fixture() else { assert false; return }
+    let all = p.build_workspace_edit()
+    assert all[0].path == "a.txt" && all[1].path == "b.txt" && all[2].path == "a.txt"
+    p.toggle_edit(0, 0)
+    let selected = p.build_workspace_edit()
+    assert selected.len() == 2 && selected[0].path == "a.txt" && selected[1].path == "b.txt"
+    assert selected[0].rev == .Some(7) && selected[1].rev == .Some(8)
+    assert selected[0].edits.len() == 1 && selected[0].edits[0].new_text == "second"
+    let live = preview_adapter_documents()
+    live[0].rev = 8
+    let .Preview(ready) = aorta.workspaceedit.preview(live, selected) else { assert false; return }
+    assert ready.skipped.len() == 1 && ready.skipped[0].path == "a.txt"
+    assert ready.files.len() == 1 && ready.files[0].text == "third"
+}
+
+test "refactor_preview reports stale input groups and has safe empty keyboard state" {
+    let .Ok(p) = RefactorPreviewAdapter.open([
+        aorta.workspaceedit.FileChange { path: "a.txt", rev: .Some(6), edits: [preview_adapter_edit(0, "stale")] },
+    ], preview_adapter_documents()) else { assert false; return }
+    assert p.skipped().len() == 1 && p.rows().is_empty()
+    assert p.focus() is .None && p.navigate(.Last) is .None
+    p.toggle_focused()
+    assert p.build_workspace_edit().is_empty()
+}
+
+test "refactor_preview rejects invalid ranges against the file snapshots" {
+    let result = RefactorPreviewAdapter.open([
+        aorta.workspaceedit.FileChange { path: "a.txt", rev: .None, edits: [preview_adapter_edit(2, "new")] },
+    ], preview_adapter_documents())
+    assert result is .Err(.BadRange { path: "a.txt", edit: 0 })
+}

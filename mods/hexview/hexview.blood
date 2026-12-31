@@ -1,0 +1,1756 @@
+/// Native Hex / Binary Editor engine for Aorta.
+///
+/// Provides:
+/// - Virtualized 16-byte-per-row hex + ASCII viewer model over raw `[u8]` / `std.bytes.Bytes`
+///   (formats only visible viewport rows, zero full-file string clones).
+/// - Cursor navigation (byte offset, high/low nibble edit state, hex/ASCII pane focus,
+///   arrow/page/Home/End/goto-offset), selection range, and hex/ASCII editing with grouped
+///   undo/redo and exact sparse dirty-byte tracking.
+/// - Data Inspector decoding at cursor with little-endian / big-endian toggle: `u8`, `i8`, `u16`,
+///   `i16`, `u32`, `i32`, `u64`, `i64`, `f32`, `f64`, strict UTF-8 scalar, and 8-bit binary string.
+/// - SIMD-backed byte-pattern and ASCII search (next/prev with wrap and capped find-all) built on
+///   `std.bytes.find`.
+/// - UI layout metrics, column hit-testing, and row/status formatting helpers (`00000000` offset
+///   column, 8+8 grouped hex bytes, printable ASCII column, and `u16` per-row dirty, selection,
+///   and search-match highlight bitmasks).
+///
+/// Every exported type is plain owned data satisfying `std.Storable`, so `HexViewState` can live
+/// directly inside `app/`'s `S` state struct.
+namespace aorta.hexview
+
+/// Fixed bytes per row in the hex + ASCII view.
+pub const BYTES_PER_ROW: u64 = 16u64
+
+/// Group split inside the 16-byte hex column (double space after byte index 7).
+pub const GROUP_SPLIT: u64 = 8u64
+
+/// Default bounded undo/redo stack capacity (in edit groups).
+pub const DEFAULT_MAX_UNDO: u64 = 256u64
+
+/// Maximum search chunk size for backward SIMD search (64 KiB).
+priv const BACK_SEARCH_CHUNK: u64 = 65536u64
+
+/// Active nibble position inside the current byte during hex editing.
+@derive(Copy, Eq, Show)
+pub enum Nibble {
+    High
+    Low
+}
+
+/// Active column pane for keyboard navigation and editing.
+@derive(Copy, Eq, Show)
+pub enum FocusPane {
+    Hex
+    Ascii
+}
+
+/// Byte order toggle for the Data Inspector.
+@derive(Copy, Eq, Show)
+pub enum Endianness {
+    Little
+    Big
+}
+
+/// Return the opposite endianness.
+pub fn Endianness.toggle(e: Endianness) -> Endianness {
+    match e {
+        .Little => .Big,
+        .Big => .Little,
+    }
+}
+
+/// Short display label for the endianness toggle (`"LE"` or `"BE"`).
+pub fn Endianness.label(e: Endianness) -> str {
+    match e {
+        .Little => "LE",
+        .Big => "BE",
+    }
+}
+
+/// Hexadecimal digit casing for offset and byte formatting.
+@derive(Copy, Eq, Show)
+pub enum HexCase {
+    Upper
+    Lower
+}
+
+priv fn HexCase.to_std(c: HexCase) -> std.enc.Case {
+    match c {
+        .Upper => std.enc.Case.Upper,
+        .Lower => std.enc.Case.Lower,
+    }
+}
+
+/// Navigation actions dispatched by keyboard or command UI.
+@derive(Copy, Eq, Show)
+pub enum NavAction {
+    Left
+    Right
+    Up
+    Down
+    PageUp
+    PageDown
+    RowHome
+    RowEnd
+    DocStart
+    DocEnd
+    NextNibble
+    PrevNibble
+    GotoOffset(u64)
+}
+
+/// Half-open byte range `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0u64 }
+}
+
+pub fn ByteRange.is_empty(r: ByteRange) -> bool {
+    r.end <= r.start
+}
+
+pub fn ByteRange.contains(r: ByteRange, offset: u64) -> bool {
+    offset >= r.start && offset < r.end
+}
+
+/// Virtualized viewport over rows of `BYTES_PER_ROW` bytes.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub scroll_row: u64 = 0u64
+    pub visible_rows: u64 = 32u64
+}
+
+/// Total number of 16-byte rows needed for `total_len` bytes (`0` when empty).
+pub fn row_count(total_len: u64) -> u64 {
+    if total_len == 0u64 {
+        0u64
+    } else {
+        let full = total_len / BYTES_PER_ROW
+        if (total_len % BYTES_PER_ROW) == 0u64 { full } else { full + 1u64 }
+    }
+}
+
+/// Row index containing byte `offset`.
+pub fn row_of_offset(offset: u64) -> u64 {
+    offset / BYTES_PER_ROW
+}
+
+/// Byte offset of the first byte on `row_index`.
+pub fn row_base_offset(row_index: u64) -> u64 {
+    row_index.saturating_mul(BYTES_PER_ROW)
+}
+
+/// Column (`0..15`) of byte `offset` within its row.
+pub fn col_of_offset(offset: u64) -> u64 {
+    offset % BYTES_PER_ROW
+}
+
+/// Clamp `viewport.scroll_row` so it stays within the valid range for `total_len`.
+pub fn Viewport.clamp(mut vp: Viewport, total_len: u64) {
+    let total = row_count(total_len)
+    if total == 0u64 {
+        vp.scroll_row = 0u64
+        return
+    }
+    let vis = if vp.visible_rows == 0u64 { 1u64 } else { vp.visible_rows }
+    let max_scroll = if total > vis { total - vis } else { 0u64 }
+    if vp.scroll_row > max_scroll {
+        vp.scroll_row = max_scroll
+    }
+}
+
+/// Scroll `vp` just enough so `offset` is visible inside `[scroll_row, scroll_row + visible_rows)`.
+pub fn Viewport.ensure_visible(mut vp: Viewport, offset: u64, total_len: u64) {
+    if total_len == 0u64 {
+        vp.scroll_row = 0u64
+        return
+    }
+    let clamped = if offset >= total_len { total_len - 1u64 } else { offset }
+    let row = row_of_offset(clamped)
+    let vis = if vp.visible_rows == 0u64 { 1u64 } else { vp.visible_rows }
+    if row < vp.scroll_row {
+        vp.scroll_row = row
+    } else if row >= vp.scroll_row.saturating_add(vis) {
+        vp.scroll_row = row - vis + 1u64
+    }
+    vp.clamp(total_len)
+}
+
+/// Inclusive-exclusive row range `(first_row, end_row)` currently visible in `vp`.
+pub fn Viewport.visible_row_range(vp: Viewport, total_len: u64) -> (u64, u64) {
+    let total = row_count(total_len)
+    if total == 0u64 || vp.visible_rows == 0u64 {
+        return (0u64, 0u64)
+    }
+    let first = if vp.scroll_row >= total { total } else { vp.scroll_row }
+    let end_raw = first.saturating_add(vp.visible_rows)
+    let end = if end_raw > total { total } else { end_raw }
+    (first, end)
+}
+
+/// Sparse record of a byte that differs from the last saved baseline.
+@derive(Copy, Eq, Show)
+pub struct DirtyEntry {
+    pub offset: u64
+    pub original: u8
+}
+
+/// Atomic byte mutation stored in the undo/redo stacks.
+@derive(Copy, Eq, Show)
+pub struct EditOp {
+    pub group: u64
+    pub offset: u64
+    pub old_byte: u8
+    pub new_byte: u8
+    pub prev_cursor: u64
+    pub prev_nibble: Nibble
+    pub next_cursor: u64
+    pub next_nibble: Nibble
+}
+
+/// Formatting options for row rendering.
+@derive(Copy, Eq, Show)
+pub struct FormatOptions {
+    pub hex_case: HexCase = .Upper
+    pub offset_width: u64 = 8u64
+    pub group_split: bool = true
+    pub ascii_frame: bool = true
+}
+
+/// One formatted virtualized row of the hex + ASCII viewer.
+///
+/// Highlight masks are `u16` bitsets indexed by column `0..15` (`(mask >> col) & 1 != 0`).
+@derive(Eq, Show)
+pub struct FormattedRow {
+    pub row_index: u64
+    pub base_offset: u64
+    pub len: u64
+    pub offset_text: str
+    pub hex_text: str
+    pub ascii_text: str
+    pub line_text: str
+    pub dirty_mask: u16
+    pub selection_mask: u16
+    pub match_mask: u16
+    pub cursor_col: i32
+}
+
+/// Hit-test result for a column coordinate in a rendered hex view row.
+@derive(Copy, Eq, Show)
+pub enum HitTarget {
+    None
+    Offset
+    HexByte { col: u64, nibble: Nibble }
+    AsciiByte { col: u64 }
+}
+
+/// Monospace character-column layout of a hex view row.
+@derive(Copy, Eq, Show)
+pub struct ColumnLayout {
+    pub offset_start: u64
+    pub offset_end: u64
+    pub hex_start: u64
+    pub hex_end: u64
+    pub ascii_start: u64
+    pub ascii_end: u64
+    pub total_chars: u64
+    pub group_split: bool
+    pub ascii_frame: bool
+}
+
+/// Compute the required offset hex width (at least `min_width`, always even, `8` for <= 4 GiB).
+pub fn effective_offset_width(total_len: u64, min_width: u64) -> u64 {
+    let base = if min_width == 0u64 { 8u64 } else { min_width }
+    let max_off = if total_len == 0u64 { 0u64 } else { total_len - 1u64 }
+    let need_raw = if max_off == 0u64 { 1u64 } else { (67u64 - max_off.leading_zeros()) / 4u64 }
+    let need = if (need_raw & 1u64) != 0u64 { need_raw + 1u64 } else { need_raw }
+    if need > base { need } else { base }
+}
+
+/// Compute exact character-column boundaries for offset, grouped hex, and ASCII panes.
+pub fn compute_column_layout(total_len: u64, opts: FormatOptions) -> ColumnLayout {
+    let off_w = effective_offset_width(total_len, opts.offset_width)
+    let offset_start = 0u64
+    let offset_end = off_w
+    let hex_start = offset_end + 2u64
+    // 16 bytes -> 16*2 + 15 single spaces = 47, plus 1 extra separator space when grouped = 48.
+    let hex_w = if opts.group_split { 48u64 } else { 47u64 }
+    let hex_end = hex_start + hex_w
+    let ascii_start = hex_end + 2u64 + (if opts.ascii_frame { 1u64 } else { 0u64 })
+    let ascii_end = ascii_start + BYTES_PER_ROW
+    let total_chars = ascii_end + (if opts.ascii_frame { 1u64 } else { 0u64 })
+    ColumnLayout {
+        offset_start,
+        offset_end,
+        hex_start,
+        hex_end,
+        ascii_start,
+        ascii_end,
+        total_chars,
+        group_split: opts.group_split,
+        ascii_frame: opts.ascii_frame,
+    }
+}
+
+/// Map a 0-based monospace character column inside a row to its offset/hex/ASCII target.
+pub fn hit_test_char_col(layout: ColumnLayout, char_col: u64) -> HitTarget {
+    if char_col >= layout.offset_start && char_col < layout.offset_end {
+        return .Offset
+    }
+    if char_col >= layout.hex_start && char_col < layout.hex_end {
+        let rel = char_col - layout.hex_start
+        // Bytes 0..7 occupy rel 0..22 (3 chars each: hi, lo, space).
+        // When group_split is true, rel 23 is the extra group gap space.
+        // Bytes 8..15 start at rel 25 (grouped) or rel 24 (ungrouped).
+        let second_start = if layout.group_split { 25u64 } else { 24u64 }
+        if rel < 24u64 {
+            let col = rel / 3u64
+            let rem = rel % 3u64
+            if col < 8u64 && rem < 2u64 {
+                return .HexByte { col, nibble: if rem == 0u64 { .High } else { .Low } }
+            }
+            return .None
+        }
+        if rel >= second_start {
+            let r2 = rel - second_start
+            let col = 8u64 + (r2 / 3u64)
+            let rem = r2 % 3u64
+            if col < BYTES_PER_ROW && rem < 2u64 {
+                return .HexByte { col, nibble: if rem == 0u64 { .High } else { .Low } }
+            }
+        }
+        return .None
+    }
+    if char_col >= layout.ascii_start && char_col < layout.ascii_end {
+        return .AsciiByte { col: char_col - layout.ascii_start }
+    }
+    .None
+}
+
+/// Pure owned state for the Hex / Binary Editor view and edit history.
+///
+/// Decoupled from the underlying byte storage so read-only viewers can pass any borrowed `[u8]`
+/// slice with zero copies, while editors pass `mut std.bytes.Bytes` (or use `HexBuffer`).
+@derive(Eq, Show)
+pub struct HexViewState {
+    pub cursor: u64 = 0u64
+    pub nibble: Nibble = .High
+    pub pane: FocusPane = .Hex
+    pub selection_anchor: Option<u64> = .None
+    pub viewport: Viewport = Viewport { scroll_row: 0u64, visible_rows: 32u64 }
+    pub endianness: Endianness = .Little
+    pub hex_case: HexCase = .Upper
+    pub offset_width: u64 = 8u64
+    pub group_split: bool = true
+    pub ascii_frame: bool = true
+    pub search_match: Option<ByteRange> = .None
+    pub max_undo: u64 = DEFAULT_MAX_UNDO
+    /// Sorted by `offset` ascending. Only stores bytes differing from the saved baseline.
+    priv dirty: Vec<DirtyEntry> = Vec.new()
+    priv undo_stack: Vec<EditOp> = Vec.new()
+    priv redo_stack: Vec<EditOp> = Vec.new()
+    priv next_group: u64 = 1u64
+    priv group_count: u64 = 0u64
+}
+
+/// Create a new default `HexViewState`.
+pub fn HexViewState.new() -> HexViewState {
+    HexViewState {}
+}
+
+/// Create a `HexViewState` configured for `visible_rows` viewport height.
+pub fn HexViewState.with_viewport(visible_rows: u64) -> HexViewState {
+    HexViewState { viewport: Viewport { scroll_row: 0u64, visible_rows } }
+}
+
+/// Formatting options derived from `s`.
+pub fn HexViewState.format_options(s: HexViewState) -> FormatOptions {
+    FormatOptions {
+        hex_case: s.hex_case,
+        offset_width: s.offset_width,
+        group_split: s.group_split,
+        ascii_frame: s.ascii_frame,
+    }
+}
+
+/// Current active selection range (normalized half-open `[start, end)`), or `.None`.
+pub fn HexViewState.selection_range(s: HexViewState, total_len: u64) -> Option<ByteRange> {
+    if total_len == 0u64 { return .None }
+    match s.selection_anchor {
+        .None => .None,
+        .Some(a_raw) => {
+            let max_off = total_len - 1u64
+            let a = if a_raw > max_off { max_off } else { a_raw }
+            let c = if s.cursor > max_off { max_off } else { s.cursor }
+            if a <= c {
+                .Some(ByteRange { start: a, end: c + 1u64 })
+            } else {
+                .Some(ByteRange { start: c, end: a + 1u64 })
+            }
+        }
+    }
+}
+
+/// Explicitly set a half-open selection range `[start, end)` clamped to `total_len`.
+pub fn HexViewState.set_selection(mut s: HexViewState, start: u64, end: u64, total_len: u64) {
+    if total_len == 0u64 || start >= end || start >= total_len {
+        s.selection_anchor = .None
+        return
+    }
+    let clamped_end = if end > total_len { total_len } else { end }
+    s.selection_anchor = .Some(start)
+    s.cursor = clamped_end - 1u64
+    s.nibble = .High
+    s.viewport.ensure_visible(s.cursor, total_len)
+}
+
+/// Clear any active selection.
+pub fn HexViewState.clear_selection(mut s: HexViewState) {
+    s.selection_anchor = .None
+}
+
+/// Toggle Data Inspector endianness between Little and Big.
+pub fn HexViewState.toggle_endianness(mut s: HexViewState) -> Endianness {
+    s.endianness = s.endianness.toggle()
+    s.endianness
+}
+
+/// Toggle focus between the Hex and ASCII panes.
+pub fn HexViewState.toggle_pane(mut s: HexViewState) -> FocusPane {
+    s.pane = match s.pane {
+        .Hex => .Ascii,
+        .Ascii => .Hex,
+    }
+    s.nibble = .High
+    s.pane
+}
+
+/// Clamp cursor to `[0, total_len - 1]` (or `0` when empty) and keep viewport in bounds.
+pub fn HexViewState.clamp(mut s: HexViewState, total_len: u64) {
+    if total_len == 0u64 {
+        s.cursor = 0u64
+        s.nibble = .High
+        s.selection_anchor = .None
+        s.viewport.scroll_row = 0u64
+        return
+    }
+    let max_off = total_len - 1u64
+    if s.cursor > max_off {
+        s.cursor = max_off
+        s.nibble = .High
+    }
+    s.viewport.clamp(total_len)
+}
+
+/// Move the cursor using a `NavAction`, optionally extending the selection, and scroll viewport.
+pub fn HexViewState.navigate(mut s: HexViewState, action: NavAction, total_len: u64, extend_selection: bool) -> u64 {
+    if total_len == 0u64 {
+        s.cursor = 0u64
+        s.nibble = .High
+        s.selection_anchor = .None
+        s.viewport.scroll_row = 0u64
+        return 0u64
+    }
+    let max_off = total_len - 1u64
+    let cur = if s.cursor > max_off { max_off } else { s.cursor }
+    if extend_selection {
+        if s.selection_anchor is .None {
+            s.selection_anchor = .Some(cur)
+        }
+    } else {
+        s.selection_anchor = .None
+    }
+
+    let vis = if s.viewport.visible_rows == 0u64 { 1u64 } else { s.viewport.visible_rows }
+    let page_bytes = vis.saturating_mul(BYTES_PER_ROW)
+    let row = row_of_offset(cur)
+    let row_start = row_base_offset(row)
+    let row_end_raw = row_start.saturating_add(BYTES_PER_ROW - 1u64)
+    let row_end = if row_end_raw > max_off { max_off } else { row_end_raw }
+
+    let next_cursor = cur
+    let next_nibble: Nibble = .High
+    match action {
+        .Left => {
+            next_cursor = if cur > 0u64 { cur - 1u64 } else { 0u64 }
+        }
+        .Right => {
+            next_cursor = if cur < max_off { cur + 1u64 } else { max_off }
+        }
+        .Up => {
+            next_cursor = if cur >= BYTES_PER_ROW { cur - BYTES_PER_ROW } else { cur }
+        }
+        .Down => {
+            let down = cur.saturating_add(BYTES_PER_ROW)
+            next_cursor = if down <= max_off { down } else { max_off }
+        }
+        .PageUp => {
+            next_cursor = if cur >= page_bytes { cur - page_bytes } else { col_of_offset(cur) }
+            if next_cursor > max_off { next_cursor = 0u64 }
+        }
+        .PageDown => {
+            let down = cur.saturating_add(page_bytes)
+            next_cursor = if down <= max_off { down } else { max_off }
+        }
+        .RowHome => {
+            next_cursor = row_start
+        }
+        .RowEnd => {
+            next_cursor = row_end
+        }
+        .DocStart => {
+            next_cursor = 0u64
+        }
+        .DocEnd => {
+            next_cursor = max_off
+        }
+        .NextNibble => {
+            if s.nibble is .High {
+                next_cursor = cur
+                next_nibble = .Low
+            } else if cur < max_off {
+                next_cursor = cur + 1u64
+                next_nibble = .High
+            } else {
+                next_cursor = max_off
+                next_nibble = .Low
+            }
+        }
+        .PrevNibble => {
+            if s.nibble is .Low {
+                next_cursor = cur
+                next_nibble = .High
+            } else if cur > 0u64 {
+                next_cursor = cur - 1u64
+                next_nibble = .Low
+            } else {
+                next_cursor = 0u64
+                next_nibble = .High
+            }
+        }
+        .GotoOffset(target) => {
+            next_cursor = if target > max_off { max_off } else { target }
+        }
+    }
+    s.cursor = next_cursor
+    s.nibble = next_nibble
+    s.viewport.ensure_visible(next_cursor, total_len)
+    next_cursor
+}
+
+/// Binary search for `offset` in the sorted `dirty` vector. Returns `(found, index)`.
+priv fn dirty_search(dirty: Vec<DirtyEntry>, offset: u64) -> (bool, u64) {
+    let lo = 0u64
+    let hi = dirty.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let entry = dirty[mid]
+        if entry.offset == offset {
+            return (true, mid)
+        }
+        if entry.offset < offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (false, lo)
+}
+
+/// Update the sparse dirty-byte tracker after setting `offset` from `old_byte` to `new_byte`.
+priv fn record_dirty(mut dirty: Vec<DirtyEntry>, offset: u64, old_byte: u8, new_byte: u8) {
+    let (found, idx) = dirty_search(dirty, offset)
+    if found {
+        if dirty[idx].original == new_byte {
+            // Reverted back to saved baseline: remove dirty mark.
+            try { let _ = dirty.remove(idx)? } catch { std.NotFound { .. } => {} }
+        }
+    } else if old_byte != new_byte {
+        try { dirty.insert(idx, DirtyEntry { offset, original: old_byte })? } catch { std.NotFound { .. } => {} }
+    }
+}
+
+/// Number of bytes currently modified relative to the saved baseline.
+pub fn HexViewState.dirty_count(s: HexViewState) -> u64 {
+    s.dirty.len()
+}
+
+/// True iff at least one byte differs from the saved baseline.
+pub fn HexViewState.is_dirty(s: HexViewState) -> bool {
+    !s.dirty.is_empty()
+}
+
+/// True iff the byte at `offset` differs from the saved baseline.
+pub fn HexViewState.is_byte_dirty(s: HexViewState, offset: u64) -> bool {
+    let (found, _) = dirty_search(s.dirty, offset)
+    found
+}
+
+/// Clear all dirty marks (call after saving the buffer to disk).
+pub fn HexViewState.mark_saved(mut s: HexViewState) {
+    s.dirty.clear()
+}
+
+/// Compute the `u16` dirty-byte bitmask for `row_index` in O(log D + k).
+pub fn HexViewState.row_dirty_mask(s: HexViewState, row_index: u64) -> u16 {
+    if s.dirty.is_empty() { return 0u16 }
+    let base = row_base_offset(row_index)
+    let end = base.saturating_add(BYTES_PER_ROW)
+    let (_, idx) = dirty_search(s.dirty, base)
+    let mask = 0u16
+    let n = s.dirty.len()
+    while idx < n {
+        let off = s.dirty[idx].offset
+        if off >= end { break }
+        let bit = (off - base).to_u16()
+        mask = mask | (1u16 << bit)
+        idx += 1u64
+    }
+    mask
+}
+
+/// Compute the `u16` bitmask for the intersection of `range` with `row_index`.
+pub fn range_row_mask(range: Option<ByteRange>, row_index: u64) -> u16 {
+    match range {
+        .None => 0u16,
+        .Some(r) => {
+            if r.is_empty() { return 0u16 }
+            let base = row_base_offset(row_index)
+            let end = base.saturating_add(BYTES_PER_ROW)
+            if r.end <= base || r.start >= end { return 0u16 }
+            let lo = if r.start > base { r.start - base } else { 0u64 }
+            let hi = if r.end < end { r.end - base } else { BYTES_PER_ROW }
+            let mask = 0u16
+            for col in lo..hi {
+                mask = mask | (1u16 << col.to_u16())
+            }
+            mask
+        }
+    }
+}
+
+/// True iff undo has at least one recorded edit group.
+pub fn HexViewState.can_undo(s: HexViewState) -> bool {
+    !s.undo_stack.is_empty()
+}
+
+/// True iff redo has at least one undone edit group.
+pub fn HexViewState.can_redo(s: HexViewState) -> bool {
+    !s.redo_stack.is_empty()
+}
+
+/// Number of atomic edit operations currently on the undo stack.
+pub fn HexViewState.undo_len(s: HexViewState) -> u64 {
+    s.undo_stack.len()
+}
+
+/// Number of atomic edit operations currently on the redo stack.
+pub fn HexViewState.redo_len(s: HexViewState) -> u64 {
+    s.redo_stack.len()
+}
+
+/// Number of logical undo groups currently on the undo stack.
+pub fn HexViewState.undo_group_count(s: HexViewState) -> u64 {
+    s.group_count
+}
+
+/// Drop the oldest undo group when `group_count` exceeds `max_undo`.
+priv fn trim_undo(mut s: HexViewState) {
+    let limit = if s.max_undo == 0u64 { 1u64 } else { s.max_undo }
+    while s.group_count > limit && !s.undo_stack.is_empty() {
+        let drop_group = s.undo_stack[0u64].group
+        let drop_end = 0u64
+        let n = s.undo_stack.len()
+        while drop_end < n && s.undo_stack[drop_end].group == drop_group {
+            drop_end += 1u64
+        }
+        let keep: Vec<EditOp> = Vec.with_capacity(n - drop_end)
+        for i in drop_end..n {
+            keep.push(s.undo_stack[i])
+        }
+        s.undo_stack = keep
+        s.group_count -= 1u64
+    }
+}
+
+/// Allocate a fresh undo group id and clear the redo stack.
+priv fn begin_edit_group(mut s: HexViewState) -> u64 {
+    s.redo_stack.clear()
+    let g = s.next_group
+    s.next_group = s.next_group.saturating_add(1u64)
+    if s.next_group == 0u64 { s.next_group = 1u64 }
+    s.group_count = s.group_count.saturating_add(1u64)
+    g
+}
+
+/// Write a single byte at `offset` as part of `group`.
+priv fn apply_byte_in_group(
+    mut s: HexViewState,
+    mut buf: std.bytes.Bytes,
+    group: u64,
+    offset: u64,
+    new_byte: u8,
+    prev_cursor: u64,
+    prev_nibble: Nibble,
+    next_cursor: u64,
+    next_nibble: Nibble
+) {
+    let old_byte = buf.byte(offset)
+    buf.set(offset, new_byte)
+    record_dirty(mut s.dirty, offset, old_byte, new_byte)
+    s.undo_stack.push(EditOp {
+        group,
+        offset,
+        old_byte,
+        new_byte,
+        prev_cursor,
+        prev_nibble,
+        next_cursor,
+        next_nibble,
+    })
+}
+
+/// Replace the byte at the current cursor with `new_byte`, record undo history, and advance.
+/// Returns `true` when the buffer was non-empty and the edit succeeded.
+pub fn HexViewState.write_byte(mut s: HexViewState, mut buf: std.bytes.Bytes, new_byte: u8) -> bool {
+    let len = buf.len()
+    if len == 0u64 { return false }
+    let max_off = len - 1u64
+    let off = if s.cursor > max_off { max_off } else { s.cursor }
+    let prev_nibble = s.nibble
+    let next_cursor = if off < max_off { off + 1u64 } else { max_off }
+    let g = begin_edit_group(mut s)
+    apply_byte_in_group(mut s, mut buf, g, off, new_byte, off, prev_nibble, next_cursor, .High)
+    trim_undo(mut s)
+    s.cursor = next_cursor
+    s.nibble = .High
+    s.selection_anchor = .None
+    s.viewport.ensure_visible(s.cursor, len)
+    true
+}
+
+/// Replace the byte at the current cursor with ASCII byte `b` (convenience alias for `write_byte`).
+pub fn HexViewState.write_ascii_byte(mut s: HexViewState, mut buf: std.bytes.Bytes, b: u8) -> bool {
+    s.write_byte(mut buf, b)
+}
+
+/// Edit the active high or low nibble at the cursor with `nibble_val` (`0..=15`).
+///
+/// - On `.High`: updates bits `7..4` and advances to `.Low` at the same offset.
+/// - On `.Low`: updates bits `3..0` and advances to `.High` at `offset + 1` (clamped at EOF).
+/// Returns `false` if `buf` is empty or `nibble_val > 15`.
+pub fn HexViewState.write_hex_nibble(mut s: HexViewState, mut buf: std.bytes.Bytes, nibble_val: u8) -> bool {
+    let len = buf.len()
+    if len == 0u64 || nibble_val > 15u8 { return false }
+    let max_off = len - 1u64
+    let off = if s.cursor > max_off { max_off } else { s.cursor }
+    let old = buf.byte(off)
+    let new_byte = 0u8
+    let next_cursor = off
+    let next_nibble: Nibble = .High
+    if s.nibble is .High {
+        new_byte = (old & 0x0Fu8) | (nibble_val << 4u8)
+        next_cursor = off
+        next_nibble = .Low
+    } else {
+        new_byte = (old & 0xF0u8) | nibble_val
+        next_cursor = if off < max_off { off + 1u64 } else { max_off }
+        next_nibble = .High
+    }
+    let g = begin_edit_group(mut s)
+    apply_byte_in_group(mut s, mut buf, g, off, new_byte, off, s.nibble, next_cursor, next_nibble)
+    trim_undo(mut s)
+    s.cursor = next_cursor
+    s.nibble = next_nibble
+    s.selection_anchor = .None
+    s.viewport.ensure_visible(s.cursor, len)
+    true
+}
+
+/// Parse an ASCII hex character (`'0'..'9'`, `'a'..'f'`, `'A'..'F'`) to its nibble value `0..=15`.
+pub fn hex_nibble_value(ch: u8) -> Option<u8> {
+    if ch >= 48u8 && ch <= 57u8 {
+        .Some(ch - 48u8)
+    } else if ch >= 65u8 && ch <= 70u8 {
+        .Some(ch - 55u8)
+    } else if ch >= 97u8 && ch <= 102u8 {
+        .Some(ch - 87u8)
+    } else {
+        .None
+    }
+}
+
+/// Feed a hex digit ASCII byte (`'0'..'9'`, `'a'..'f'`, `'A'..'F'`) into the active nibble editor.
+pub fn HexViewState.type_hex_char(mut s: HexViewState, mut buf: std.bytes.Bytes, ch: u8) -> bool {
+    match hex_nibble_value(ch) {
+        .Some(v) => s.write_hex_nibble(mut buf, v),
+        .None => false,
+    }
+}
+
+/// Overwrite bytes starting at `offset` (clamped to `buf.len()`) as a single undo group.
+/// Returns the number of bytes actually written.
+pub fn HexViewState.write_bytes(mut s: HexViewState, mut buf: std.bytes.Bytes, offset: u64, data: [u8]) -> u64 {
+    let len = buf.len()
+    if len == 0u64 || offset >= len || data.is_empty() { return 0u64 }
+    let avail = len - offset
+    let count = if data.len() < avail { data.len() } else { avail }
+    let max_off = len - 1u64
+    let end_cursor_raw = offset.saturating_add(count)
+    let next_cursor = if end_cursor_raw > max_off { max_off } else { end_cursor_raw }
+    let g = begin_edit_group(mut s)
+    let prev_cursor = s.cursor
+    let prev_nibble = s.nibble
+    for i in 0..count {
+        let at = offset + i
+        apply_byte_in_group(
+            mut s,
+            mut buf,
+            g,
+            at,
+            data[i],
+            if i == 0u64 { prev_cursor } else { at },
+            if i == 0u64 { prev_nibble } else { .High },
+            next_cursor,
+            .High
+        )
+    }
+    trim_undo(mut s)
+    s.cursor = next_cursor
+    s.nibble = .High
+    s.selection_anchor = .None
+    s.viewport.ensure_visible(s.cursor, len)
+    count
+}
+
+/// Fill the active selection range (or the single byte at cursor) with `fill_byte` as one undo group.
+/// Returns the number of bytes written.
+pub fn HexViewState.fill_selection(mut s: HexViewState, mut buf: std.bytes.Bytes, fill_byte: u8) -> u64 {
+    let len = buf.len()
+    if len == 0u64 { return 0u64 }
+    let range = match s.selection_range(len) {
+        .Some(r) => r,
+        .None => {
+            let off = if s.cursor >= len { len - 1u64 } else { s.cursor }
+            ByteRange { start: off, end: off + 1u64 }
+        }
+    }
+    let count = range.len()
+    if count == 0u64 { return 0u64 }
+    let prev_cursor = s.cursor
+    let prev_nibble = s.nibble
+    let g = begin_edit_group(mut s)
+    for i in 0..count {
+        let at = range.start + i
+        apply_byte_in_group(
+            mut s,
+            mut buf,
+            g,
+            at,
+            fill_byte,
+            if i == 0u64 { prev_cursor } else { at },
+            if i == 0u64 { prev_nibble } else { .High },
+            range.start,
+            .High
+        )
+    }
+    trim_undo(mut s)
+    s.cursor = range.start
+    s.nibble = .High
+    s.viewport.ensure_visible(s.cursor, len)
+    count
+}
+
+/// Undo the most recent edit group. Returns `true` if any bytes were reverted.
+pub fn HexViewState.undo(mut s: HexViewState, mut buf: std.bytes.Bytes) -> bool {
+    if s.undo_stack.is_empty() { return false }
+    let target_group = s.undo_stack[s.undo_stack.len() - 1u64].group
+    let restored_cursor = s.cursor
+    let restored_nibble = s.nibble
+    while !s.undo_stack.is_empty() {
+        let top_idx = s.undo_stack.len() - 1u64
+        if s.undo_stack[top_idx].group != target_group { break }
+        let op = try { s.undo_stack.pop()? } catch { std.NotFound { .. } => break }
+        if op.offset < buf.len() {
+            let cur_byte = buf.byte(op.offset)
+            buf.set(op.offset, op.old_byte)
+            record_dirty(mut s.dirty, op.offset, cur_byte, op.old_byte)
+        }
+        restored_cursor = op.prev_cursor
+        restored_nibble = op.prev_nibble
+        s.redo_stack.push(op)
+    }
+    if s.group_count > 0u64 { s.group_count -= 1u64 }
+    let len = buf.len()
+    if len == 0u64 {
+        s.cursor = 0u64
+        s.nibble = .High
+    } else {
+        s.cursor = if restored_cursor >= len { len - 1u64 } else { restored_cursor }
+        s.nibble = restored_nibble
+        s.viewport.ensure_visible(s.cursor, len)
+    }
+    true
+}
+
+/// Redo the most recently undone edit group. Returns `true` if any bytes were reapplied.
+pub fn HexViewState.redo(mut s: HexViewState, mut buf: std.bytes.Bytes) -> bool {
+    if s.redo_stack.is_empty() { return false }
+    let target_group = s.redo_stack[s.redo_stack.len() - 1u64].group
+    let restored_cursor = s.cursor
+    let restored_nibble = s.nibble
+    while !s.redo_stack.is_empty() {
+        let top_idx = s.redo_stack.len() - 1u64
+        if s.redo_stack[top_idx].group != target_group { break }
+        let op = try { s.redo_stack.pop()? } catch { std.NotFound { .. } => break }
+        if op.offset < buf.len() {
+            let cur_byte = buf.byte(op.offset)
+            buf.set(op.offset, op.new_byte)
+            record_dirty(mut s.dirty, op.offset, cur_byte, op.new_byte)
+        }
+        restored_cursor = op.next_cursor
+        restored_nibble = op.next_nibble
+        s.undo_stack.push(op)
+    }
+    s.group_count = s.group_count.saturating_add(1u64)
+    let len = buf.len()
+    if len == 0u64 {
+        s.cursor = 0u64
+        s.nibble = .High
+    } else {
+        s.cursor = if restored_cursor >= len { len - 1u64 } else { restored_cursor }
+        s.nibble = restored_nibble
+        s.viewport.ensure_visible(s.cursor, len)
+    }
+    true
+}
+
+/// Convenience container owning both the raw byte buffer and its `HexViewState`.
+@derive(Eq, Show)
+pub struct HexBuffer {
+    pub data: std.bytes.Bytes
+    pub state: HexViewState
+}
+
+pub fn HexBuffer.from_bytes(move data: std.bytes.Bytes) -> HexBuffer {
+    HexBuffer { data: move data, state: HexViewState.new() }
+}
+
+pub fn HexBuffer.from_slice(src: [u8]) -> HexBuffer {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    HexBuffer { data: move b, state: HexViewState.new() }
+}
+
+pub fn HexBuffer.len(h: HexBuffer) -> u64 {
+    h.data.len()
+}
+
+pub fn HexBuffer.is_empty(h: HexBuffer) -> bool {
+    h.data.is_empty()
+}
+
+pub fn HexBuffer.view(h: HexBuffer) -> [u8] {
+    h.data.view_of()
+}
+
+// ============================================================================
+// Virtualized Row Formatting
+// ============================================================================
+
+/// Push a single byte as two hex ASCII digits in the requested case.
+priv fn push_hex_byte(mut b: std.text.Builder, byte: u8, case: std.enc.Case) {
+    let hi = std.enc.hex_digit_in((byte >> 4u8).to_u64(), case)
+    let lo = std.enc.hex_digit_in((byte & 0x0Fu8).to_u64(), case)
+    if hi < 128u8 { b.push_byte(hi) }
+    if lo < 128u8 { b.push_byte(lo) }
+}
+
+/// Format a byte offset as a zero-padded hex string (e.g. `"00000000"`).
+pub fn format_offset(offset: u64, width: u64, hex_case: HexCase) -> str {
+    let w = if width == 0u64 { 8u64 } else { width }
+    let b = std.text.Builder.with_capacity(w)
+    b.push_hex(offset, w, hex_case.to_std())
+    b.finish()
+}
+
+/// Convert a raw byte to its printable ASCII character (`0x20..=0x7E`), or `'.'` otherwise.
+@inline
+pub fn printable_ascii_byte(byte: u8) -> u8 {
+    if byte >= 0x20u8 && byte <= 0x7Eu8 { byte } else { 46u8 }
+}
+
+/// Format a single 16-byte row directly from `bytes` without copying the whole buffer.
+///
+/// Only touches at most 16 bytes inside `bytes[base .. min(base + 16, bytes.len())]`.
+pub fn format_row(
+    bytes: [u8],
+    row_index: u64,
+    opts: FormatOptions,
+    dirty_mask: u16,
+    selection_mask: u16,
+    match_mask: u16,
+    cursor_col: i32
+) -> FormattedRow {
+    let total_len = bytes.len()
+    let base = row_base_offset(row_index)
+    let row_len = if base >= total_len {
+        0u64
+    } else {
+        let rem = total_len - base
+        if rem > BYTES_PER_ROW { BYTES_PER_ROW } else { rem }
+    }
+    let off_w = effective_offset_width(total_len, opts.offset_width)
+    let scase = opts.hex_case.to_std()
+
+    let off_b = std.text.Builder.with_capacity(off_w)
+    off_b.push_hex(base, off_w, scase)
+    let offset_text = off_b.finish()
+
+    let hex_cap = if opts.group_split { 48u64 } else { 47u64 }
+    let hex_b = std.text.Builder.with_capacity(hex_cap)
+    let asc_b = std.text.Builder.with_capacity(BYTES_PER_ROW)
+    for col in 0..BYTES_PER_ROW {
+        if col > 0u64 {
+            hex_b.push_byte(32u8)
+            if opts.group_split && col == GROUP_SPLIT {
+                hex_b.push_byte(32u8)
+            }
+        }
+        if col < row_len {
+            let v = bytes[base + col]
+            push_hex_byte(mut hex_b, v, scase)
+            asc_b.push_byte(printable_ascii_byte(v))
+        } else {
+            hex_b.push_str("  ")
+            asc_b.push_byte(32u8)
+        }
+    }
+    let hex_text = hex_b.finish()
+    let ascii_text = asc_b.finish()
+
+    let line_cap = off_w + 2u64 + hex_cap + 2u64 + BYTES_PER_ROW + (if opts.ascii_frame { 2u64 } else { 0u64 })
+    let line_b = std.text.Builder.with_capacity(line_cap)
+    line_b.push_str(offset_text)
+    line_b.push_str("  ")
+    line_b.push_str(hex_text)
+    line_b.push_str("  ")
+    if opts.ascii_frame { line_b.push_byte(124u8) }
+    line_b.push_str(ascii_text)
+    if opts.ascii_frame { line_b.push_byte(124u8) }
+    let line_text = line_b.finish()
+
+    FormattedRow {
+        row_index,
+        base_offset: base,
+        len: row_len,
+        offset_text,
+        hex_text,
+        ascii_text,
+        line_text,
+        dirty_mask,
+        selection_mask,
+        match_mask,
+        cursor_col,
+    }
+}
+
+/// Format only the visible viewport rows using `state` for dirty, selection, search-match, and
+/// cursor highlight flags.
+///
+/// Cost is strictly `O(viewport.visible_rows)` regardless of total buffer size.
+pub fn format_visible_rows(bytes: [u8], state: HexViewState) -> Vec<FormattedRow> {
+    let total_len = bytes.len()
+    let (first, end) = state.viewport.visible_row_range(total_len)
+    if end <= first {
+        return Vec.new()
+    }
+    let opts = state.format_options()
+    let sel = state.selection_range(total_len)
+    let out: Vec<FormattedRow> = Vec.with_capacity(end - first)
+    let cursor_row = row_of_offset(state.cursor)
+    let cursor_c = col_of_offset(state.cursor).to_i32()
+    for r in first..end {
+        let d_mask = state.row_dirty_mask(r)
+        let s_mask = range_row_mask(sel, r)
+        let m_mask = range_row_mask(state.search_match, r)
+        let c_col = if r == cursor_row { cursor_c } else { -1i32 }
+        out.push(format_row(bytes, r, opts, d_mask, s_mask, m_mask, c_col))
+    }
+    out
+}
+
+/// Append the formatted text line for a single row into a reusable `std.text.Builder`.
+pub fn format_row_into(mut out: std.text.Builder, bytes: [u8], row_index: u64, opts: FormatOptions) {
+    let total_len = bytes.len()
+    let base = row_base_offset(row_index)
+    let row_len = if base >= total_len {
+        0u64
+    } else {
+        let rem = total_len - base
+        if rem > BYTES_PER_ROW { BYTES_PER_ROW } else { rem }
+    }
+    let off_w = effective_offset_width(total_len, opts.offset_width)
+    let scase = opts.hex_case.to_std()
+    out.push_hex(base, off_w, scase)
+    out.push_str("  ")
+    for col in 0..BYTES_PER_ROW {
+        if col > 0u64 {
+            out.push_byte(32u8)
+            if opts.group_split && col == GROUP_SPLIT {
+                out.push_byte(32u8)
+            }
+        }
+        if col < row_len {
+            push_hex_byte(mut out, bytes[base + col], scase)
+        } else {
+            out.push_str("  ")
+        }
+    }
+    out.push_str("  ")
+    if opts.ascii_frame { out.push_byte(124u8) }
+    for col in 0..BYTES_PER_ROW {
+        if col < row_len {
+            out.push_byte(printable_ascii_byte(bytes[base + col]))
+        } else {
+            out.push_byte(32u8)
+        }
+    }
+    if opts.ascii_frame { out.push_byte(124u8) }
+}
+
+// ============================================================================
+// Data Inspector
+// ============================================================================
+
+/// Decoded Data Inspector snapshot at a given byte offset and endianness.
+@derive(Eq, Show)
+pub struct InspectorValue {
+    pub offset: u64
+    pub remaining: u64
+    pub endianness: Endianness
+    pub u8_val: Option<u8>
+    pub i8_val: Option<i8>
+    pub u16_val: Option<u16>
+    pub i16_val: Option<i16>
+    pub u32_val: Option<u32>
+    pub i32_val: Option<i32>
+    pub u64_val: Option<u64>
+    pub i64_val: Option<i64>
+    pub f32_val: Option<f32>
+    pub f64_val: Option<f64>
+    pub utf8_scalar: Option<u32>
+    pub utf8_len: u64
+    pub utf8_text: str
+    pub binary_bits: str
+}
+
+/// Label/value row for displaying the Data Inspector in a side panel.
+@derive(Eq, Show)
+pub struct InspectorField {
+    pub label: str
+    pub value: str
+}
+
+/// Format an 8-bit unsigned byte as an exact 8-character binary string (e.g. `"01000001"`).
+pub fn format_binary_u8(b: u8) -> str {
+    let out = std.text.Builder.with_capacity(8u64)
+    for i in 0..8u64 {
+        let shift = (7u64 - i).to_u8()
+        let bit = (b >> shift) & 1u8
+        out.push_byte(if bit == 1u8 { 49u8 } else { 48u8 })
+    }
+    out.finish()
+}
+
+/// Strictly decode one UTF-8 scalar starting at `bytes[offset]`.
+///
+/// Rejects truncated sequences, stray continuation bytes, overlong encodings, UTF-16 surrogates
+/// (`U+D800..=U+DFFF`), and values above `U+10FFFF`. Returns `(code_point, byte_len)`.
+pub fn decode_utf8_at(bytes: [u8], offset: u64) -> Option<(u32, u64)> {
+    let n = bytes.len()
+    if offset >= n { return .None }
+    let b0 = bytes[offset]
+    if b0 < 0x80u8 {
+        return .Some((b0.to_u32(), 1u64))
+    }
+    let rem = n - offset
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if rem < 2u64 { return .None }
+        let b1 = bytes[offset + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 { return .None }
+        let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+        return .Some((cp, 2u64))
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if rem < 3u64 { return .None }
+        let b1 = bytes[offset + 1u64]
+        let b2 = bytes[offset + 2u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return .None }
+        let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((b1 & 0x3Fu8).to_u32() << 6u32)
+            | (b2 & 0x3Fu8).to_u32()
+        if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return .None }
+        return .Some((cp, 3u64))
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if rem < 4u64 { return .None }
+        let b1 = bytes[offset + 1u64]
+        let b2 = bytes[offset + 2u64]
+        let b3 = bytes[offset + 3u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            return .None
+        }
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b1 & 0x3Fu8).to_u32() << 12u32)
+            | ((b2 & 0x3Fu8).to_u32() << 6u32)
+            | (b3 & 0x3Fu8).to_u32()
+        if cp < 0x10000u32 || cp > 0x10FFFFu32 { return .None }
+        return .Some((cp, 4u64))
+    }
+    .None
+}
+
+/// Decode all Data Inspector values starting at `bytes[offset]` using `endianness`.
+pub fn inspect_at(bytes: [u8], offset: u64, endianness: Endianness) -> InspectorValue {
+    let n = bytes.len()
+    let rem = if offset >= n { 0u64 } else { n - offset }
+    let u8_val: Option<u8> = if rem >= 1u64 { .Some(bytes[offset]) } else { .None }
+    let i8_val: Option<i8> = if rem >= 1u64 { .Some(bytes[offset].to_i8()) } else { .None }
+    let binary_bits = if rem >= 1u64 { format_binary_u8(bytes[offset]) } else { "" }
+
+    let u16_val: Option<u16> = if rem >= 2u64 {
+        .Some(if endianness is .Little {
+            std.bytes.load_u16_le(bytes, offset)
+        } else {
+            std.bytes.load_u16_be(bytes, offset)
+        })
+    } else {
+        .None
+    }
+    let i16_val: Option<i16> = match u16_val {
+        .Some(v) => .Some(v.to_i16()),
+        .None => .None,
+    }
+
+    let u32_val: Option<u32> = if rem >= 4u64 {
+        .Some(if endianness is .Little {
+            std.bytes.load_u32_le(bytes, offset)
+        } else {
+            std.bytes.load_u32_be(bytes, offset)
+        })
+    } else {
+        .None
+    }
+    let i32_val: Option<i32> = match u32_val {
+        .Some(v) => .Some(v.to_i32()),
+        .None => .None,
+    }
+    let f32_val: Option<f32> = match u32_val {
+        .Some(v) => .Some(std.f32.from_bits(v)),
+        .None => .None,
+    }
+
+    let u64_val: Option<u64> = if rem >= 8u64 {
+        .Some(if endianness is .Little {
+            std.bytes.load_u64_le(bytes, offset)
+        } else {
+            std.bytes.load_u64_be(bytes, offset)
+        })
+    } else {
+        .None
+    }
+    let i64_val: Option<i64> = match u64_val {
+        .Some(v) => .Some(v.to_i64()),
+        .None => .None,
+    }
+    let f64_val: Option<f64> = match u64_val {
+        .Some(v) => .Some(std.f64.from_bits(v)),
+        .None => .None,
+    }
+
+    let utf8_scalar: Option<u32> = .None
+    let utf8_len = 0u64
+    let utf8_text = ""
+    match decode_utf8_at(bytes, offset) {
+        .Some((cp, ulen)) => {
+            utf8_scalar = .Some(cp)
+            utf8_len = ulen
+            let b = std.text.Builder.with_capacity(ulen)
+            let _ = b.push_scalar(cp)
+            utf8_text = b.finish()
+        }
+        .None => {}
+    }
+
+    InspectorValue {
+        offset,
+        remaining: rem,
+        endianness,
+        u8_val,
+        i8_val,
+        u16_val,
+        i16_val,
+        u32_val,
+        i32_val,
+        u64_val,
+        i64_val,
+        f32_val,
+        f64_val,
+        utf8_scalar,
+        utf8_len,
+        utf8_text,
+        binary_bits,
+    }
+}
+
+priv fn fmt_u64_dec(v: u64) -> str {
+    let b = std.text.Builder.with_capacity(20u64)
+    b.push_u64(v)
+    b.finish()
+}
+
+priv fn fmt_i64_dec(v: i64) -> str {
+    let b = std.text.Builder.with_capacity(21u64)
+    b.push_i64(v)
+    b.finish()
+}
+
+/// Format an `f32` value cleanly for the Data Inspector (handling NaN and infinities).
+pub fn format_f32_value(v: f32) -> str {
+    let bits = v.to_bits()
+    let mag = bits & 0x7FFF_FFFFu32
+    if mag > 0x7F80_0000u32 { return "NaN" }
+    if mag == 0x7F80_0000u32 {
+        return if (bits & 0x8000_0000u32) != 0u32 { "-Infinity" } else { "+Infinity" }
+    }
+    let s = ""
+    std.text.push_f32_shortest(mut s, v)
+    s
+}
+
+/// Format an `f64` value cleanly for the Data Inspector (handling NaN and infinities).
+pub fn format_f64_value(v: f64) -> str {
+    let bits = v.to_bits()
+    let mag = bits & 0x7FFF_FFFF_FFFF_FFFFu64
+    if mag > 0x7FF0_0000_0000_0000u64 { return "NaN" }
+    if mag == 0x7FF0_0000_0000_0000u64 {
+        return if (bits & 0x8000_0000_0000_0000u64) != 0u64 { "-Infinity" } else { "+Infinity" }
+    }
+    let s = ""
+    std.text.push_f64_shortest(mut s, v)
+    s
+}
+
+/// Render an `InspectorValue` into display rows for a Data Inspector UI pane.
+pub fn format_inspector_fields(info: InspectorValue) -> Vec<InspectorField> {
+    let out: Vec<InspectorField> = Vec.with_capacity(12u64)
+    out.push(InspectorField {
+        label: "Binary (8b)",
+        value: if info.binary_bits.is_empty() { "-" } else { info.binary_bits.clone() },
+    })
+    out.push(InspectorField {
+        label: "uint8",
+        value: match info.u8_val { .Some(v) => fmt_u64_dec(v.to_u64()), .None => "-" },
+    })
+    out.push(InspectorField {
+        label: "int8",
+        value: match info.i8_val { .Some(v) => fmt_i64_dec(v.to_i64()), .None => "-" },
+    })
+    out.push(InspectorField {
+        label: "uint16",
+        value: match info.u16_val { .Some(v) => fmt_u64_dec(v.to_u64()), .None => "-" },
+    })
+    out.push(InspectorField {
+        label: "int16",
+        value: match info.i16_val { .Some(v) => fmt_i64_dec(v.to_i64()), .None => "-" },
+    })
+    out.push(InspectorField {
+        label: "uint32",
+        value: match info.u32_val { .Some(v) => fmt_u64_dec(v.to_u64()), .None => "-" },
+    })
+    out.push(InspectorField {
+        label: "int32",
+        value: match info.i32_val { .Some(v) => fmt_i64_dec(v.to_i64()), .None => "-" },
+    })
+    out.push(InspectorField {
+        label: "uint64",
+        value: match info.u64_val { .Some(v) => fmt_u64_dec(v), .None => "-" },
+    })
+    out.push(InspectorField {
+        label: "int64",
+        value: match info.i64_val { .Some(v) => fmt_i64_dec(v), .None => "-" },
+    })
+    out.push(InspectorField {
+        label: "float32",
+        value: match info.f32_val { .Some(v) => format_f32_value(v), .None => "-" },
+    })
+    out.push(InspectorField {
+        label: "float64",
+        value: match info.f64_val { .Some(v) => format_f64_value(v), .None => "-" },
+    })
+    let utf8_disp = match info.utf8_scalar {
+        .None => "Invalid",
+        .Some(cp) => {
+            let b = std.text.Builder.with_capacity(16u64)
+            b.push_str("U+")
+            b.push_hex(cp.to_u64(), 4u64, std.enc.Case.Upper)
+            if cp >= 0x20u32 && cp != 0x7Fu32 {
+                b.push_str(" '")
+                b.push_str(info.utf8_text)
+                b.push_byte(39u8)
+            }
+            b.finish()
+        }
+    }
+    out.push(InspectorField { label: "UTF-8", value: utf8_disp })
+    out
+}
+
+// ============================================================================
+// Search & Goto Parsing
+// ============================================================================
+
+/// Parse a user-entered hex byte pattern (e.g. `"4D 5A"`, `"dead_beef"`, `"0x00 0xFF"`).
+///
+/// Ignores spaces, tabs, newlines, commas, and underscores, and strips optional `"0x"`/`"0X"`
+/// prefixes before byte pairs. Returns `.None` for empty input, invalid characters, or an odd
+/// number of hex digits.
+pub fn parse_hex_pattern(query: str) -> Option<Vec<u8>> {
+    let qlen = query.len()
+    let digits: Vec<u8> = Vec.new()
+    let just_stripped = false
+    let i = 0u64
+    while i < qlen {
+        let ch = query.byte(i)
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 || ch == 95u8 || ch == 44u8 {
+            just_stripped = false
+            i += 1u64
+            continue
+        }
+        if ch == 48u8 && i + 1u64 < qlen {
+            let nxt = query.byte(i + 1u64)
+            if nxt == 120u8 || nxt == 88u8 {
+                let prev_sep = if i == 0u64 {
+                    true
+                } else {
+                    let p = query.byte(i - 1u64)
+                    p == 32u8 || p == 9u8 || p == 10u8 || p == 13u8 || p == 95u8 || p == 44u8
+                }
+                if !just_stripped && (prev_sep || (digits.len() & 1u64) == 0u64) {
+                    just_stripped = true
+                    i += 2u64
+                    continue
+                }
+            }
+        }
+        just_stripped = false
+        match hex_nibble_value(ch) {
+            .Some(v) => digits.push(v),
+            .None => return .None,
+        }
+        i += 1u64
+    }
+    let dn = digits.len()
+    if dn == 0u64 || (dn & 1u64) != 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(dn / 2u64)
+    let j = 0u64
+    while j < dn {
+        out.push((digits[j] << 4u8) | digits[j + 1u64])
+        j += 2u64
+    }
+    .Some(out)
+}
+
+/// Parse a goto-offset expression (decimal like `"1024"`, or hex like `"0x400"`, `"$400"`, `"400h"`).
+pub fn parse_goto_offset(raw: str) -> Option<u64> {
+    let n = raw.len()
+    let start = 0u64
+    let end = n
+    while start < end && (raw.byte(start) == 32u8 || raw.byte(start) == 9u8) { start += 1u64 }
+    while end > start && (raw.byte(end - 1u64) == 32u8 || raw.byte(end - 1u64) == 9u8) { end -= 1u64 }
+    if start >= end { return .None }
+
+    let is_hex = false
+    if raw.byte(start) == 36u8 {
+        is_hex = true
+        start += 1u64
+    } else if end - start >= 2u64 && raw.byte(start) == 48u8 && (raw.byte(start + 1u64) == 120u8 || raw.byte(start + 1u64) == 88u8) {
+        is_hex = true
+        start += 2u64
+    } else if raw.byte(end - 1u64) == 104u8 || raw.byte(end - 1u64) == 72u8 {
+        is_hex = true
+        end -= 1u64
+    }
+    if start >= end { return .None }
+
+    let acc = 0u64
+    let saw_digit = false
+    let i = start
+    while i < end {
+        let ch = raw.byte(i)
+        if ch == 95u8 {
+            i += 1u64
+            continue
+        }
+        if is_hex {
+            match hex_nibble_value(ch) {
+                .Some(v) => {
+                    if acc > 0x0FFF_FFFF_FFFF_FFFFu64 { return .None }
+                    acc = (acc << 4u64) | v.to_u64()
+                    saw_digit = true
+                }
+                .None => return .None,
+            }
+        } else {
+            if ch < 48u8 || ch > 57u8 { return .None }
+            let d = (ch - 48u8).to_u64()
+            if acc > 1844674407370955161u64 { return .None }
+            let next = acc * 10u64
+            if next > 0xFFFF_FFFF_FFFF_FFFFu64 - d { return .None }
+            acc = next + d
+            saw_digit = true
+        }
+        i += 1u64
+    }
+    if saw_digit { .Some(acc) } else { .None }
+}
+
+/// Find the next occurrence of `needle` in `bytes` starting at or after `from`.
+///
+/// Uses Blood's SIMD-accelerated `std.bytes.find`. When `wrap` is `true` and no match exists at
+/// or after `from`, wraps around to search from offset `0`.
+pub fn find_next(bytes: [u8], from: u64, needle: [u8], wrap: bool) -> Option<u64> {
+    let n = bytes.len()
+    let m = needle.len()
+    if m == 0u64 || m > n { return .None }
+    let start = if from > n { n } else { from }
+    if start <= n - m {
+        let hit = std.bytes.find(bytes, start, n, needle)
+        if hit < n { return .Some(hit) }
+    }
+    if wrap && start > 0u64 {
+        let wrap_end_raw = start.saturating_add(m - 1u64)
+        let wrap_end = if wrap_end_raw > n { n } else { wrap_end_raw }
+        let hit2 = std.bytes.find(bytes, 0u64, wrap_end, needle)
+        if hit2 < wrap_end { return .Some(hit2) }
+    }
+    .None
+}
+
+/// Find the last match of `needle` starting inside `[lo, max_start]`, using SIMD `std.bytes.find`.
+priv fn find_last_in_window(bytes: [u8], lo: u64, max_start: u64, needle: [u8]) -> Option<u64> {
+    let n = bytes.len()
+    let m = needle.len()
+    if m == 0u64 || lo > max_start || lo > n - m { return .None }
+    let win_end_raw = max_start.saturating_add(m)
+    let win_end = if win_end_raw > n { n } else { win_end_raw }
+    let last: Option<u64> = .None
+    let cur = lo
+    while cur <= max_start && cur <= win_end - m {
+        let hit = std.bytes.find(bytes, cur, win_end, needle)
+        if hit >= win_end || hit > max_start { break }
+        last = .Some(hit)
+        cur = hit + 1u64
+    }
+    last
+}
+
+/// Find the last occurrence of `needle` whose start offset is strictly inside `[0, max_start]`.
+priv fn find_prev_up_to(bytes: [u8], max_start: u64, needle: [u8]) -> Option<u64> {
+    let n = bytes.len()
+    let m = needle.len()
+    if m == 0u64 || m > n { return .None }
+    let max_possible = n - m
+    let hi_start = if max_start > max_possible { max_possible } else { max_start }
+    loop {
+        let lo = if hi_start >= BACK_SEARCH_CHUNK { hi_start - BACK_SEARCH_CHUNK } else { 0u64 }
+        match find_last_in_window(bytes, lo, hi_start, needle) {
+            .Some(pos) => return .Some(pos),
+            .None => {
+                if lo == 0u64 { return .None }
+                hi_start = lo - 1u64
+            }
+        }
+    }
+    .None
+}
+
+/// Find the previous occurrence of `needle` starting at or before `before`.
+///
+/// Uses chunked backward windows backed by SIMD `std.bytes.find`. When `wrap` is `true` and no
+/// match exists at or before `before`, wraps around to the last match in `bytes`.
+pub fn find_prev(bytes: [u8], before: u64, needle: [u8], wrap: bool) -> Option<u64> {
+    let n = bytes.len()
+    let m = needle.len()
+    if m == 0u64 || m > n { return .None }
+    let max_possible = n - m
+    let start_hi = if before > max_possible { max_possible } else { before }
+    match find_prev_up_to(bytes, start_hi, needle) {
+        .Some(pos) => .Some(pos),
+        .None => {
+            if wrap && start_hi < max_possible {
+                find_prev_up_to(bytes, max_possible, needle)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Search forward for an exact ASCII/UTF-8 byte sequence.
+pub fn find_ascii_next(bytes: [u8], from: u64, query: str, wrap: bool) -> Option<u64> {
+    let needle = std.bytes.of_str(query)
+    find_next(bytes, from, needle, wrap)
+}
+
+/// Search backward for an exact ASCII/UTF-8 byte sequence.
+pub fn find_ascii_prev(bytes: [u8], before: u64, query: str, wrap: bool) -> Option<u64> {
+    let needle = std.bytes.of_str(query)
+    find_prev(bytes, before, needle, wrap)
+}
+
+/// Collect up to `limit` non-overlapping match offsets of `needle` in `bytes`.
+pub fn find_all_offsets(bytes: [u8], needle: [u8], limit: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let n = bytes.len()
+    let m = needle.len()
+    if m == 0u64 || m > n || limit == 0u64 { return out }
+    let cur = 0u64
+    while cur <= n - m && out.len() < limit {
+        let hit = std.bytes.find(bytes, cur, n, needle)
+        if hit >= n { break }
+        out.push(hit)
+        cur = hit + m
+    }
+    out
+}
+
+/// Search forward from `state.cursor + 1`, updating `state.search_match`, cursor, and viewport.
+pub fn HexViewState.search_next(mut s: HexViewState, bytes: [u8], needle: [u8], wrap: bool) -> Option<u64> {
+    let n = bytes.len()
+    if n == 0u64 || needle.is_empty() {
+        s.search_match = .None
+        return .None
+    }
+    let from = if s.cursor < n { s.cursor + 1u64 } else { n }
+    match find_next(bytes, from, needle, wrap) {
+        .Some(pos) => {
+            s.search_match = .Some(ByteRange { start: pos, end: pos + needle.len() })
+            s.cursor = pos
+            s.nibble = .High
+            s.viewport.ensure_visible(pos, n)
+            .Some(pos)
+        }
+        .None => {
+            s.search_match = .None
+            .None
+        }
+    }
+}
+
+/// Search backward from `state.cursor - 1`, updating `state.search_match`, cursor, and viewport.
+pub fn HexViewState.search_prev(mut s: HexViewState, bytes: [u8], needle: [u8], wrap: bool) -> Option<u64> {
+    let n = bytes.len()
+    if n == 0u64 || needle.is_empty() {
+        s.search_match = .None
+        return .None
+    }
+    let hit: Option<u64> = if s.cursor > 0u64 {
+        find_prev(bytes, s.cursor - 1u64, needle, wrap)
+    } else if wrap {
+        find_prev(bytes, n, needle, false)
+    } else {
+        .None
+    }
+    match hit {
+        .Some(pos) => {
+            s.search_match = .Some(ByteRange { start: pos, end: pos + needle.len() })
+            s.cursor = pos
+            s.nibble = .High
+            s.viewport.ensure_visible(pos, n)
+            .Some(pos)
+        }
+        .None => {
+            s.search_match = .None
+            .None
+        }
+    }
+}
+
+/// Clear the active search-match highlight.
+pub fn HexViewState.clear_search(mut s: HexViewState) {
+    s.search_match = .None
+}
+
+/// Format a compact status-bar summary for the hex editor.
+pub fn status_summary(s: HexViewState, total_len: u64) -> str {
+    let b = std.text.Builder.with_capacity(64u64)
+    b.push_str("Offset 0x")
+    b.push_hex(s.cursor, effective_offset_width(total_len, s.offset_width), s.hex_case.to_std())
+    b.push_str(" (")
+    b.push_u64(s.cursor)
+    b.push_str(") | ")
+    b.push_str(s.endianness.label())
+    b.push_str(" | ")
+    match s.pane {
+        .Hex => {
+            b.push_str(if s.nibble is .High { "HEX:HI" } else { "HEX:LO" })
+        }
+        .Ascii => {
+            b.push_str("ASCII")
+        }
+    }
+    let dc = s.dirty_count()
+    if dc > 0u64 {
+        b.push_str(" | ")
+        b.push_u64(dc)
+        b.push_str(" dirty")
+    }
+    match s.selection_range(total_len) {
+        .Some(r) => {
+            b.push_str(" | Sel ")
+            b.push_u64(r.len())
+            b.push_str("B")
+        }
+        .None => {}
+    }
+    b.finish()
+}
+
+test "hexview: search_next/search_prev clear stale match on empty inputs and parse_hex_pattern enforces 0x boundaries" {
+    let hay = b"ABCDEF"
+    let s = HexViewState.with_viewport(2u64)
+    assert s.search_next(hay, b"CD", true) == .Some(2u64)
+    assert s.search_match is .Some(_)
+
+    // Empty needle clears search_match in search_next.
+    assert s.search_next(hay, b"", true) is .None
+    assert s.search_match is .None
+
+    // Re-seed match, then empty bytes clears search_match in search_prev.
+    assert s.search_next(hay, b"CD", true) == .Some(2u64)
+    assert s.search_match is .Some(_)
+    assert s.search_prev(b"", b"CD", true) is .None
+    assert s.search_match is .None
+
+    // Re-seed match, then empty needle clears search_match in search_prev.
+    assert s.search_next(hay, b"CD", true) == .Some(2u64)
+    assert s.search_match is .Some(_)
+    assert s.search_prev(hay, b"", true) is .None
+    assert s.search_match is .None
+
+    // 0x/0X boundary validation in parse_hex_pattern.
+    assert parse_hex_pattern("10xF") is .None
+    assert parse_hex_pattern("A0XB") is .None
+    assert parse_hex_pattern("0x0x12") is .None
+    assert parse_hex_pattern("0x00 0XFF") == .Some([0x00u8, 0xFFu8])
+    assert parse_hex_pattern("0xDE0xAD") == .Some([0xDEu8, 0xADu8])
+}

@@ -1,17 +1,402 @@
 // extensions/emmet/src/{defaultCompletionProvider,abbreviationActions}.ts
 namespace aorta.app
 
+/// Map a language id to an Emmet syntax mode ("html", "css", "jsx", or "").
+pub fn emmet_mode_for_lang(lang: str) -> str {
+    let low = std.text.ascii_lower_str(lang)
+    let norm = match low {
+        "javascriptreact" => "jsx"
+        "typescriptreact" => "tsx"
+        _ => low
+    }
+    if aorta.emmet.language_for(norm.clone(), "") is .Some(resolved) {
+        if !aorta.emmet.supported_mode(resolved.language.clone()) { return "" }
+        return match resolved.language {
+            "css" | "scss" | "sass" | "less" | "styl" | "stylus" => "css"
+            "jsx" | "tsx" => "jsx"
+            "html" | "xml" | "xsl" | "svg" | "haml" | "jade" | "slim" => "html"
+            _ => ""
+        }
+    }
+    ""
+}
+
+fn emmet_base_mode(b: Buffer) -> str {
+    if b.manual_language {
+        return emmet_mode_for_lang(b.lang.clone())
+    }
+    let from_name = aorta.emmet.syntax(b.name)
+    if !from_name.is_empty() { return from_name }
+    emmet_mode_for_lang(b.lang.clone())
+}
+
+fn emmet_is_tag_name_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+}
+
+fn emmet_is_html_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn emmet_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn emmet_starts_ci(s: str, at: u64, lit_lower: str) -> bool {
+    let m = lit_lower.len()
+    if at + m > s.len() { return false }
+    for k in 0..m {
+        let b = s.byte(at + k)
+        let lo = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lo != lit_lower.byte(k) { return false }
+    }
+    true
+}
+
+/// True when `rel` on `line` sits inside an HTML inline `style="..."` or `style='...'` attribute
+/// within an active `<tag ...>` (ignoring HTML comments and stray quotes outside `<...>`).
+fn emmet_inline_style_attr(line: str, rel: u64) -> bool {
+    if rel == 0u64 || rel > line.len() { return false }
+    let i = 0u64
+    let in_comment = false
+    let in_tag = false
+    let quote: u8 = 0u8
+    let in_style = false
+    while i < rel {
+        let ch = line.byte(i)
+        if in_comment {
+            if ch == 45u8 && i + 2u64 < rel && line.byte(i + 1u64) == 45u8 && line.byte(i + 2u64) == 62u8 {
+                in_comment = false
+                i += 3u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if in_tag {
+            if quote == 0u8 {
+                if ch == 62u8 {
+                    in_tag = false
+                    in_style = false
+                } else if ch == 60u8 {
+                    if emmet_starts_ci(line, i, "<!--") {
+                        in_tag = false
+                        in_style = false
+                        in_comment = true
+                        i += 4u64
+                        continue
+                    }
+                    in_tag = i + 1u64 < rel && emmet_is_html_letter(line.byte(i + 1u64))
+                    in_style = false
+                } else if ch == 34u8 || ch == 39u8 {
+                    quote = ch
+                    // Check if this quoted value belongs to a `style=` attribute.
+                    let j = i
+                    while j > 0u64 && (line.byte(j - 1u64) == 32u8 || line.byte(j - 1u64) == 9u8) { j -= 1u64 }
+                    if j > 0u64 && line.byte(j - 1u64) == 61u8 {
+                        let eq = j - 1u64
+                        while eq > 0u64 && (line.byte(eq - 1u64) == 32u8 || line.byte(eq - 1u64) == 9u8) { eq -= 1u64 }
+                        let end = eq
+                        while eq > 0u64 && emmet_is_tag_name_byte(line.byte(eq - 1u64)) { eq -= 1u64 }
+                        let boundary_ok = eq == 0u64 || emmet_is_space(line.byte(eq - 1u64)) || line.byte(eq - 1u64) == 47u8 || line.byte(eq - 1u64) == 60u8
+                        in_style = boundary_ok && (end - eq) == 5u64 && emmet_starts_ci(line, eq, "style")
+                    } else {
+                        in_style = false
+                    }
+                }
+            } else if ch == quote {
+                quote = 0u8
+                in_style = false
+            }
+            i += 1u64
+            continue
+        }
+        // Outside tags and comments: ignore stray quotes, only enter comments or `<tag`.
+        if ch == 60u8 {
+            if emmet_starts_ci(line, i, "<!--") {
+                in_comment = true
+                i += 4u64
+                continue
+            }
+            if i + 1u64 < rel && emmet_is_html_letter(line.byte(i + 1u64)) {
+                in_tag = true
+                quote = 0u8
+                in_style = false
+            }
+        }
+        i += 1u64
+    }
+    !in_comment && in_tag && quote != 0u8 && in_style
+}
+
+/// Advance past an HTML opening tag `<tag ...>` starting at `k` (right after tag name).
+/// Returns `(closed, next_index)`: `closed` is true when `>` was found before `<` or EOF,
+/// and `next_index` is one past `>` (when closed), the `<` index (when unclosed), or `n`.
+fn emmet_scan_open_tag_end(prefix: str, k0: u64) -> (bool, u64) {
+    let n = prefix.len()
+    let k = k0
+    let quote: u8 = 0u8
+    while k < n {
+        let ch = prefix.byte(k)
+        if quote != 0u8 {
+            if ch == quote { quote = 0u8 }
+        } else {
+            if ch == 62u8 { return (true, k + 1u64) }
+            if ch == 60u8 { return (false, k) }
+            if ch == 34u8 || ch == 39u8 { quote = ch }
+        }
+        k += 1u64
+    }
+    (false, n)
+}
+
+/// Resolve the active Emmet context mode at `(base + rel)`, switching HTML buffers into
+/// "css" inside `<style>` blocks or inline `style="..."` attributes and disabling Emmet
+/// inside `<script>` blocks and HTML comments. Uses a bounded backward slice (max 16 KiB).
+fn emmet_context_mode(b: Buffer, line: str, rel: u64, base: u64) -> str {
+    let mode = emmet_base_mode(b)
+    if mode != "html" { return mode }
+    let pos = base + rel
+    let cap = 16384u64
+    let end = if pos <= b.len() { pos } else { b.len() }
+    let start = if end > cap { end - cap } else { 0u64 }
+    // Snap `start` forward to a UTF-8 scalar boundary so `b.slice` never sees a mid-scalar offset.
+    while start < end && (b.byte(start) & 0xC0u8) == 0x80u8 {
+        start += 1u64
+    }
+    if end > start {
+        let prefix = b.slice(start, end)
+        let n = prefix.len()
+        // 0 = html, 1 = html comment, 2 = style body, 3 = script body
+        let ctx: u8 = 0u8
+        let js_quote: u8 = 0u8
+        let js_line_comment = false
+        let js_block_comment = false
+        let i = 0u64
+        while i < n {
+            let ch = prefix.byte(i)
+            if ctx == 1u8 {
+                if ch == 45u8 && i + 2u64 < n && prefix.byte(i + 1u64) == 45u8 && prefix.byte(i + 2u64) == 62u8 {
+                    ctx = 0u8
+                    i += 3u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+            if ctx == 2u8 {
+                if js_block_comment {
+                    if ch == 42u8 && i + 1u64 < n && prefix.byte(i + 1u64) == 47u8 {
+                        js_block_comment = false
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    continue
+                }
+                if js_quote != 0u8 {
+                    if ch == 92u8 && i + 1u64 < n { i += 2u64; continue }
+                    if ch == js_quote || ch == 10u8 || ch == 13u8 { js_quote = 0u8 }
+                    i += 1u64
+                    continue
+                }
+                if ch == 47u8 && i + 1u64 < n && prefix.byte(i + 1u64) == 42u8 {
+                    js_block_comment = true
+                    i += 2u64
+                    continue
+                }
+                if ch == 34u8 || ch == 39u8 {
+                    js_quote = ch
+                    i += 1u64
+                    continue
+                }
+                if ch == 60u8 && i + 7u64 <= n && emmet_starts_ci(prefix, i, "</style") {
+                    let after = i + 7u64
+                    if after == n || !emmet_is_tag_name_byte(prefix.byte(after)) {
+                        let (closed, nxt) = emmet_scan_open_tag_end(prefix, after)
+                        if closed {
+                            ctx = 0u8
+                            i = nxt
+                            continue
+                        }
+                    }
+                }
+                i += 1u64
+                continue
+            }
+            if ctx == 3u8 {
+                if js_line_comment {
+                    if ch == 10u8 || ch == 13u8 { js_line_comment = false }
+                    i += 1u64
+                    continue
+                }
+                if js_block_comment {
+                    if ch == 42u8 && i + 1u64 < n && prefix.byte(i + 1u64) == 47u8 {
+                        js_block_comment = false
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    continue
+                }
+                if js_quote != 0u8 {
+                    if ch == 92u8 && i + 1u64 < n { i += 2u64; continue }
+                    if ch == js_quote || (js_quote != 96u8 && (ch == 10u8 || ch == 13u8)) {
+                        js_quote = 0u8
+                    }
+                    i += 1u64
+                    continue
+                }
+                if ch == 47u8 && i + 1u64 < n {
+                    let nxt = prefix.byte(i + 1u64)
+                    if nxt == 47u8 { js_line_comment = true; i += 2u64; continue }
+                    if nxt == 42u8 { js_block_comment = true; i += 2u64; continue }
+                }
+                if ch == 34u8 || ch == 39u8 || ch == 96u8 {
+                    js_quote = ch
+                    i += 1u64
+                    continue
+                }
+                if ch == 60u8 && i + 8u64 <= n && emmet_starts_ci(prefix, i, "</script") {
+                    let after = i + 8u64
+                    if after == n || !emmet_is_tag_name_byte(prefix.byte(after)) {
+                        let (closed, nxt) = emmet_scan_open_tag_end(prefix, after)
+                        if closed {
+                            ctx = 0u8
+                            i = nxt
+                            continue
+                        }
+                    }
+                }
+                i += 1u64
+                continue
+            }
+            // ctx == 0 (HTML)
+            if ch == 60u8 {
+                if emmet_starts_ci(prefix, i, "<!--") {
+                    ctx = 1u8
+                    i += 4u64
+                    continue
+                }
+                let closing = i + 1u64 < n && prefix.byte(i + 1u64) == 47u8
+                let name_start = if closing { i + 2u64 } else { i + 1u64 }
+                let name_end = name_start
+                while name_end < n && emmet_is_tag_name_byte(prefix.byte(name_end)) { name_end += 1u64 }
+                if !closing && name_end > name_start {
+                    let tag = std.text.ascii_lower_str(prefix[name_start..name_end].clone())
+                    if tag == "style" {
+                        let (closed, nxt) = emmet_scan_open_tag_end(prefix, name_end)
+                        if closed {
+                            ctx = 2u8
+                            js_quote = 0u8
+                            js_line_comment = false
+                            js_block_comment = false
+                        }
+                        i = nxt
+                        continue
+                    }
+                    if tag == "script" {
+                        let (closed, nxt) = emmet_scan_open_tag_end(prefix, name_end)
+                        if closed {
+                            ctx = 3u8
+                            js_quote = 0u8
+                            js_line_comment = false
+                            js_block_comment = false
+                        }
+                        i = nxt
+                        continue
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if ctx == 1u8 { return "" }
+        if ctx == 2u8 { return "css" }
+        if ctx == 3u8 { return "" }
+    }
+    if emmet_inline_style_attr(line, rel) { return "css" }
+    mode
+}
+
+/// Format an Emmet snippet expansion for autocomplete preview: strip tabstop syntax to
+/// default values using the snippet parser and cap height/length for large repeaters
+/// without materializing an uncapped full string copy.
+pub fn emmet_preview_text(body: str) -> str {
+    let ast = aorta.snippet.parse(body, true, false)
+    let max_lines = 12u64
+    let max_bytes = 512u64
+    let out = std.text.with_capacity(max_bytes + 4u64)
+    let lines = 1u64
+    let truncated = false
+    for id in ast.walk_ids() {
+        let n = ast.nodes[id]
+        let chunk: view str = match n.kind {
+            .Text => n.text
+            .Choice => if n.options.is_empty() { continue } else { n.options[0] }
+            _ => continue
+        }
+        let rem = if out.len() < max_bytes { max_bytes - out.len() } else { 0u64 }
+        let cut = chunk.len()
+        let hit = false
+        for i in 0..chunk.len() {
+            if i >= rem {
+                cut = i
+                // Snap backward to a UTF-8 scalar boundary so we never split a multi-byte scalar.
+                while cut > 0u64 && (chunk.byte(cut) & 0xC0u8) == 0x80u8 {
+                    cut -= 1u64
+                }
+                hit = true
+                break
+            }
+            if chunk.byte(i) == 10u8 {
+                if lines >= max_lines {
+                    cut = i
+                    hit = true
+                    break
+                }
+                lines += 1u64
+            }
+        }
+        if hit {
+            if cut > 0u64 { out.push(chunk[0u64..cut]) }
+            truncated = true
+            break
+        }
+        out.push(chunk)
+    }
+    if truncated { out.push("\n...") }
+    out
+}
+
+/// Strip `pad` from the start of every line after the first so snippet insertion's
+/// `adjust_whitespace` indents multiline Emmet expansions exactly once.
+fn emmet_strip_baked_indent(body: str, line: str, start: u64) -> str {
+    let lead = 0u64
+    while lead < start && (line.byte(lead) == 32u8 || line.byte(lead) == 9u8) { lead += 1u64 }
+    if lead == 0u64 || !body.contains("\n") { return body.clone() }
+    let pad = line[0u64..lead].clone()
+    let lines = body.split("\n")
+    for i in 1..lines.len() {
+        if lines[i].starts_with(pad.clone()) {
+            lines[i] = lines[i][pad.len()..lines[i].len()].clone()
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
 fn App.emmet_item(s: App, line: str, rel: u64, base: u64) -> Option<aorta.suggest.SourceItem> {
-    if !s.has_file() || s.snippet.is_open() { return .None }
+    if !s.has_file() || s.snippet.is_open() || s.snip.choice_open { return .None }
     let b = s.bufs[s.active]
     if b.caret != b.anchor || b.multi is .Some(_) { return .None }
-    let mode = aorta.emmet.syntax(b.name)
-    if aorta.emmet.extract(line,rel,mode) is .Some(ex) {
+    let mode = emmet_context_mode(b, line.clone(), rel, base)
+    if mode.is_empty() { return .None }
+    if aorta.emmet.extract(line, rel, mode) is .Some(ex) {
+        let body = emmet_strip_baked_indent(ex.body.clone(), line, ex.start)
         return .Some(aorta.suggest.SourceItem {
-            label: ex.label.clone(), insert_text: ex.body.clone()
-            detail: "Emmet Abbreviation", documentation: aorta.complete.expand(ex.body.clone()).text.clone()
+            label: ex.label.clone(), insert_text: body.clone()
+            detail: "Emmet Abbreviation", documentation: emmet_preview_text(body)
             kind: aorta.suggest.KIND_SNIPPET, provider: 3u64
-            edit_lo: base+ex.start, edit_hi: base+rel
+            edit_lo: base + ex.start, edit_hi: base + rel
             is_snippet: true, sort_text: ex.label.clone(), filter_text: ex.label.clone()
         })
     }
@@ -19,10 +404,11 @@ fn App.emmet_item(s: App, line: str, rel: u64, base: u64) -> Option<aorta.sugges
 }
 
 fn App.emmet_tab(mut s: App) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if aorta.emmet.syntax(s.bufs[s.active].name).is_empty() { return false }
-    let (line,rel,base) = s.suggest_line()
-    if s.emmet_item(line,rel,base) is .Some(it) {
-        return s.suggest_commit_snippet(it.edit_lo,it.edit_hi,it.insert_text,"")
+    if !s.has_file() { return false }
+    if emmet_base_mode(s.bufs[s.active]).is_empty() { return false }
+    let (line, rel, base) = s.suggest_line()
+    if s.emmet_item(line, rel, base) is .Some(it) {
+        return s.suggest_commit_snippet(it.edit_lo, it.edit_hi, it.insert_text, "")
     }
     false
 }
@@ -62,6 +448,7 @@ pub fn Buffer.emmet_command(mut b: Buffer, id: str) -> bool {
         "editor.emmet.action.evaluateMathExpression" | "emmet.evaluateMathExpression" => {
             if aorta.emmet.eval_math_text(text, b.anchor, b.caret) is .Some(r) {
                 b.typing = false
+                b.undo_merge = false
                 let _ = b.become_text(r.0, r.1, r.2)
             }
             true
@@ -102,28 +489,74 @@ priv fn Buffer.emmet_increment(mut b: Buffer, delta: f64) {
     let text = b.full_text()
     if aorta.emmet.increment_text(text, b.anchor, b.caret, delta) is .Some(r) {
         b.typing = false
+        b.undo_merge = false
         let _ = b.become_text(r.0, r.1, r.1)
     }
+}
+
+priv fn emmet_shift_offsets(anchor: u64, caret: u64, old: str, next: str) -> (u64, u64) {
+    let min_len = if old.len() < next.len() { old.len() } else { next.len() }
+    let head = 0u64
+    while head < min_len && old.byte(head) == next.byte(head) { head += 1u64 }
+    let tail = 0u64
+    while tail < min_len - head && old.byte(old.len() - 1u64 - tail) == next.byte(next.len() - 1u64 - tail) { tail += 1u64 }
+    let old_mid_end = old.len() - tail
+    let next_mid_end = next.len() - tail
+    let next_mid = next_mid_end - head
+    let new_anchor = if anchor <= head {
+        anchor
+    } else if anchor >= old_mid_end {
+        anchor + next_mid_end - old_mid_end
+    } else {
+        let rel = anchor - head
+        if rel <= next_mid { head + rel } else { next_mid_end }
+    }
+    let new_caret = if caret <= head {
+        caret
+    } else if caret >= old_mid_end {
+        caret + next_mid_end - old_mid_end
+    } else {
+        let rel = caret - head
+        if rel <= next_mid { head + rel } else { next_mid_end }
+    }
+    (new_anchor, new_caret)
 }
 
 priv fn Buffer.emmet_reflect(mut b: Buffer) {
     let text = b.full_text()
     if aorta.emmet.reflect_css_value(text, b.caret) is .Some(next) {
+        let (new_anchor, new_caret) = emmet_shift_offsets(b.anchor, b.caret, text, next)
         b.typing = false
-        let _ = b.become_text(next, b.anchor, b.caret)
+        b.undo_merge = false
+        if b.replace_difference(0u64, text, next) {
+            b.anchor = b.boundary(new_anchor, .Before)
+            b.caret = b.boundary(new_caret, .Before)
+            b.goal = b.col_of(b.caret)
+        }
     }
 }
 
 /// Wrap the selected text, or the current row's content, in an Emmet abbreviation.
 pub fn Buffer.emmet_wrap(mut b: Buffer, abbr: str) -> bool {
-    let text = b.full_text()
+    if abbr.is_empty() { return false }
     let (lo, hi) = b.sel()
     if lo != hi {
-        let indent_end = lo
-        while indent_end > 0 && text.byte(indent_end - 1u64) != 10 { indent_end -= 1u64 }
-        let base = text[indent_end..lo].clone()
-        if aorta.emmet.wrap_content(abbr, b.slice(lo, hi), base) is .Some(next) {
+        let (rs, re) = b.row_span(b.row_of(lo))
+        let row_line = b.slice(rs, re)
+        let lead = 0u64
+        while lead < row_line.len() && (row_line.byte(lead) == 32u8 || row_line.byte(lead) == 9u8) { lead += 1u64 }
+        let base = row_line[0u64..lead].clone()
+        if aorta.emmet.wrap_content(abbr, b.slice(lo, hi), base.clone()) is .Some(wrapped) {
+            // Strip only the indentation prefix already present in `[rs, lo)` before `lo`.
+            let before_len = if lo > rs { lo - rs } else { 0u64 }
+            let strip_len = if before_len >= base.len() { base.len() } else { before_len }
+            let next = if strip_len > 0u64 && wrapped.starts_with(row_line[0u64..strip_len].clone()) {
+                wrapped[strip_len..wrapped.len()].clone()
+            } else {
+                wrapped
+            }
             b.typing = false
+            b.undo_merge = false
             let _ = b.replace(lo, hi, next)
             return true
         }
@@ -131,14 +564,15 @@ pub fn Buffer.emmet_wrap(mut b: Buffer, abbr: str) -> bool {
     }
     let row = b.row_of(b.caret)
     let (rs, re) = b.row_span(row)
-    let line = text[rs..re].clone()
+    let line = b.slice(rs, re)
     let lead = 0u64
-    while lead < line.len() && (line.byte(lead) == 32 || line.byte(lead) == 9) { lead += 1u64 }
+    while lead < line.len() && (line.byte(lead) == 32u8 || line.byte(lead) == 9u8) { lead += 1u64 }
     if lead >= line.len() { return false }
     let base = line[0..lead].clone()
     let content = line[lead..line.len()].clone()
     if aorta.emmet.wrap_content(abbr, content, base) is .Some(next) {
         b.typing = false
+        b.undo_merge = false
         let _ = b.replace(rs, re, next)
         return true
     }
@@ -188,5 +622,234 @@ test "Emmet math, increment, reflect and wrap command integration" {
         w.bufs[0].caret = 2
         assert w.bufs[0].emmet_wrap("div")
         assert w.bufs[0].full_text() == "\t<div>\n\t\t<li class=\"item1\">img</li>\n\t</div>"
+    }
+}
+
+test "Emmet HTML/CSS context detection supports manual language, embedded style and script guard" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        // Manual language override on an untitled buffer.
+        let m = App {}
+        m.new_file()
+        m.bufs[0].name = "untitled".clone()
+        m.bufs[0].manual_language = true
+        m.bufs[0].lang = "css".clone()
+        m.bufs[0].insert("p10")
+        assert m.suggest_key(.Tab, ui.Mods {})
+        assert m.bufs[0].full_text() == "padding: 10px;"
+
+        // Embedded <style> block inside .html expands as CSS.
+        let h = App {}
+        h.new_file()
+        h.bufs[0].name = "page.html".clone()
+        h.bufs[0].insert("<style>\n  m10")
+        let (line, rel, base) = h.suggest_line()
+        if h.emmet_item(line, rel, base) is .Some(it) {
+            assert it.detail == "Emmet Abbreviation"
+            assert it.documentation == "margin: 10px;"
+        } else {
+            assert false
+        }
+        assert h.suggest_key(.Tab, ui.Mods {})
+        assert h.bufs[0].full_text() == "<style>\n  margin: 10px;"
+
+        // Inline style="..." attribute inside .html expands as CSS.
+        let il = App {}
+        il.new_file()
+        il.bufs[0].name = "page.html".clone()
+        il.bufs[0].insert("<div style=\"p5")
+        let (iline, irel, ibase) = il.suggest_line()
+        if il.emmet_item(iline, irel, ibase) is .Some(iit) {
+            assert iit.documentation == "padding: 5px;"
+        } else {
+            assert false
+        }
+
+        // Inside <script>...</script> Emmet is suppressed.
+        let sc = App {}
+        sc.new_file()
+        sc.bufs[0].name = "page.html".clone()
+        sc.bufs[0].insert("<script>\n  div")
+        let (sline, srel, sbase) = sc.suggest_line()
+        assert sc.emmet_item(sline, srel, sbase) is .None
+        // After </script> HTML mode resumes.
+        sc.bufs[0].insert("\n</script>\ndiv")
+        let (aline, arel, abase) = sc.suggest_line()
+        assert sc.emmet_item(aline, arel, abase) is .Some(_)
+    }
+}
+
+test "Emmet autocomplete preview strips tabstops and truncates huge expansions" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.new_file()
+        s.bufs[0].name = "index.html".clone()
+        s.bufs[0].insert("ul>li.item*2")
+        let (line, rel, base) = s.suggest_line()
+        if s.emmet_item(line, rel, base) is .Some(it) {
+            assert it.label == "ul>li.item*2"
+            assert it.detail == "Emmet Abbreviation"
+            assert !it.documentation.contains("$")
+            assert it.documentation == "<ul>\n\t<li class=\"item\"></li>\n\t<li class=\"item\"></li>\n</ul>"
+        } else {
+            assert false
+        }
+
+        let big = App {}
+        big.new_file()
+        big.bufs[0].name = "index.html".clone()
+        big.bufs[0].insert("ul>li*30")
+        let (bline, brel, bbase) = big.suggest_line()
+        if big.emmet_item(bline, brel, bbase) is .Some(bit) {
+            assert bit.documentation.ends_with("\n...")
+            assert !bit.documentation.contains("$")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "Emmet expansion, reflect and wrap keep clean undo grouping and caret alignment" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.new_file()
+        s.bufs[0].name = "index.html".clone()
+        s.bufs[0].type_text("  ")
+        s.bufs[0].type_text("ul>li*2")
+        assert s.suggest_key(.Tab, ui.Mods {})
+        // Tabstop normalization aligns `"  \t"` to column 4 while keeping `</ul>` at column 2.
+        assert s.bufs[0].full_text() == "  <ul>\n    <li></li>\n    <li></li>\n  </ul>"
+        // One undo reverts the entire expansion back to the typed abbreviation.
+        s.bufs[0].step_history(false)
+        assert s.bufs[0].full_text() == "  ul>li*2"
+
+        // Reflect CSS value where a sibling property above changes byte length.
+        let r = App {}
+        r.new_file()
+        r.bufs[0].name = "a.css".clone()
+        r.bufs[0].insert(".a {\n\t-webkit-transform: rotate(5deg);\n\t-moz-transform: rotate(120deg);\n}")
+        let at = r.bufs[0].full_text().find("rotate(120deg)") ?? 0u64
+        r.bufs[0].anchor = at + 6u64
+        r.bufs[0].caret = at + 6u64
+        assert r.emmet_command("editor.emmet.action.reflectCSSValue")
+        let after = r.bufs[0].full_text()
+        assert after == ".a {\n\t-webkit-transform: rotate(120deg);\n\t-moz-transform: rotate(120deg);\n}"
+        let expected_at = after.find("-moz-transform: rotate(120deg)") ?? 0u64
+        assert r.bufs[0].caret == expected_at + 16u64 + 6u64
+        // Single undo restores the original property value.
+        r.bufs[0].step_history(false)
+        assert r.bufs[0].full_text() == ".a {\n\t-webkit-transform: rotate(5deg);\n\t-moz-transform: rotate(120deg);\n}"
+
+        // Wrap selection reverts in one undo.
+        let w = App {}
+        w.new_file()
+        w.bufs[0].name = "a.html".clone()
+        w.bufs[0].insert("  hello")
+        w.bufs[0].anchor = 2u64
+        w.bufs[0].caret = 7u64
+        assert w.bufs[0].emmet_wrap("span.badge")
+        assert w.bufs[0].full_text() == "  <span class=\"badge\">hello</span>"
+        w.bufs[0].step_history(false)
+        assert w.bufs[0].full_text() == "  hello"
+    }
+}
+
+test "Emmet context scanner handles >16KiB UTF-8 boundaries, comments, JS strings, unclosed style, stray quotes, preview UTF-8, and wrap indent" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        // 1. >16 KiB prefix where `pos - 16384` lands mid-scalar (multi-byte UTF-8).
+        let big = App {}
+        big.new_file()
+        big.bufs[0].name = "page.html".clone()
+        let filler = "<p>éééééééé</p>".repeat(1200u64) // >16 KiB of 2-byte UTF-8
+        big.bufs[0].insert(filler)
+        big.bufs[0].insert("<style>\n  m10")
+        let (bline, brel, bbase) = big.suggest_line()
+        if big.emmet_item(bline, brel, bbase) is .Some(bit) {
+            assert bit.documentation == "margin: 10px;"
+        } else {
+            assert false
+        }
+
+        // 2. HTML comments, JS strings/comments, unclosed <style, and stray quotes.
+        let c1 = App {}
+        c1.new_file()
+        c1.bufs[0].name = "page.html".clone()
+        c1.bufs[0].insert("<!-- <script> --><style><!-- comment --></style><div>\n  div")
+        let (c1l, c1r, c1b) = c1.suggest_line()
+        assert c1.emmet_item(c1l, c1r, c1b) is .Some(_)
+
+        // `<!-- <style> -->` does not leak CSS mode.
+        let c2 = App {}
+        c2.new_file()
+        c2.bufs[0].name = "page.html".clone()
+        c2.bufs[0].insert("<!-- <style> -->\n  div")
+        let (c2l, c2r, c2b) = c2.suggest_line()
+        if c2.emmet_item(c2l, c2r, c2b) is .Some(c2it) {
+            assert c2it.documentation == "<div></div>"
+        } else {
+            assert false
+        }
+
+        // `</script>` inside JS string or comment does not end <script>.
+        let js = App {}
+        js.new_file()
+        js.bufs[0].name = "page.html".clone()
+        js.bufs[0].insert("<script>\nconst a = \"</script>\";\n// </script>\n/* </script> */\ndiv")
+        let (jsl, jsr, jsb) = js.suggest_line()
+        assert js.emmet_item(jsl, jsr, jsb) is .None
+
+        // Unclosed `<style` before `<div>` stops `>` scan at `<` and stays HTML.
+        let us = App {}
+        us.new_file()
+        us.bufs[0].name = "page.html".clone()
+        us.bufs[0].insert("<style\n<div>\n  div")
+        let (usl, usr, usb) = us.suggest_line()
+        if us.emmet_item(usl, usr, usb) is .Some(usit) {
+            assert usit.documentation == "<div></div>"
+        } else {
+            assert false
+        }
+
+        // Stray quote outside `<...>` does not break inline `style="..."`, and `style=` outside `<...>` is ignored.
+        let sq = App {}
+        sq.new_file()
+        sq.bufs[0].name = "page.html".clone()
+        sq.bufs[0].insert("<p>don't</p><div style=\"p5")
+        let (sql, sqr, sqb) = sq.suggest_line()
+        if sq.emmet_item(sql, sqr, sqb) is .Some(sqit) {
+            assert sqit.documentation == "padding: 5px;"
+        } else {
+            assert false
+        }
+
+        let pq = App {}
+        pq.new_file()
+        pq.bufs[0].name = "page.html".clone()
+        pq.bufs[0].insert("plain style=\"p5")
+        let (pql, pqr, pqb) = pq.suggest_line()
+        if pq.emmet_item(pql, pqr, pqb) is .Some(pqit) {
+            assert pqit.documentation != "padding: 5px;"
+        }
+
+        // 3. `emmet_preview_text` snaps 512-byte cut to a UTF-8 scalar boundary.
+        let d = "$"
+        let pad508 = "a".repeat(508u64)
+        let ubody = "${d}{1:${pad508}ééé}"
+        let prev = emmet_preview_text(ubody)
+        assert prev.ends_with("\n...")
+        assert prev.len() <= 516u64
+        // Last byte before "\n..." must not be an orphaned UTF-8 lead byte.
+        let cut_end = prev.len() - 4u64
+        assert cut_end == 512u64
+        assert prev[0u64..cut_end] == "${pad508}éé"
+
+        // 4. `emmet_wrap` when selection starts at `rs` (`lo - rs < base.len()`) preserves indentation.
+        let w2 = App {}
+        w2.new_file()
+        w2.bufs[0].name = "a.html".clone()
+        w2.bufs[0].insert("    hello")
+        w2.bufs[0].anchor = 0u64
+        w2.bufs[0].caret = 9u64
+        assert w2.bufs[0].emmet_wrap("span")
+        assert w2.bufs[0].full_text() == "    <span>hello</span>"
     }
 }

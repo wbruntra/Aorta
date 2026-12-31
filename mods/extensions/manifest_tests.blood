@@ -169,3 +169,43 @@ test "scan reports a manifest larger than its read limit" {
         assert result.issues[0].kind is .TooLarge
     }
 }
+
+test "needs_runtime ignores empty activationEvents and blank main or browser fields" {
+    let .Ok(m_empty_ev) = parse("{\"name\":\"empty-ev\",\"version\":\"1.0.0\",\"activationEvents\":[]}") else { assert false; return }
+    assert !m_empty_ev.needs_runtime
+    let .Ok(m_empty_main) = parse("{\"name\":\"empty-main\",\"version\":\"1.0.0\",\"main\":\"\",\"browser\":\"   \"}") else { assert false; return }
+    assert !m_empty_main.needs_runtime
+    let .Ok(m_ev) = parse("{\"name\":\"has-ev\",\"version\":\"1.0.0\",\"activationEvents\":[\"onLanguage:rust\"]}") else { assert false; return }
+    assert m_ev.needs_runtime
+    let .Ok(m_main) = parse("{\"name\":\"has-main\",\"version\":\"1.0.0\",\"main\":\"./dist/ext.js\"}") else { assert false; return }
+    assert m_main.needs_runtime
+    let .Ok(m_browser) = parse("{\"name\":\"has-browser\",\"version\":\"1.0.0\",\"browser\":\"./web/ext.js\"}") else { assert false; return }
+    assert m_browser.needs_runtime
+}
+
+test "scan follows symlinked extension directories while skipping hidden, file and dangling symlinks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-ext-symlink")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ext_root = std.path.join(t.path(), "extensions")
+        let outside_dir = std.path.join(t.path(), "outside-theme")
+        let outside_file = std.path.join(t.path(), "outside.txt")
+        std.sys.Fs.make_dir_all(ext_root.clone())?
+        std.sys.Fs.make_dir_all(outside_dir.clone())?
+        put(std.path.join(outside_dir.clone(), MANIFEST_FILE), "{\"name\":\"linked-theme\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"contributes\":{\"themes\":[{\"label\":\"Linked\"}]}}")?
+        put(outside_file.clone(), "hello")?
+
+        let linked = try { std.sys.Fs.symlink(outside_dir.clone(), std.path.join(ext_root.clone(), "acme.linked-1.0.0"))?; true } catch { _ => false }
+        if !linked { return }
+        std.sys.Fs.symlink(outside_dir, std.path.join(ext_root.clone(), ".hidden-link"))?
+        std.sys.Fs.symlink(outside_file, std.path.join(ext_root.clone(), "file-link"))?
+        std.sys.Fs.symlink(std.path.join(t.path(), "missing-target"), std.path.join(ext_root.clone(), "dangling-link"))?
+
+        let r = scan(ext_root)
+        assert r.root_problem == .None
+        assert r.found.len() == 1u64
+        assert r.found[0].manifest.id == "acme.linked-theme"
+        assert r.found[0].folder == "acme.linked-1.0.0"
+        assert r.issues.is_empty()
+    }
+}

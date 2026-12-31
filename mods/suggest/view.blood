@@ -559,6 +559,7 @@ fn draw_row<M: std.Clone>(mut v: ui.View<M>, s: Session, item: RowView, index: u
     // Hover and click overlay: click focuses and inserts the row.
     let over = v.style(ui.Style {
         radius: 4.0, color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear())
+        font: ui.Font.sized(0.0, 0u8)
         hover_bg: .Some(if focused { ui.Color.clear() } else { look.hover_background })
         pressed_bg: .Some(look.hover_background)
         pad: ui.Insets.zero()

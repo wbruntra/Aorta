@@ -1,0 +1,317 @@
+/// Routes editor input through the native Vim engine and returns edits and host intents.
+namespace aorta.app
+
+pub const VIM_MODE_COMMAND: str = "aorta.toggleVimMode"
+
+/// The host owns file I/O and dirty-buffer confirmation. A save-and-quit only quits on success.
+@derive(Copy, Eq)
+pub enum VimIntent {
+    None
+    Save
+    Quit
+    SaveAndQuit
+    ForceQuit
+    GotoLine(u64)
+}
+
+/// One consumed editor event. The offsets are UTF-8 bytes. Visual mode keeps inclusive
+/// endpoints internally and also supplies a half-open span for the editor's selection display.
+pub struct VimEdit {
+    pub text: str
+    pub anchor: u64
+    pub caret: u64
+    pub changed: bool
+    pub selection: Option<aorta.vim.Span>
+    pub intent: VimIntent
+    pub message: str
+}
+
+/// Window-level toggle and the Vim state for the active document.
+pub struct VimMode {
+    pub enabled: bool = false
+    priv engine: aorta.vim.State = aorta.vim.State.new()
+    priv document: Option<u64> = .None
+}
+
+priv fn VimMode.set_enabled(mut v: VimMode, enabled: bool) {
+    if v.enabled == enabled { return }
+    v.enabled = enabled
+    v.engine = aorta.vim.State { indent_width: v.engine.indent_width }
+    v.document = .None
+}
+
+/// Apply the loaded preference when settings are initialized or reloaded.
+pub fn VimMode.apply_preferences(mut v: VimMode, prefs: aorta.preferences.Preferences) {
+    v.set_enabled(prefs.vim_mode)
+    v.engine.indent_width = prefs.tab_size
+}
+
+/// Handle the app command. The toggle lasts for the current session.
+pub fn VimMode.on_command(mut v: VimMode, id: str) -> bool {
+    if id != VIM_MODE_COMMAND { return false }
+    v.set_enabled(!v.enabled)
+    true
+}
+
+/// Committed text carries printable keys, keyboard layout, and IME input. Use key events
+/// for editing keys and Vim's Ctrl+R, leaving other modified shortcuts to the host.
+priv fn vim_key(ev: CodeEv, mode: aorta.vim.Mode) -> Option<aorta.vim.Key> {
+    match ev {
+        .Type { text } => if text.is_empty() { .None } else { .Some(aorta.vim.Key.ch(text)) }
+        .Key { key, mods } => {
+            if mods.cmd || mods.opt { return .None }
+            if mods.ctrl {
+                let .Char { ch } = key else { return .None }
+                if mode == .Normal && !mods.shift && ch == 114u32 {
+                    return .Some(aorta.vim.Key.ctrl_ch("r"))
+                }
+                return .None
+            }
+            match key {
+                .Escape => .Some(aorta.vim.Key.esc())
+                .Enter => .Some(aorta.vim.Key.enter())
+                .Backspace => .Some(aorta.vim.Key.backspace())
+                .Delete => .Some(aorta.vim.Key.delete())
+                .Tab => .Some(aorta.vim.Key.tab())
+                .Left => .Some(aorta.vim.Key.left())
+                .Right => .Some(aorta.vim.Key.right())
+                .Up => .Some(aorta.vim.Key.up())
+                .Down => .Some(aorta.vim.Key.down())
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn vim_intent(command: aorta.vim.Command) -> VimIntent {
+    match command {
+        .Write => .Save
+        .Quit => .Quit
+        .WriteQuit => .SaveAndQuit
+        .ForceQuit => .ForceQuit
+        .GotoLine(line) => .GotoLine(line)
+        .None | .Unknown => .None
+    }
+}
+
+/// `None` leaves the event to the existing editor. Translated keys are consumed even when
+/// the engine ignores them, so typing or pressing Delete in Normal mode cannot fall through.
+/// Pass the active buffer ID to clear pending input and undo history when switching documents.
+pub fn VimMode.on_input(mut v: VimMode, document: u64, ev: CodeEv, text: str, anchor: u64, caret: u64) -> Option<VimEdit> {
+    if !v.enabled { return .None }
+    if v.document != .Some(document) {
+        let reg = v.engine.reg.clone()
+        v.engine = aorta.vim.State { indent_width: v.engine.indent_width, reg: move reg }
+        v.document = .Some(document)
+    }
+    let .Some(key) = vim_key(ev, v.engine.mode) else { return .None }
+    let out = v.engine.press(text, anchor, caret, key)
+    let next_anchor = if out.handled { out.anchor } else { anchor }
+    let next_caret = if out.handled { out.caret } else { caret }
+    let selection: Option<aorta.vim.Span> = if v.engine.mode is .Visual | .VisualLine {
+        .Some(v.engine.selection_span(out.text, next_anchor, next_caret))
+    } else {
+        .None
+    }
+    .Some(VimEdit {
+        text: move out.text
+        anchor: next_anchor
+        caret: next_caret
+        changed: out.changed
+        selection
+        intent: vim_intent(out.command)
+        message: move out.message
+    })
+}
+
+/// The pill uses the command ID as its action and the engine's pending-key display as its text.
+pub fn VimMode.status_item(v: VimMode) -> Option<aorta.chrome.StatusItem> {
+    if !v.enabled { return .None }
+    .Some(aorta.chrome.StatusItem {
+        id: VIM_MODE_COMMAND
+        label: v.engine.badge_text()
+        name: "Vim Mode"
+        tone: if v.engine.mode == .Normal { .Normal } else { .Prominent }
+    })
+}
+
+priv fn VimMode.test_type(mut v: VimMode, input: str, text: str, anchor: u64 = 0u64, caret: u64 = 0u64) -> VimEdit {
+    v.on_input(1u64, .Type { text: input.clone() }, text, anchor, caret) ?? {
+        assert false
+        VimEdit { text: "", anchor: 0u64, caret: 0u64, changed: false, selection: .None, intent: .None, message: "" }
+    }
+}
+
+priv fn VimMode.test_key(mut v: VimMode, key: ui.KeyIn, text: str, anchor: u64 = 0u64, caret: u64 = 0u64) -> VimEdit {
+    v.on_input(1u64, .Key { key, mods: ui.Mods {} }, text, anchor, caret) ?? {
+        assert false
+        VimEdit { text: "", anchor: 0u64, caret: 0u64, changed: false, selection: .None, intent: .None, message: "" }
+    }
+}
+
+priv fn VimMode.test_pill(v: VimMode) -> str {
+    if v.status_item() is .Some(item) { return item.label }
+    ""
+}
+
+test "vim imported preferences control the adapter and catalog has a boolean default" {
+    let app = App {}
+    let v = VimMode {}
+    v.apply_preferences(app.prefs)
+    assert v.status_item() is .None
+    assert v.on_input(1u64, .Type { text: "i" }, "", 0u64, 0u64) is .None
+    let catalog = aorta.settingsui.supported_settings()
+    let .Some(setting) = aorta.settingsui.find_setting(catalog, "editor.vimMode") else { assert false; return }
+    assert setting.kind == .Bool && setting.default == .Bool(false)
+    assert app.import_settings_jsonc("{\"editor.vimMode\": true, \"editor.tabSize\": 2}")
+    v.apply_preferences(app.prefs)
+    assert v.test_pill() == "NORMAL"
+    let _ = v.test_type("i", "")
+    let tab = v.test_key(.Tab, "")
+    assert tab.changed && tab.text == "  " && tab.caret == 2u64
+    assert app.import_settings_jsonc("{\"editor.vimMode\": false}")
+    v.apply_preferences(app.prefs)
+    assert v.status_item() is .None
+}
+
+test "vim toggle command handles only its ID and resets pending input on re-enable" {
+    let v = VimMode {}
+    assert !v.on_command("editor.action.other") && !v.enabled
+    assert v.on_command("aorta.toggleVimMode") && v.enabled
+    let .Some(pill) = v.status_item() else { assert false; return }
+    assert pill.id == VIM_MODE_COMMAND && pill.label == "NORMAL" && pill.name == "Vim Mode"
+    let _ = v.test_type("d", "word")
+    assert v.test_pill() == "NORMAL d"
+    assert v.on_command(pill.id) && !v.enabled
+    assert v.status_item() is .None
+    assert v.on_command(pill.id) && v.test_pill() == "NORMAL"
+}
+
+test "vim normal prefixes and operator-pending motion consume editor input" {
+    let v = VimMode { enabled: true }
+    let text = "a\nb\nc\nd\ne\nf\ng\n"
+    let count = v.test_type("2", text)
+    assert !count.changed && v.test_pill() == "NORMAL 2"
+    let _ = v.test_type("d", text)
+    assert v.test_pill() == "NORMAL 2d"
+    let _ = v.test_type("3", text)
+    assert v.test_pill() == "NORMAL 2d3"
+    let deleted = v.test_type("d", text)
+    assert deleted.changed && deleted.text == "g\n" && deleted.caret == 0u64
+    assert v.test_pill() == "NORMAL"
+    let _ = v.test_type("g", text)
+    assert v.test_pill() == "NORMAL g"
+    let _ = v.test_key(.Escape, text)
+    assert v.test_pill() == "NORMAL"
+}
+
+test "vim insert mode uses committed UTF-8 text and exits through Escape" {
+    let v = VimMode { enabled: true }
+    let _ = v.test_type("i", "x")
+    assert v.test_pill() == "INSERT"
+    let insert = v.test_type("e\u{301}!", "x")
+    assert insert.changed && insert.text == "e\u{301}!x" && insert.caret == 4u64
+    let back = v.test_key(.Backspace, insert.text, insert.anchor, insert.caret)
+    assert back.changed && back.text == "e\u{301}x" && back.caret == 3u64
+    let escape = v.test_key(.Escape, back.text, back.anchor, back.caret)
+    assert !escape.changed && escape.anchor == 0u64 && escape.caret == 0u64
+    assert v.test_pill() == "NORMAL"
+}
+
+test "vim visual mode exposes half-open grapheme spans even when moving backwards" {
+    let v = VimMode { enabled: true }
+    let text = "e\u{301}xy"
+    let visual = v.test_type("v", text, 3u64, 3u64)
+    assert v.test_pill() == "VISUAL"
+    assert visual.selection == .Some(aorta.vim.Span { start: 3u64, end: 4u64 })
+    let left = v.test_key(.Left, text, visual.anchor, visual.caret)
+    assert left.anchor == 3u64 && left.caret == 0u64
+    assert left.selection == .Some(aorta.vim.Span { start: 0u64, end: 4u64 })
+    let deleted = v.test_type("d", text, left.anchor, left.caret)
+    assert deleted.changed && deleted.text == "y" && deleted.selection is .None
+    assert v.test_pill() == "NORMAL"
+}
+
+test "vim visual-line mode selects complete rows and clears the selection on Escape" {
+    let v = VimMode { enabled: true }
+    let text = "a\r\nb\r\nc"
+    let visual = v.test_type("V", text)
+    assert v.test_pill() == "V-LINE"
+    assert visual.selection == .Some(aorta.vim.Span { start: 0u64, end: 3u64 })
+    let down = v.test_key(.Down, text, visual.anchor, visual.caret)
+    assert down.selection == .Some(aorta.vim.Span { start: 0u64, end: 6u64 })
+    let escape = v.test_key(.Escape, text, down.anchor, down.caret)
+    assert escape.selection is .None
+    assert v.test_pill() == "NORMAL"
+}
+
+test "vim ex commands emit save, guarded quit, save-and-quit, and force quit intents" {
+    let v = VimMode { enabled: true }
+    let commands: Vec<(str, VimIntent)> = [
+        ("w", .Save), ("q", .Quit), ("wq", .SaveAndQuit), ("q!", .ForceQuit)
+    ]
+    for (command, expected) in commands {
+        let _ = v.test_type(":", "text")
+        assert v.test_pill() == "COMMAND :"
+        let typed = v.test_type(command, "text")
+        assert typed.intent == .None && v.test_pill() == "COMMAND :${command}"
+        let result = v.test_key(.Enter, "text")
+        assert result.intent == expected && !result.changed && result.text == "text"
+        assert v.test_pill() == "NORMAL"
+    }
+}
+
+test "vim ex line navigation returns the one-based target and a byte caret" {
+    let v = VimMode { enabled: true }
+    let text = "one\n  two\nthree"
+    let _ = v.test_type(":", text)
+    let _ = v.test_type("23", text)
+    let _ = v.test_key(.Backspace, text)
+    assert v.test_pill() == "COMMAND :2"
+    let result = v.test_key(.Enter, text)
+    assert result.intent == .GotoLine(2u64) && !result.changed
+    assert result.anchor == 6u64 && result.caret == 6u64
+    assert v.test_pill() == "NORMAL"
+}
+
+test "vim unknown and canceled ex commands produce no host action" {
+    let v = VimMode { enabled: true }
+    let _ = v.test_type(":", "")
+    let _ = v.test_type("bad", "")
+    let bad = v.test_key(.Enter, "")
+    assert bad.intent == .None && bad.message == "unknown command: :bad"
+    let _ = v.test_type(":", "")
+    let _ = v.test_type("q!", "")
+    let cancel = v.test_key(.Escape, "")
+    assert cancel.intent == .None && cancel.message.is_empty() && v.test_pill() == "NORMAL"
+}
+
+test "vim routes Ctrl+R to redo and preserves unrelated host shortcuts" {
+    let v = VimMode { enabled: true }
+    let deleted = v.test_type("x", "abc")
+    assert deleted.text == "bc"
+    let undone = v.test_type("u", deleted.text)
+    assert undone.text == "abc"
+    let redo = CodeEv.Key { key: .Char { ch: 114u32 }, mods: ui.Mods { ctrl: true } }
+    let .Some(redone) = v.on_input(1u64, redo, undone.text, undone.anchor, undone.caret) else { assert false; return }
+    assert redone.changed && redone.text == "bc"
+    let _ = v.test_type("d", "bc")
+    let save = CodeEv.Key { key: .Char { ch: 115u32 }, mods: ui.Mods { cmd: true } }
+    assert v.on_input(1u64, save, "bc", 0u64, 0u64) is .None
+    let modified = CodeEv.Key { key: .Left, mods: ui.Mods { opt: true } }
+    assert v.on_input(1u64, modified, "bc", 0u64, 0u64) is .None
+    assert v.on_input(1u64, .Compose { text: "j" }, "bc", 0u64, 0u64) is .None
+    assert v.test_pill() == "NORMAL d"
+    let _ = v.test_type("%", "bc")
+    let ignored = v.test_key(.Delete, "bc")
+    assert !ignored.changed && ignored.text == "bc"
+}
+
+test "vim pending keys and undo snapshots stay with the active document" {
+    let v = VimMode { enabled: true }
+    let _ = v.test_type("x", "first")
+    let _ = v.test_type("d", "irst")
+    let .Some(second) = v.on_input(2u64, .Type { text: "u" }, "second", 0u64, 0u64) else { assert false; return }
+    assert second.text == "second" && !second.changed && v.test_pill() == "NORMAL"
+}

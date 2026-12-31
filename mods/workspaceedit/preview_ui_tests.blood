@@ -1,0 +1,224 @@
+namespace aorta.workspaceedit
+
+priv fn refactor_doc(path: str, rev: u64, text: str) -> Document {
+    Document { path: path.clone(), rev: rev, text: text.clone() }
+}
+
+priv fn refactor_change(path: str, rev: Option<u64>, edits: Vec<TextEdit>) -> FileChange {
+    FileChange { path: path.clone(), rev: rev, edits: edits.clone() }
+}
+
+priv fn refactor_edit(sl: u64, sc: u64, el: u64, ec: u64, text: str) -> TextEdit {
+    TextEdit {
+        range: Range {
+            start: Position { line: sl, character: sc }
+            end: Position { line: el, character: ec }
+        }
+        new_text: text.clone()
+    }
+}
+
+priv fn refactor_fixture() -> Result<RefactorPreview, Problem> {
+    refactor_preview([
+        refactor_doc("a", 7, "foo\nfoo\nfoo"),
+        refactor_doc("b", 8, "let foo = 1"),
+    ], [
+        refactor_change("a", .Some(7), [refactor_edit(2, 0, 2, 3, "third"), refactor_edit(0, 0, 0, 3, "first")]),
+        refactor_change("b", .None, [refactor_edit(0, 4, 0, 7, "second-file")]),
+        refactor_change("a", .None, [refactor_edit(1, 0, 1, 3, "second")]),
+    ])
+}
+
+test "refactor preview groups interleaved files and displays source order" {
+    let .Ok(panel) = refactor_fixture() else { assert false; return }
+    let rows = panel.rows()
+    assert rows.len() == 6
+    assert rows[0] == RefactorRow.File { file: 0, path: "a", check: .All, collapsed: false }
+    assert rows[4] == RefactorRow.File { file: 1, path: "b", check: .All, collapsed: false }
+    let .Edit { file, edit, checked, inline } = rows[1] else { assert false; return }
+    assert file == 0 && edit == 0 && checked && inline.first_line == 1 && inline.replacement == "first"
+    let .Edit { inline, .. } = rows[2] else { assert false; return }
+    assert inline.first_line == 2 && inline.replacement == "second"
+    let .Edit { inline, .. } = rows[3] else { assert false; return }
+    assert inline.first_line == 3 && inline.replacement == "third"
+    assert panel.summary() == "4 of 4 changes across 2 files"
+}
+
+test "refactor preview child toggles drive all partial and none states" {
+    let .Ok(panel) = refactor_fixture() else { assert false; return }
+    panel.toggle_edit(0, 2)
+    let partial = panel.rows()
+    assert partial[0] == RefactorRow.File { file: 0, path: "a", check: .Partial, collapsed: false }
+    let .Edit { checked, .. } = partial[3] else { assert false; return }
+    assert !checked
+    assert panel.summary() == "3 of 4 changes across 2 files"
+    panel.toggle_edit(0, 0)
+    panel.toggle_edit(0, 1)
+    let none = panel.rows()
+    assert none[0] == RefactorRow.File { file: 0, path: "a", check: .None, collapsed: false }
+    assert none[4] == RefactorRow.File { file: 1, path: "b", check: .All, collapsed: false }
+    assert panel.summary() == "1 of 4 changes across 2 files"
+    panel.toggle_edit(0, 2)
+    assert panel.rows()[0] == RefactorRow.File { file: 0, path: "a", check: .Partial, collapsed: false }
+}
+
+test "refactor preview file toggles select partial files and leave other files alone" {
+    let .Ok(panel) = refactor_fixture() else { assert false; return }
+    panel.toggle_edit(0, 0)
+    panel.toggle_file(0)
+    assert panel.summary() == "4 of 4 changes across 2 files"
+    panel.toggle_file(0)
+    let selected = panel.selected_changes()
+    assert selected.len() == 1 && selected[0].path == "b"
+    panel.toggle_file(0)
+    assert panel.summary() == "4 of 4 changes across 2 files"
+}
+
+test "refactor preview collapse preserves edit identity and selection" {
+    let .Ok(panel) = refactor_fixture() else { assert false; return }
+    panel.toggle_edit(0, 1)
+    let expanded = panel.rows()
+    let selected = panel.selected_changes()
+    panel.toggle_collapsed(0)
+    let collapsed = panel.rows()
+    assert collapsed.len() == 3
+    assert collapsed[0] == RefactorRow.File { file: 0, path: "a", check: .Partial, collapsed: true }
+    assert collapsed[1] == expanded[4] && collapsed[2] == expanded[5]
+    assert panel.selected_changes() == selected
+    panel.toggle_collapsed(0)
+    assert panel.rows() == expanded
+}
+
+test "refactor preview bulk selection covers hidden edits and preserves collapse" {
+    let .Ok(panel) = refactor_fixture() else { assert false; return }
+    panel.toggle_collapsed(0)
+    panel.set_all(false)
+    panel.set_all(false)
+    assert panel.summary() == "0 of 4 changes across 2 files"
+    assert panel.selected_changes().is_empty()
+    assert panel.rows()[0] == RefactorRow.File { file: 0, path: "a", check: .None, collapsed: true }
+    panel.toggle_file(0)
+    assert panel.summary() == "3 of 4 changes across 2 files"
+    panel.set_all(true)
+    panel.set_all(true)
+    assert panel.summary() == "4 of 4 changes across 2 files"
+    assert panel.rows()[0] == RefactorRow.File { file: 0, path: "a", check: .All, collapsed: true }
+}
+
+test "refactor preview ignores invalid file and edit indices" {
+    let .Ok(panel) = refactor_fixture() else { assert false; return }
+    let rows = panel.rows()
+    panel.toggle_edit(2, 0)
+    panel.toggle_edit(1, 1)
+    panel.toggle_file(2)
+    panel.toggle_collapsed(2)
+    assert panel.rows() == rows
+}
+
+test "refactor preview inline runs show UTF-16 replacements with original context" {
+    let .Ok(panel) = refactor_preview(
+        [refactor_doc("a", 1, "header\r\nx😀é foo\r\nend")],
+        [refactor_change("a", .None, [refactor_edit(1, 1, 1, 4, "β")])]
+    ) else { assert false; return }
+    let .Edit { inline, .. } = panel.rows()[1] else { assert false; return }
+    assert inline == InlinePreview {
+        first_line: 2, last_line: 2, prefix: "x", strikethrough: "😀é", replacement: "β", suffix: " foo"
+    }
+}
+
+test "refactor preview renders inserts deletes and multiline edits with exact runs" {
+    let .Ok(panel) = refactor_preview(
+        [refactor_doc("a", 1, "a one\r\ntwo b\rdelete\n")],
+        [refactor_change("a", .None, [
+            refactor_edit(0, 2, 1, 3, "new\nvalue"),
+            refactor_edit(2, 0, 2, 6, ""),
+            refactor_edit(3, 0, 3, 0, "insert"),
+        ])]
+    ) else { assert false; return }
+    let rows = panel.rows()
+    let .Edit { inline, .. } = rows[1] else { assert false; return }
+    assert inline == InlinePreview {
+        first_line: 1, last_line: 2, prefix: "a ", strikethrough: "one\r\ntwo", replacement: "new\nvalue", suffix: " b"
+    }
+    let .Edit { inline, .. } = rows[2] else { assert false; return }
+    assert inline.first_line == 3 && inline.strikethrough == "delete" && inline.replacement == "" && inline.suffix == ""
+    let .Edit { inline, .. } = rows[3] else { assert false; return }
+    assert inline.first_line == 4 && inline.strikethrough == "" && inline.replacement == "insert"
+}
+
+test "refactor preview takes only checked edits and keeps WorkspaceEdit input order" {
+    let .Ok(panel) = refactor_fixture() else { assert false; return }
+    let all = panel.selected_changes()
+    assert all.len() == 3
+    assert all[0].path == "a" && all[0].edits[0].new_text == "third" && all[0].edits[1].new_text == "first"
+    assert all[1].path == "b" && all[2].path == "a"
+    panel.toggle_edit(0, 0)
+    panel.toggle_file(1)
+    panel.toggle_collapsed(0)
+    let selected = panel.selected_changes()
+    assert selected == [
+        refactor_change("a", .Some(7), [refactor_edit(2, 0, 2, 3, "third")]),
+        refactor_change("a", .Some(7), [refactor_edit(1, 0, 1, 3, "second")]),
+    ]
+    let .Preview(ready) = preview([
+        refactor_doc("a", 7, "foo\nfoo\nfoo"),
+        refactor_doc("b", 8, "let foo = 1"),
+    ], selected) else { assert false; return }
+    assert ready.files.len() == 1 && ready.files[0].text == "foo\nsecond\nthird"
+    assert all[0].edits.len() == 2 && all[1].path == "b"
+}
+
+test "refactor preview pins unversioned edits and refuses to carry stale edits forward" {
+    let .Ok(panel) = refactor_preview([refactor_doc("a", 2, "x x")], [
+        refactor_change("a", .Some(1), [refactor_edit(0, 0, 0, 100, "stale")]),
+        refactor_change("gone", .Some(3), [refactor_edit(0, 0, 0, 1, "stale")]),
+        refactor_change("a", .None, [refactor_edit(0, 2, 0, 3, "current")]),
+    ]) else { assert false; return }
+    assert panel.skipped == [Skipped { path: "a", rev: .Some(1) }, Skipped { path: "gone", rev: .Some(3) }]
+    assert panel.summary() == "1 of 1 changes across 1 files"
+    let selected = panel.selected_changes()
+    assert selected == [refactor_change("a", .Some(2), [refactor_edit(0, 2, 0, 3, "current")])]
+    let .Preview(ready) = preview([refactor_doc("a", 3, "y y")], selected) else { assert false; return }
+    assert ready.files.is_empty() && ready.skipped.len() == 1
+}
+
+test "refactor preview accepts an empty edit and omits files with no current changes" {
+    let .Ok(empty) = refactor_preview([], []) else { assert false; return }
+    assert empty.summary() == "0 of 0 changes across 0 files"
+    assert empty.rows().is_empty() && empty.selected_changes().is_empty() && empty.skipped.is_empty()
+    let .Ok(panel) = refactor_preview([refactor_doc("a", 2, "x")], [
+        refactor_change("a", .None, []),
+        refactor_change("a", .Some(1), [refactor_edit(0, 0, 0, 1, "stale")]),
+    ]) else { assert false; return }
+    assert panel.rows().is_empty() && panel.selected_changes().is_empty() && panel.skipped.len() == 1
+}
+
+test "refactor preview keeps touching edits distinct and sorts an insert before its replacement" {
+    let .Ok(panel) = refactor_preview([refactor_doc("a", 1, "ab")], [
+        refactor_change("a", .None, [
+            refactor_edit(0, 0, 0, 1, "A"),
+            refactor_edit(0, 0, 0, 0, "start"),
+            refactor_edit(0, 1, 0, 2, "B"),
+        ]),
+    ]) else { assert false; return }
+    let rows = panel.rows()
+    let .Edit { inline, .. } = rows[1] else { assert false; return }
+    assert inline.replacement == "start"
+    panel.toggle_edit(0, 1)
+    let keep = panel.selected_changes()
+    assert keep[0].edits == [refactor_edit(0, 0, 0, 0, "start"), refactor_edit(0, 1, 0, 2, "B")]
+}
+
+test "refactor preview rejects bad ranges overlaps and unknown unversioned files" {
+    let docs = [refactor_doc("a", 1, "abc"), refactor_doc("b", 1, "😀")]
+    let first = refactor_change("a", .None, [refactor_edit(0, 0, 0, 2, "valid")])
+    let invalid = refactor_change("b", .None, [refactor_edit(0, 1, 0, 2, "surrogate")])
+    let .Err(range_problem) = refactor_preview(docs, [first.clone(), invalid]) else { assert false; return }
+    assert range_problem == Problem.BadRange { path: "b", edit: 0 }
+    let overlap = refactor_change("a", .Some(1), [refactor_edit(0, 1, 0, 3, "overlap")])
+    let .Err(overlap_problem) = refactor_preview(docs, [first.clone(), overlap]) else { assert false; return }
+    assert overlap_problem == Problem.Overlap { path: "a", first: 0, second: 1 }
+    let missing = refactor_change("missing", .None, [refactor_edit(0, 0, 0, 1, "missing")])
+    let .Err(missing_problem) = refactor_preview(docs, [first, missing]) else { assert false; return }
+    assert missing_problem == Problem.UnknownFile { path: "missing" }
+}

@@ -1,0 +1,1225 @@
+/// Wave 18 Lane D desktop App adapter wiring four developer-panel modules into
+/// `namespace aorta.app`:
+///   - `aorta.debugpro` (rich breakpoints: conditional, hit-count, logpoints, inline
+///     values, DAP `setBreakpoints` JSON, and the disassembly view model)
+///   - `aorta.termpro`  (terminal sticky-scroll command headers, cross-platform
+///     shell profiles, and the panel/editor terminal host manager)
+///   - `aorta.coverage` (LCOV merge store, gutter marks, coverage summary tree)
+///   - `aorta.portsync` (ANSI-aware port detection registry and local-first
+///     settings sync: 3-way merge, key redaction, versioned SyncBundle)
+///
+/// Self-contained adapter for zero-conflict Phase 2 integration into `App`.
+namespace aorta.app
+
+/// Combined owned state for Developer Panels features (`std.Storable`).
+pub struct DevPanelsState {
+    pub bp_store: aorta.debugpro.BreakpointProStore = aorta.debugpro.BreakpointProStore.new()
+    pub disasm: aorta.debugpro.DisassemblyView = aorta.debugpro.DisassemblyView.from_instructions([], "")
+    pub disasm_open: bool = false
+    pub inline_values_enabled: bool = true
+    pub term_sticky: aorta.termpro.TerminalSticky = aorta.termpro.TerminalSticky.new()
+    pub term_profiles: aorta.termpro.ProfileRegistry = aorta.termpro.ProfileRegistry.for_os(default_term_os())
+    pub term_host: aorta.termpro.TerminalHostManager = aorta.termpro.TerminalHostManager.new()
+    pub term_sticky_enabled: bool = true
+    pub coverage: aorta.coverage.CoverageStore = aorta.coverage.CoverageStore.new()
+    pub coverage_visible: bool = false
+    pub coverage_uncovered_only: bool = false
+    pub ports: aorta.portsync.PortRegistry = aorta.portsync.PortRegistry.new()
+    pub ports_open: bool = false
+    pub sync_last_bundle: str = ""
+    pub status_note: str = ""
+}
+
+/// Map the compile target's OS to the `aorta.termpro` profile family. Web builds
+/// fall back to the POSIX/Linux profile set.
+priv fn default_term_os() -> aorta.termpro.OsKind {
+    match std.os.target() {
+        .Windows => .Windows
+        .MacOs => .MacOS
+        .Linux => .Linux
+        .Wasm => .Linux
+    }
+}
+
+/// Construct a fresh `DevPanelsState` with empty stores and platform defaults.
+pub fn DevPanelsState.new() -> DevPanelsState {
+    DevPanelsState {}
+}
+
+/// Palette commands exported by Wave 18 Developer Panels for Phase 2 registration.
+pub fn w18_dev_panels_commands() -> Vec<aorta.palette.Command> {
+    [
+        aorta.palette.Command {
+            id: "debug.addLogpoint"
+            title: "Debug: Add Logpoint"
+            group: "Debug"
+        }
+        aorta.palette.Command {
+            id: "debug.addConditionalBreakpoint"
+            title: "Debug: Add Conditional Breakpoint"
+            group: "Debug"
+        }
+        aorta.palette.Command {
+            id: "debug.toggleInlineValues"
+            title: "Debug: Toggle Inline Values"
+            group: "Debug"
+        }
+        aorta.palette.Command {
+            id: "debug.toggleDisassembly"
+            title: "Debug: Toggle Disassembly View"
+            group: "Debug"
+        }
+        aorta.palette.Command {
+            id: "terminal.toggleStickyScroll"
+            title: "Terminal: Toggle Sticky Scroll"
+            group: "Terminal"
+        }
+        aorta.palette.Command {
+            id: "terminal.selectDefaultProfile"
+            title: "Terminal: Select Default Profile"
+            group: "Terminal"
+        }
+        aorta.palette.Command {
+            id: "terminal.moveToEditorArea"
+            title: "Terminal: Move to Editor Area"
+            group: "Terminal"
+        }
+        aorta.palette.Command {
+            id: "terminal.moveToPanel"
+            title: "Terminal: Move to Panel"
+            group: "Terminal"
+        }
+        aorta.palette.Command {
+            id: "coverage.toggleGutters"
+            title: "Coverage: Toggle Gutter Marks"
+            group: "Coverage"
+        }
+        aorta.palette.Command {
+            id: "coverage.toggleUncoveredOnly"
+            title: "Coverage: Toggle Uncovered Only"
+            group: "Coverage"
+        }
+        aorta.palette.Command {
+            id: "coverage.clear"
+            title: "Coverage: Clear Coverage Data"
+            group: "Coverage"
+        }
+        aorta.palette.Command {
+            id: "ports.togglePanel"
+            title: "Ports: Toggle Ports Panel"
+            group: "Ports"
+        }
+        aorta.palette.Command {
+            id: "ports.clear"
+            title: "Ports: Clear Unpinned Ports"
+            group: "Ports"
+        }
+        aorta.palette.Command {
+            id: "settingsSync.exportBundle"
+            title: "Settings Sync: Export Sanitized Bundle"
+            group: "Settings Sync"
+        }
+        aorta.palette.Command {
+            id: "settingsSync.previewMerge"
+            title: "Settings Sync: Preview Three-Way Merge"
+            group: "Settings Sync"
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Debug pro hooks
+// ---------------------------------------------------------------------------
+
+/// Project `aorta.debugpro` inline variable badges over `source` up to the
+/// stopped (0-based) line. Returns nothing while inline values are disabled.
+pub fn inline_debug_badges(
+    st: DevPanelsState,
+    source: str,
+    stopped_line: u64,
+    vars: Vec<aorta.debugpro.Variable>,
+) -> Vec<aorta.debugpro.InlineBadge> {
+    if !st.inline_values_enabled { return [] }
+    let lines = std.text.lines(source)
+    aorta.debugpro.inline_badges(lines, stopped_line, vars, 120u64)
+}
+
+/// Method-form alias for `inline_debug_badges`.
+pub fn DevPanelsState.inline_debug_badges(
+    st: DevPanelsState,
+    source: str,
+    stopped_line: u64,
+    vars: Vec<aorta.debugpro.Variable>,
+) -> Vec<aorta.debugpro.InlineBadge> {
+    inline_debug_badges(st, source, stopped_line, vars)
+}
+
+// ---------------------------------------------------------------------------
+// Terminal / ports hooks
+// ---------------------------------------------------------------------------
+
+/// Feed terminal output through `aorta.portsync` port detection for the focused
+/// terminal (or terminal 0 when none is focused) and record a status note.
+pub fn DevPanelsState.ingest_terminal_output(mut st: DevPanelsState, text: str) {
+    let tid = match st.term_host.focused {
+        .Some(id) => id
+        .None => 0u64
+    }
+    let found = st.ports.ingest_output(tid, text)
+    st.status_note = "Detected ${found.len()} port(s) from terminal ${tid}."
+}
+
+/// Free-function form alias for `DevPanelsState.ingest_terminal_output`.
+pub fn ingest_terminal_output(mut st: DevPanelsState, text: str) {
+    st.ingest_terminal_output(text)
+}
+
+// ---------------------------------------------------------------------------
+// Coverage hooks
+// ---------------------------------------------------------------------------
+
+/// Merge an LCOV report into `st.coverage`, reveal gutter marks when files were
+/// loaded, and return the total number of tracked files.
+pub fn DevPanelsState.load_lcov(mut st: DevPanelsState, lcov_text: str) -> u64 {
+    let report = aorta.coverage.merge_lcov(mut st.coverage, lcov_text)
+    let files = st.coverage.file_count()
+    if files > 0u64 { st.coverage_visible = true }
+    st.status_note = "Coverage: ${files} file(s) loaded (${report.records} record(s), ${report.malformed_lines} malformed line(s))."
+    files
+}
+
+/// Gutter marks for `path` within `first_line..=last_line` (1-based inclusive),
+/// or an empty list while coverage gutters are hidden.
+pub fn coverage_gutters_for_file(
+    st: DevPanelsState,
+    path: str,
+    first_line: u64,
+    last_line: u64,
+) -> Vec<aorta.coverage.GutterMark> {
+    if !st.coverage_visible { return [] }
+    aorta.coverage.gutter_marks_in_range(st.coverage, path, first_line, last_line)
+}
+
+/// Method-form alias for `coverage_gutters_for_file`.
+pub fn DevPanelsState.coverage_gutters_for_file(
+    st: DevPanelsState,
+    path: str,
+    first_line: u64,
+    last_line: u64,
+) -> Vec<aorta.coverage.GutterMark> {
+    coverage_gutters_for_file(st, path, first_line, last_line)
+}
+
+/// Free-function form alias for `DevPanelsState.load_lcov`.
+pub fn load_lcov(mut st: DevPanelsState, lcov_text: str) -> u64 {
+    st.load_lcov(lcov_text)
+}
+
+// ---------------------------------------------------------------------------
+// Settings sync hooks
+// ---------------------------------------------------------------------------
+
+/// Build a sanitized, versioned `aorta.portsync.SyncBundle` JSON wire payload.
+/// Secrets and machine-local keys in `settings_json` are redacted with
+/// `default_ignored_keys()`; `extensions` is embedded as the `profiles_json`
+/// payload (the SyncBundle schema has no dedicated extensions field). On failure
+/// the cached bundle is cleared, `status_note` records the error, and `""` is
+/// returned.
+pub fn DevPanelsState.export_sync_bundle(
+    mut st: DevPanelsState,
+    settings_json: str,
+    keybindings_json: str,
+    extensions: Vec<str>,
+) -> str {
+    let ext_json = std.json.encode(extensions)
+    let res: Result<aorta.portsync.SyncBundle, aorta.portsync.SyncError> = try {
+        .Ok(aorta.portsync.SyncBundle.export_sanitized(
+            0u64,
+            settings_json,
+            keybindings_json,
+            "{}",
+            ext_json,
+            aorta.portsync.default_ignored_keys().view_of(),
+        )?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(bundle) => {
+            let json = aorta.portsync.SyncBundle.to_json(bundle)
+            st.sync_last_bundle = json.clone()
+            st.status_note = "Settings sync bundle exported (${json.len()} bytes)."
+            json
+        }
+        .Err(e) => {
+            st.sync_last_bundle = ""
+            st.status_note = "Settings sync export failed: ${e.message}"
+            ""
+        }
+    }
+}
+
+/// Free-function form alias for `DevPanelsState.export_sync_bundle`.
+pub fn export_sync_bundle(
+    mut st: DevPanelsState,
+    settings_json: str,
+    keybindings_json: str,
+    extensions: Vec<str>,
+) -> str {
+    st.export_sync_bundle(settings_json, keybindings_json, extensions)
+}
+
+// ---------------------------------------------------------------------------
+// Command dispatch
+// ---------------------------------------------------------------------------
+
+/// Split `text` on `|` into at most `max_parts` pieces (the final piece keeps any
+/// remaining pipes). `max_parts == 0` means unlimited.
+priv fn pipe_parts(text: str, max_parts: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 124u8 && (max_parts == 0u64 || out.len() + 1u64 < max_parts) {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(text[start..n].clone())
+    out
+}
+
+/// Parse a decimal `u64` line number; invalid or empty text yields 0.
+priv fn parse_line_number(text: str) -> u64 {
+    let n = text.len()
+    if n == 0u64 { return 0u64 }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c = text.byte(i)
+        if c < 48u8 || c > 57u8 { return 0u64 }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    v
+}
+
+/// First managed terminal located in any editor area (ids are dense and monotonic).
+priv fn first_editor_terminal(m: aorta.termpro.TerminalHostManager) -> Option<u64> {
+    let i: u64 = 1u64
+    while i <= 256u64 {
+        match aorta.termpro.terminal(m, i) {
+            .Some(e) => match e.location {
+                .EditorArea(_) => return .Some(i)
+                .Panel => ()
+            }
+            .None => ()
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Execute one developer-panel command, accepting optional `|`-separated
+/// arguments. Returns `Some(payload_or_note)` for known command IDs and `None`
+/// for unknown IDs.
+pub fn DevPanelsState.run_command(mut st: DevPanelsState, id: str) -> Option<str> {
+    let parts = pipe_parts(id, 4u64)
+    let cmd = parts[0].clone()
+    match cmd {
+        "debug.addLogpoint" => {
+            let path = if parts.len() > 1u64 && !parts[1].is_empty() { parts[1].clone() } else { "main.blood" }
+            let line = if parts.len() > 2u64 { parse_line_number(parts[2].clone()) } else { 0u64 }
+            let message = if parts.len() > 3u64 && !parts[3].is_empty() { parts[3].clone() } else { "hit" }
+            let added = aorta.debugpro.add_logpoint(mut st.bp_store, path.clone(), line, message.clone())
+            let msg = if added {
+                "Logpoint added at ${path}:${line}: ${message}"
+            } else {
+                "Breakpoint already exists at ${path}:${line}."
+            }
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "debug.addConditionalBreakpoint" => {
+            let path = if parts.len() > 1u64 && !parts[1].is_empty() { parts[1].clone() } else { "main.blood" }
+            let line = if parts.len() > 2u64 { parse_line_number(parts[2].clone()) } else { 0u64 }
+            let condition = if parts.len() > 3u64 && !parts[3].is_empty() { parts[3].clone() } else { "true" }
+            let added = aorta.debugpro.add_conditional(mut st.bp_store, path.clone(), line, condition.clone())
+            let msg = if added {
+                "Conditional breakpoint added at ${path}:${line} (${condition})"
+            } else {
+                "Breakpoint already exists at ${path}:${line}."
+            }
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "debug.toggleInlineValues" => {
+            st.inline_values_enabled = !st.inline_values_enabled
+            let msg = if st.inline_values_enabled { "Inline values enabled." } else { "Inline values disabled." }
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "debug.toggleDisassembly" => {
+            st.disasm_open = !st.disasm_open
+            let msg = if st.disasm_open { "Disassembly view enabled." } else { "Disassembly view disabled." }
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "terminal.toggleStickyScroll" => {
+            st.term_sticky_enabled = !st.term_sticky_enabled
+            let msg = if st.term_sticky_enabled { "Terminal sticky scroll enabled." } else { "Terminal sticky scroll disabled." }
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "terminal.selectDefaultProfile" => {
+            let names = aorta.termpro.profile_names(st.term_profiles)
+            if names.is_empty() {
+                let msg = "No terminal profiles available."
+                st.status_note = msg.clone()
+                return .Some(msg)
+            }
+            let cur = st.term_profiles.default_name.clone()
+            let idx: u64 = 0u64
+            let found = false
+            let i: u64 = 0u64
+            while i < names.len() {
+                if names[i] == cur {
+                    idx = i
+                    found = true
+                }
+                i += 1u64
+            }
+            let next_idx = if found {
+                if idx + 1u64 >= names.len() { 0u64 } else { idx + 1u64 }
+            } else {
+                0u64
+            }
+            let next_name = names[next_idx].clone()
+            let _ = aorta.termpro.set_default(mut st.term_profiles, next_name.clone())
+            let msg = "Default terminal profile: ${next_name}"
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "terminal.moveToEditorArea" => {
+            let focused_panel: Option<u64> = match st.term_host.focused {
+                .Some(id) => match aorta.termpro.location_of(st.term_host, id) {
+                    .Some(loc) => match loc {
+                        .Panel => .Some(id)
+                        .EditorArea(_) => .None
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+            let target: Option<u64> = match focused_panel {
+                .Some(id) => .Some(id)
+                .None => {
+                    let panel_list = aorta.termpro.terminals_at(st.term_host, .Panel)
+                    if panel_list.is_empty() { .None } else { .Some(panel_list[0]) }
+                }
+            }
+            match target {
+                .Some(id) => {
+                    let _ = aorta.termpro.move_to_editor(mut st.term_host, id, 0u64)
+                    let msg = "Moved terminal ${id} to editor area."
+                    st.status_note = msg.clone()
+                    .Some(msg)
+                }
+                .None => {
+                    let msg = "No panel terminal to move to editor area."
+                    st.status_note = msg.clone()
+                    .Some(msg)
+                }
+            }
+        }
+        "terminal.moveToPanel" => {
+            let focused_editor: Option<u64> = match st.term_host.focused {
+                .Some(id) => match aorta.termpro.location_of(st.term_host, id) {
+                    .Some(loc) => match loc {
+                        .EditorArea(_) => .Some(id)
+                        .Panel => .None
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+            let target: Option<u64> = match focused_editor {
+                .Some(id) => .Some(id)
+                .None => first_editor_terminal(st.term_host)
+            }
+            match target {
+                .Some(id) => {
+                    let _ = aorta.termpro.move_to_panel(mut st.term_host, id)
+                    let msg = "Moved terminal ${id} to panel."
+                    st.status_note = msg.clone()
+                    .Some(msg)
+                }
+                .None => {
+                    let msg = "No editor-area terminal to move to panel."
+                    st.status_note = msg.clone()
+                    .Some(msg)
+                }
+            }
+        }
+        "coverage.toggleGutters" => {
+            st.coverage_visible = !st.coverage_visible
+            let msg = if st.coverage_visible { "Coverage gutters shown." } else { "Coverage gutters hidden." }
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "coverage.toggleUncoveredOnly" => {
+            st.coverage_uncovered_only = !st.coverage_uncovered_only
+            let msg = if st.coverage_uncovered_only { "Coverage tree: uncovered only." } else { "Coverage tree: all files." }
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "coverage.clear" => {
+            st.coverage.clear()
+            st.coverage_visible = false
+            let msg = "Coverage data cleared."
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "ports.togglePanel" => {
+            st.ports_open = !st.ports_open
+            let msg = if st.ports_open { "Ports panel shown." } else { "Ports panel hidden." }
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "ports.clear" => {
+            st.ports.clear_unpinned()
+            let msg = "Cleared unpinned ports (${st.ports.len()} remaining)."
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "settingsSync.exportBundle" => {
+            let no_ext: Vec<str> = []
+            let out = st.export_sync_bundle("{}", "[]", no_ext)
+            if out.is_empty() { .Some(st.status_note.clone()) } else { .Some(out) }
+        }
+        "settingsSync.previewMerge" => {
+            let base = if parts.len() > 1u64 && !parts[1].is_empty() { parts[1].clone() } else { "{}" }
+            let bundle_local = if st.sync_last_bundle.is_empty() {
+                "{}"
+            } else {
+                let parsed: Result<aorta.portsync.SyncBundle, aorta.portsync.SyncError> = try {
+                    .Ok(aorta.portsync.SyncBundle.from_json(st.sync_last_bundle.clone())?)
+                } catch { e => .Err(e) }
+                match parsed {
+                    .Ok(b) => if b.settings_json.is_empty() { "{}" } else { b.settings_json.clone() }
+                    .Err(_) => "{}"
+                }
+            }
+            let local = if parts.len() > 2u64 && !parts[2].is_empty() { parts[2].clone() } else { bundle_local }
+            let remote = if parts.len() > 3u64 && !parts[3].is_empty() { parts[3].clone() } else { "{}" }
+            let res: Result<aorta.portsync.MergeResult, aorta.portsync.SyncError> = try {
+                .Ok(aorta.portsync.merge_settings_three_way(base, local, remote)?)
+            } catch { e => .Err(e) }
+            match res {
+                .Ok(merged) => {
+                    let msg = "Settings merge preview: ${merged.conflict_count()} conflict(s), ${merged.auto_merged_keys.len()} auto-merged key(s)."
+                    st.status_note = msg.clone()
+                    .Some(msg)
+                }
+                .Err(e) => {
+                    let msg = "Settings merge preview failed: ${e.message}"
+                    st.status_note = msg.clone()
+                    .Some(msg)
+                }
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Free-function form alias for `DevPanelsState.run_command`.
+pub fn run_command(mut st: DevPanelsState, id: str) -> Option<str> {
+    st.run_command(id)
+}
+
+// ---------------------------------------------------------------------------
+// Headless `ui.View<M>` draw helpers
+// ---------------------------------------------------------------------------
+
+/// Render the disassembly pane when `disasm_open`, keeping the current
+/// instruction visible via `ensure_visible_top` and slicing with `viewport`.
+pub fn draw_disassembly_view<M>(
+    st: DevPanelsState,
+    pal: aorta.themes.Palette,
+    mut v: ui.View<M>,
+    max_rows: u64,
+) {
+    if !st.disasm_open { return }
+    let bg_style = v.style(ui.Style { bg: .Some(col(pal.side)), pad: ui.Insets.xy(8.0, 6.0) })
+    let head_style = v.style(ui.Style {
+        color: .Some(col(pal.text))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let row_style = v.style(ui.Style {
+        color: .Some(col(pal.text))
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let hdr_style = v.style(ui.Style {
+        color: .Some(col(pal.muted))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let cur_style = v.style(ui.Style {
+        color: .Some(col(pal.bg))
+        bg: .Some(col(pal.accent))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let muted_style = v.style(ui.Style {
+        color: .Some(col(pal.muted))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let top = aorta.debugpro.ensure_visible_top(st.disasm, max_rows)
+    let rows = aorta.debugpro.viewport(st.disasm, top, max_rows)
+    let head = "Disassembly (${aorta.debugpro.row_len(st.disasm)} rows, pc ${st.disasm.pc_address})"
+    v.col("w18-disasm-panel", ui.Box { w: .Fill, h: .Hug, style: bg_style }) { mut v =>
+        v.text_box("w18-disasm-head", head, .Fill, .Fixed(22.0), head_style)
+        if rows.is_empty() {
+            v.text_box("w18-disasm-empty", "No disassembly instructions loaded.", .Fill, .Fixed(20.0), muted_style)
+            return
+        }
+        let i: u64 = 0u64
+        while i < rows.len() {
+            let r = rows[i]
+            let label = if r.is_current {
+                "=> ${r.text}"
+            } else if r.kind == .Header {
+                "# ${r.text}"
+            } else {
+                "  ${r.text}"
+            }
+            let st_row = if r.is_current {
+                cur_style
+            } else if r.kind == .Header {
+                hdr_style
+            } else {
+                row_style
+            }
+            v.text_box("w18-disasm-row-${top + i}", label, .Fill, .Fixed(18.0), st_row)
+            i += 1u64
+        }
+    }
+}
+
+/// Render the coverage summary tree, sorted ascending by coverage and honoring
+/// `coverage_uncovered_only`, with per-tier badge colors from `tier_color`.
+pub fn draw_coverage_panel<M>(
+    st: DevPanelsState,
+    pal: aorta.themes.Palette,
+    mut v: ui.View<M>,
+    max_rows: u64,
+) {
+    let tree = aorta.coverage.build_tree(st.coverage, aorta.coverage.TreeOptions {
+        sort_by: .CoverageAsc
+        uncovered_only: st.coverage_uncovered_only
+    })
+    let bg_style = v.style(ui.Style { bg: .Some(col(pal.side)), pad: ui.Insets.xy(8.0, 6.0) })
+    let head_style = v.style(ui.Style {
+        color: .Some(col(pal.text))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let high_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(aorta.coverage.tier_color(.High), 1.0))
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    })
+    let medium_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(aorta.coverage.tier_color(.Medium), 1.0))
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    })
+    let low_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(aorta.coverage.tier_color(.Low), 1.0))
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    })
+    let muted_style = v.style(ui.Style {
+        color: .Some(col(pal.muted))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let head = "Coverage ${tree.total_badge} (${tree.file_count} file(s))"
+    v.col("w18-coverage-panel", ui.Box { w: .Fill, h: .Hug, style: bg_style }) { mut v =>
+        v.text_box("w18-coverage-head", head, .Fill, .Fixed(22.0), head_style)
+        if tree.nodes.is_empty() {
+            v.text_box("w18-coverage-empty", "No coverage data loaded.", .Fill, .Fixed(20.0), muted_style)
+            return
+        }
+        let limit = if tree.nodes.len() < max_rows { tree.nodes.len() } else { max_rows }
+        let i: u64 = 0u64
+        while i < limit {
+            let node = tree.nodes[i]
+            let indent = ""
+            let d: u64 = 0u64
+            while d < node.depth {
+                indent.push("  ")
+                d += 1u64
+            }
+            let glyph = if node.kind == .Folder { "v " } else { "  " }
+            let label = "${indent}${glyph}${node.name}  ${node.badge}"
+            let st_row = match node.tier {
+                .High => high_style
+                .Medium => medium_style
+                .Low => low_style
+            }
+            v.text_box("w18-coverage-row-${i}", label, .Fill, .Fixed(18.0), st_row)
+            i += 1u64
+        }
+    }
+}
+
+/// Render the detected-ports panel when `ports_open`, capped at `max_rows`.
+pub fn draw_ports_panel<M>(
+    st: DevPanelsState,
+    pal: aorta.themes.Palette,
+    mut v: ui.View<M>,
+    max_rows: u64,
+) {
+    if !st.ports_open { return }
+    let bg_style = v.style(ui.Style { bg: .Some(col(pal.side)), pad: ui.Insets.xy(8.0, 6.0) })
+    let head_style = v.style(ui.Style {
+        color: .Some(col(pal.text))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let row_style = v.style(ui.Style {
+        color: .Some(col(pal.text))
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let pinned_style = v.style(ui.Style {
+        color: .Some(col(pal.accent))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let muted_style = v.style(ui.Style {
+        color: .Some(col(pal.muted))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let rows = st.ports.panel_rows()
+    let head = "Ports (${rows.len()})"
+    v.col("w18-ports-panel", ui.Box { w: .Fill, h: .Hug, style: bg_style }) { mut v =>
+        v.text_box("w18-ports-head", head, .Fill, .Fixed(22.0), head_style)
+        if rows.is_empty() {
+            v.text_box("w18-ports-empty", "No detected ports.", .Fill, .Fixed(20.0), muted_style)
+            return
+        }
+        let limit = if rows.len() < max_rows { rows.len() } else { max_rows }
+        let i: u64 = 0u64
+        while i < limit {
+            let r = rows[i]
+            let pin = if r.pinned { "* " } else { "  " }
+            let label = "${pin}${r.protocol_text}  ${r.port_text}  ${r.local_url}  ${r.label}"
+            let st_row = if r.pinned { pinned_style } else { row_style }
+            v.text_box("w18-port-row-${r.port}", label, .Fill, .Fixed(18.0), st_row)
+            i += 1u64
+        }
+    }
+}
+
+/// Render the terminal sticky-scroll header above a viewport whose top row is
+/// `top_row` and whose height is `viewport_rows`. Hidden when sticky scroll is
+/// disabled or `aorta.termpro.header_with` reports no active command span.
+pub fn draw_terminal_sticky_bar<M>(
+    st: DevPanelsState,
+    pal: aorta.themes.Palette,
+    mut v: ui.View<M>,
+    top_row: u64,
+    viewport_rows: u64,
+) {
+    if !st.term_sticky_enabled { return }
+    let header = aorta.termpro.header_with(
+        st.term_sticky,
+        top_row,
+        viewport_rows,
+        st.term_sticky.max_sticky_lines,
+        aorta.termpro.DEFAULT_STICKY_WIDTH,
+    )
+    let .Some(h) = header else { return }
+    let bg_style = v.style(ui.Style { bg: .Some(col(pal.raised)), pad: ui.Insets.xy(8.0, 3.0) })
+    let line_style = v.style(ui.Style {
+        color: .Some(col(pal.text))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let pill_bg = if h.running {
+        col(pal.accent)
+    } else if h.exit_code == .Some(0i32) {
+        col(pal.accent)
+    } else {
+        col(pal.error)
+    }
+    let pill_fg = if h.running { col(pal.bg) } else { col(pal.bg) }
+    let pill_style = v.style(ui.Style {
+        color: .Some(pill_fg)
+        bg: .Some(pill_bg)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        radius: 3.0
+        pad: ui.Insets.xy(6.0, 1.0)
+    })
+    v.col("w18-term-sticky", ui.Box { w: .Fill, h: .Hug, style: bg_style }) { mut v =>
+        let i: u64 = 0u64
+        while i < h.lines.len() {
+            v.text_box("w18-sticky-line-${i}", h.lines[i], .Fill, .Fixed(18.0), line_style)
+            i += 1u64
+        }
+        if !h.pill.is_empty() {
+            v.text_box("w18-sticky-pill", h.pill, .Hug, .Fixed(18.0), pill_style)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native tests (`w18_dev_panels: ...`)
+// ---------------------------------------------------------------------------
+
+priv fn needs_storable<T: std.Storable>() {}
+
+test "w18_dev_panels: state satisfies std.Storable and command catalog exposes all 15 ids" {
+    needs_storable<DevPanelsState>()
+    let st = DevPanelsState.new()
+    assert aorta.debugpro.len(st.bp_store) == 0u64
+    assert aorta.debugpro.row_len(st.disasm) == 0u64
+    assert !st.disasm_open
+    assert st.inline_values_enabled
+    assert aorta.termpro.count(st.term_sticky) == 0u64
+    assert aorta.termpro.count_profiles(st.term_profiles) >= 2u64
+    assert !st.term_profiles.default_name.is_empty()
+    assert aorta.termpro.terminal_count(st.term_host) == 0u64
+    assert st.term_sticky_enabled
+    assert st.coverage.file_count() == 0u64
+    assert !st.coverage_visible
+    assert !st.coverage_uncovered_only
+    assert st.ports.is_empty()
+    assert !st.ports_open
+    assert st.sync_last_bundle.is_empty() && st.status_note.is_empty()
+
+    let cmds = w18_dev_panels_commands()
+    let expected = [
+        "debug.addLogpoint"
+        "debug.addConditionalBreakpoint"
+        "debug.toggleInlineValues"
+        "debug.toggleDisassembly"
+        "terminal.toggleStickyScroll"
+        "terminal.selectDefaultProfile"
+        "terminal.moveToEditorArea"
+        "terminal.moveToPanel"
+        "coverage.toggleGutters"
+        "coverage.toggleUncoveredOnly"
+        "coverage.clear"
+        "ports.togglePanel"
+        "ports.clear"
+        "settingsSync.exportBundle"
+        "settingsSync.previewMerge"
+    ]
+    assert cmds.len() == expected.len()
+    for id in expected {
+        let found = false
+        for c in cmds {
+            if c.id == id {
+                found = true
+                assert !c.title.is_empty() && !c.group.is_empty() && c.enabled
+            }
+        }
+        assert found
+    }
+}
+
+test "w18_dev_panels: debugpro conditional, hit-count, logpoint, DAP JSON, inline badges, and disassembly draw" {
+    let st = DevPanelsState.new()
+    let cond = st.run_command("debug.addConditionalBreakpoint|src/main.blood|12|x > 5")
+    assert cond is .Some(m) && m.contains("Conditional breakpoint added")
+    match aorta.debugpro.breakpoint_at(st.bp_store, "src/main.blood", 12u64) {
+        .Some(bp) => {
+            assert bp.enabled
+            assert bp.condition == .Some("x > 5")
+        }
+        .None => assert false
+    }
+
+    assert aorta.debugpro.add_hit_count(mut st.bp_store, "src/main.blood", 20u64, ">= 3")
+    let h1 = aorta.debugpro.record_hit(mut st.bp_store, "src/main.blood", 20u64)
+    let h2 = aorta.debugpro.record_hit(mut st.bp_store, "src/main.blood", 20u64)
+    let h3 = aorta.debugpro.record_hit(mut st.bp_store, "src/main.blood", 20u64)
+    assert h1.found && !h1.should_stop && h1.hits == 1u64
+    assert h2.found && !h2.should_stop && h2.hits == 2u64
+    assert h3.found && h3.should_stop && h3.hits == 3u64
+
+    let log_cmd = st.run_command("debug.addLogpoint|src/main.blood|30|count={count}")
+    assert log_cmd is .Some(m) && m.contains("Logpoint added")
+    let vars: Vec<aorta.debugpro.Variable> = [aorta.debugpro.Variable.new("count", "7", "u64")]
+    let lg = aorta.debugpro.record_hit_with_vars(mut st.bp_store, "src/main.blood", 30u64, vars)
+    assert lg.found && lg.should_log && !lg.should_stop && lg.message == "count=7"
+
+    let dap = st.bp_store.set_breakpoints_json("src/main.blood")
+    assert dap.contains("\"line\":13")
+    assert dap.contains("\"condition\":\"x > 5\"")
+    assert dap.contains("\"hitCondition\":\">= 3\"")
+    assert dap.contains("\"logMessage\":\"count={count}\"")
+
+    // Inline values project stopped-line badges and obey the toggle.
+    let source = "let x = 10\nlet total = x + count\nlet after = total"
+    let inline_vars: Vec<aorta.debugpro.Variable> = [
+        aorta.debugpro.Variable.new("x", "42", "i32")
+        aorta.debugpro.Variable.new("count", "3", "u64")
+    ]
+    let badges = inline_debug_badges(st, source.clone(), 1u64, inline_vars.clone())
+    assert badges.len() == 2u64
+    assert badges[0].line == 0u64 && badges[0].text == "x = 42"
+    assert badges[1].line == 1u64 && badges[1].text == "x = 42, count = 3"
+    assert st.inline_debug_badges(source.clone(), 1u64, inline_vars.clone()).len() == 2u64
+    let off_msg = st.run_command("debug.toggleInlineValues")
+    assert off_msg is .Some(m) && m.contains("disabled")
+    assert !st.inline_values_enabled
+    assert inline_debug_badges(st, source.clone(), 1u64, inline_vars.clone()).is_empty()
+    assert st.run_command("debug.toggleInlineValues") is .Some(m) && m.contains("enabled")
+    assert st.inline_values_enabled
+
+    // Disassembly view model: parse DAP response, keep current instruction visible.
+    let disasm_json = "{\"instructions\":[{\"address\":\"0x1000\",\"instructionBytes\":\"55\",\"instruction\":\"push rbp\",\"symbol\":\"main\",\"location\":{\"path\":\"src/main.blood\",\"line\":1}},{\"address\":\"0x1001\",\"instruction\":\"mov rbp, rsp\",\"symbol\":\"main\",\"location\":{\"path\":\"src/main.blood\",\"line\":1}}]}"
+    match aorta.debugpro.parse_disassembly_json(disasm_json, "0x1001") {
+        .Some(dv) => st.disasm = dv
+        .None => assert false
+    }
+    let open_msg = st.run_command("debug.toggleDisassembly")
+    assert open_msg is .Some(m) && m.contains("enabled")
+    assert st.disasm_open
+    let top = aorta.debugpro.ensure_visible_top(st.disasm, 1u64)
+    assert top == 2u64
+    let slice = aorta.debugpro.viewport(st.disasm, top, 1u64)
+    assert slice.len() == 1u64 && slice[0].is_current
+
+    let v_on = ui.View.new<u64>(128, 360.0, 240.0)
+    draw_disassembly_view<u64>(st, aorta.themes.dark_modern(), mut v_on, 8u64)
+    ui.View.finish_build(v_on)
+
+    let close_msg = st.run_command("debug.toggleDisassembly")
+    assert close_msg is .Some(m) && m.contains("disabled")
+    let v_off = ui.View.new<u64>(128, 360.0, 240.0)
+    draw_disassembly_view<u64>(st, aorta.themes.dark_modern(), mut v_off, 8u64)
+    ui.View.finish_build(v_off)
+}
+
+test "w18_dev_panels: termpro sticky scroll, profile cycling, host moves, and sticky bar draw" {
+    let st = DevPanelsState.new()
+    let i0 = aorta.termpro.begin_command(mut st.term_sticky, 0u64, "cargo test --all")
+    assert aorta.termpro.on_output(mut st.term_sticky, i0, 12u64)
+    match aorta.termpro.header_with(st.term_sticky, 5u64, 20u64, 5u64, 80u64) {
+        .Some(h) => {
+            assert h.running && h.pill == "RUNNING"
+            assert aorta.termpro.header_text(h) == "cargo test --all [RUNNING]"
+        }
+        .None => assert false
+    }
+    assert aorta.termpro.finish_command(mut st.term_sticky, i0, 20u64, .Some(0))
+    assert aorta.termpro.header_with(st.term_sticky, 15u64, 20u64, 5u64, 80u64) is .Some(_)
+
+    let v_on = ui.View.new<u64>(128, 600.0, 120.0)
+    draw_terminal_sticky_bar<u64>(st, aorta.themes.dark_modern(), mut v_on, 15u64, 20u64)
+    ui.View.finish_build(v_on)
+
+    // Profile cycling selects the next registered profile.
+    let before = st.term_profiles.default_name.clone()
+    let sel = st.run_command("terminal.selectDefaultProfile")
+    assert sel is .Some(m) && m.contains("Default terminal profile")
+    assert st.term_profiles.default_name != before
+    assert aorta.termpro.default_profile(st.term_profiles) is .Some(_)
+
+    // Sticky scroll toggle hides the bar.
+    let off = st.run_command("terminal.toggleStickyScroll")
+    assert off is .Some(m) && m.contains("disabled")
+    assert !st.term_sticky_enabled
+    let v_off = ui.View.new<u64>(128, 600.0, 40.0)
+    draw_terminal_sticky_bar<u64>(st, aorta.themes.dark_modern(), mut v_off, 15u64, 20u64)
+    ui.View.finish_build(v_off)
+    assert st.run_command("terminal.toggleStickyScroll") is .Some(m) && m.contains("enabled")
+
+    // Host manager: Panel -> EditorArea(0) and back.
+    let t1 = aorta.termpro.add_terminal(mut st.term_host, "build", "bash", .Panel)
+    assert st.term_host.focused == .Some(t1)
+    let to_editor = st.run_command("terminal.moveToEditorArea")
+    assert to_editor is .Some(m) && m.contains("Moved terminal ${t1} to editor area.")
+    match aorta.termpro.location_of(st.term_host, t1) {
+        .Some(loc) => match loc {
+            .EditorArea(g) => assert g == 0u64
+            .Panel => assert false
+        }
+        .None => assert false
+    }
+    assert st.term_host.focused == .Some(t1)
+    let to_panel = st.run_command("terminal.moveToPanel")
+    assert to_panel is .Some(m) && m.contains("Moved terminal ${t1} to panel.")
+    match aorta.termpro.location_of(st.term_host, t1) {
+        .Some(loc) => assert loc == .Panel
+        .None => assert false
+    }
+
+    // Focused editor terminal moves; unfocused editor terminal is found by scan.
+    let t2 = aorta.termpro.add_terminal(mut st.term_host, "logs", "bash", .EditorArea(2u64))
+    assert st.term_host.focused == .Some(t2)
+    let move_first = st.run_command("terminal.moveToEditorArea")
+    assert move_first is .Some(m) && m.contains("Moved terminal ${t1} to editor area.")
+    let focused_back = st.run_command("terminal.moveToPanel")
+    assert focused_back is .Some(m) && m.contains("Moved terminal ${t2} to panel.")
+    // Focus is now on t2 (Panel); t1 is still in the editor area so scan moves it.
+    let scan_back = st.run_command("terminal.moveToPanel")
+    assert scan_back is .Some(m) && m.contains("Moved terminal ${t1} to panel.")
+    // Nothing remains in an editor area.
+    let none_msg = st.run_command("terminal.moveToPanel")
+    assert none_msg is .Some(m) && m.contains("No editor-area terminal")
+    // Nothing remains in the panel.
+    let t3 = aorta.termpro.add_terminal(mut st.term_host, "extra", "bash", .EditorArea(0u64))
+    let _ = aorta.termpro.move_to_panel(mut st.term_host, t3)
+    let _ = aorta.termpro.move_to_editor(mut st.term_host, t3, 0u64)
+    let _ = aorta.termpro.move_to_editor(mut st.term_host, t1, 0u64)
+    let _ = aorta.termpro.move_to_editor(mut st.term_host, t2, 0u64)
+    let no_panel = st.run_command("terminal.moveToEditorArea")
+    assert no_panel is .Some(m) && m.contains("No panel terminal")
+}
+
+test "w18_dev_panels: coverage LCOV load, gutter range, tree options, and panel draw" {
+    let st = DevPanelsState.new()
+    // Empty state still renders a clean panel.
+    let v_empty = ui.View.new<u64>(128, 360.0, 80.0)
+    draw_coverage_panel<u64>(st, aorta.themes.dark_modern(), mut v_empty, 12u64)
+    ui.View.finish_build(v_empty)
+    assert coverage_gutters_for_file(st, "src/a.blood", 1u64, 3u64).is_empty()
+
+    let lcov = "SF:src/a.blood\nDA:1,1\nDA:2,0\nDA:3,0\nend_of_record\nSF:src/b.blood\nDA:1,2\nDA:2,3\nend_of_record\n"
+    let files = load_lcov(mut st, lcov)
+    assert files == 2u64
+    assert st.coverage_visible
+    assert st.status_note.contains("2 file(s)")
+
+    assert st.coverage_gutters_for_file("src/a.blood", 1u64, 3u64).len() == 3u64
+    let marks = coverage_gutters_for_file(st, "src/a.blood", 1u64, 3u64)
+    assert marks.len() == 3u64
+    assert marks[0].line == 1u64 && marks[0].state is .Covered(_)
+    assert marks[1].line == 2u64 && marks[1].state is .Uncovered
+    assert marks[2].line == 3u64 && marks[2].state is .Uncovered
+    let narrow = coverage_gutters_for_file(st, "src/a.blood", 2u64, 2u64)
+    assert narrow.len() == 1u64 && narrow[0].line == 2u64
+
+    // Gutter visibility toggles off and on.
+    assert st.run_command("coverage.toggleGutters") is .Some(m) && m.contains("hidden")
+    assert !st.coverage_visible
+    assert coverage_gutters_for_file(st, "src/a.blood", 1u64, 3u64).is_empty()
+    assert st.run_command("coverage.toggleGutters") is .Some(m) && m.contains("shown")
+    assert st.coverage_visible && coverage_gutters_for_file(st, "src/a.blood", 1u64, 3u64).len() == 3u64
+
+    let full_tree = aorta.coverage.build_tree(st.coverage, aorta.coverage.TreeOptions {
+        sort_by: .CoverageAsc
+        uncovered_only: false
+    })
+    assert full_tree.file_count == 2u64
+    let unc_tree = aorta.coverage.build_tree(st.coverage, aorta.coverage.TreeOptions {
+        sort_by: .CoverageAsc
+        uncovered_only: true
+    })
+    assert unc_tree.file_count == 1u64
+    assert full_tree.total_tier is .Medium
+
+    let v_full = ui.View.new<u64>(128, 360.0, 240.0)
+    draw_coverage_panel<u64>(st, aorta.themes.dark_modern(), mut v_full, 12u64)
+    ui.View.finish_build(v_full)
+
+    let unc = st.run_command("coverage.toggleUncoveredOnly")
+    assert unc is .Some(m) && m.contains("uncovered only")
+    assert st.coverage_uncovered_only
+    let v_unc = ui.View.new<u64>(128, 360.0, 240.0)
+    draw_coverage_panel<u64>(st, aorta.themes.light_modern(), mut v_unc, 12u64)
+    ui.View.finish_build(v_unc)
+
+    let cleared = st.run_command("coverage.clear")
+    assert cleared is .Some(m) && m.contains("cleared")
+    assert st.coverage.file_count() == 0u64
+    assert !st.coverage_visible
+    assert coverage_gutters_for_file(st, "src/a.blood", 1u64, 3u64).is_empty()
+    let v_cleared = ui.View.new<u64>(128, 360.0, 80.0)
+    draw_coverage_panel<u64>(st, aorta.themes.dark_modern(), mut v_cleared, 12u64)
+    ui.View.finish_build(v_cleared)
+}
+
+test "w18_dev_panels: portsync ANSI port detection, panel rows, ingest hook, and ports draw" {
+    let st = DevPanelsState.new()
+    let tid = aorta.termpro.add_terminal(mut st.term_host, "dev", "bash", .Panel)
+    let vite_log = "\x1b[32m  VITE v5.4.11\x1b[39m  \x1b[2mready in \x1b[22m\x1b[1m142\x1b[22m ms\r\n\r\n  \x1b[32m> \x1b[39m  \x1b[1mLocal\x1b[22m:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m\r\n"
+    st.ingest_terminal_output(vite_log)
+    assert st.ports.len() == 1u64
+    assert st.status_note.contains("1 port(s) from terminal ${tid}")
+    match st.ports.get(5173u16) {
+        .Some(e) => {
+            assert e.protocol == .Http
+            assert e.local_url == "http://localhost:5173"
+            assert e.source_terminal_id == tid
+            assert e.auto_detected && !e.pinned
+        }
+        .None => assert false
+    }
+    let rows = st.ports.panel_rows()
+    assert rows.len() == 1u64
+    assert rows[0].port == 5173u16 && rows[0].port_text == "5173" && rows[0].protocol_text == "http"
+    assert rows[0].display_line.contains("5173")
+
+    // Unfocused manager defaults to terminal 0.
+    let st2 = DevPanelsState.new()
+    ingest_terminal_output(mut st2, "Server listening on port 4200\n")
+    assert st2.ports.len() == 1u64
+    match st2.ports.get(4200u16) {
+        .Some(e) => assert e.source_terminal_id == 0u64
+        .None => assert false
+    }
+
+    // Closed panel renders nothing; opening renders rows and respects max_rows.
+    let v_closed = ui.View.new<u64>(128, 360.0, 120.0)
+    draw_ports_panel<u64>(st, aorta.themes.dark_modern(), mut v_closed, 8u64)
+    ui.View.finish_build(v_closed)
+    let open_msg = st.run_command("ports.togglePanel")
+    assert open_msg is .Some(m) && m.contains("shown")
+    assert st.ports_open
+    assert st.ports.add_manual(8080u16, .Http, "API")
+    assert st.ports.set_pinned(5173u16, true)
+    assert st.ports.len() == 2u64
+    let v_capped = ui.View.new<u64>(128, 360.0, 120.0)
+    draw_ports_panel<u64>(st, aorta.themes.dark_modern(), mut v_capped, 1u64)
+    ui.View.finish_build(v_capped)
+    let v_open = ui.View.new<u64>(128, 360.0, 120.0)
+    draw_ports_panel<u64>(st, aorta.themes.dark_modern(), mut v_open, 8u64)
+    ui.View.finish_build(v_open)
+
+    // Clear drops unpinned ports but keeps pinned ones.
+    let cleared = st.run_command("ports.clear")
+    assert cleared is .Some(m) && m.contains("1 remaining")
+    assert st.ports.len() == 1u64
+    match st.ports.get(5173u16) {
+        .Some(e) => assert e.pinned
+        .None => assert false
+    }
+    assert st.ports.get(8080u16) is .None
+    let hide = st.run_command("ports.togglePanel")
+    assert hide is .Some(m) && m.contains("hidden")
+    assert !st.ports_open
+    // Empty registry also draws cleanly when open.
+    assert st.run_command("ports.togglePanel") is .Some(_)
+    st.ports.clear_unpinned()
+    let v_empty = ui.View.new<u64>(128, 360.0, 80.0)
+    draw_ports_panel<u64>(st, aorta.themes.dark_modern(), mut v_empty, 8u64)
+    ui.View.finish_build(v_empty)
+}
+
+test "w18_dev_panels: settings sync export sanitizes secrets, previewMerge reports counts" {
+    let st = DevPanelsState.new()
+    let settings = "{\"editor.tabSize\":2,\"my.secretToken\":\"top-secret-val\",\"terminal.integrated.defaultProfile.linux\":\"bash\",\"editor.wordWrap\":\"on\"}"
+    let keybindings = "[{\"key\":\"ctrl+k ctrl+b\",\"command\":\"workbench.action.toggleSidebarVisibility\"}]"
+    let ext: Vec<str> = ["ms-python.python", "rust-lang.rust-analyzer"]
+    let wire = st.export_sync_bundle(settings.clone(), keybindings.clone(), ext.clone())
+    assert !wire.is_empty()
+    assert wire == st.sync_last_bundle
+    assert !wire.contains("top-secret-val") && !wire.contains("secretToken")
+    assert !wire.contains("terminal.integrated.defaultProfile.linux")
+    assert wire.contains("editor.tabSize") && wire.contains("ms-python.python") && wire.contains("rust-lang.rust-analyzer")
+    assert wire.contains("schema_version")
+
+    let decoded: Result<aorta.portsync.SyncBundle, aorta.portsync.SyncError> = try {
+        .Ok(aorta.portsync.SyncBundle.from_json(wire.clone())?)
+    } catch { e => .Err(e) }
+    match decoded {
+        .Ok(bundle) => {
+            assert bundle.schema_version == 1u64
+            assert bundle.settings_json.contains("editor.tabSize")
+            assert !bundle.settings_json.contains("secretToken")
+            assert bundle.keybindings_json.contains("toggleSidebarVisibility")
+            assert bundle.snippets_json == "{}"
+            assert bundle.profiles_json.contains("ms-python.python")
+            assert bundle.profiles_json.contains("rust-lang.rust-analyzer")
+        }
+        .Err(_) => assert false
+    }
+
+    // Invalid settings JSON reports an error and clears the cached bundle.
+    let bad = st.export_sync_bundle("{not-json", "[]", ext.clone())
+    assert bad.is_empty()
+    assert st.sync_last_bundle.is_empty()
+    assert st.status_note.contains("failed")
+
+    // Restore a good bundle (free-function alias), then exercise previewMerge with explicit pipe args.
+    let again = export_sync_bundle(mut st, settings.clone(), keybindings.clone(), ext.clone())
+    assert !again.is_empty() && st.sync_last_bundle == again
+    let conflict = st.run_command("settingsSync.previewMerge|{\"a\":1}|{\"a\":2}|{\"a\":3}")
+    assert conflict is .Some(m) && m.contains("1 conflict(s)") && m.contains("0 auto-merged")
+    let clean = st.run_command("settingsSync.previewMerge|{\"a\":1,\"b\":1}|{\"a\":2,\"b\":1}|{\"a\":1,\"b\":2}")
+    assert clean is .Some(m) && m.contains("0 conflict(s)") && m.contains("2 auto-merged")
+    let invalid = st.run_command("settingsSync.previewMerge|not-json|{}|{}")
+    assert invalid is .Some(m) && m.contains("failed")
+
+    // With no pipe args previewMerge reads local settings from sync_last_bundle.
+    let with_local = st.export_sync_bundle("{\"editor.tabSize\":2}", "[]", ext.clone())
+    assert !with_local.is_empty()
+    let from_bundle = st.run_command("settingsSync.previewMerge")
+    assert from_bundle is .Some(m) && m.contains("0 conflict(s)") && m.contains("1 auto-merged")
+
+    // With no cached bundle, previewMerge falls back to empty objects.
+    st.sync_last_bundle = ""
+    let empty = st.run_command("settingsSync.previewMerge")
+    assert empty is .Some(m) && m.contains("0 conflict(s)") && m.contains("0 auto-merged")
+}
+
+test "w18_dev_panels: run_command dispatches all 15 ids with defaults and rejects unknown commands" {
+    // Default logpoint args: main.blood line 0 message "hit".
+    let st_log = DevPanelsState.new()
+    let log_msg = st_log.run_command("debug.addLogpoint")
+    assert log_msg is .Some(m) && m.contains("main.blood:0") && m.contains("hit")
+    match aorta.debugpro.breakpoint_at(st_log.bp_store, "main.blood", 0u64) {
+        .Some(bp) => assert bp.log_message == .Some("hit")
+        .None => assert false
+    }
+    // Default conditional args: main.blood line 0 condition "true".
+    let st_cond = DevPanelsState.new()
+    let cond_msg = st_cond.run_command("debug.addConditionalBreakpoint")
+    assert cond_msg is .Some(m) && m.contains("main.blood:0") && m.contains("true")
+    match aorta.debugpro.breakpoint_at(st_cond.bp_store, "main.blood", 0u64) {
+        .Some(bp) => assert bp.condition == .Some("true")
+        .None => assert false
+    }
+
+    // Every catalog id dispatches to Some on a fresh state.
+    let st = DevPanelsState.new()
+    let ids = [
+        "debug.addLogpoint"
+        "debug.addConditionalBreakpoint"
+        "debug.toggleInlineValues"
+        "debug.toggleDisassembly"
+        "terminal.toggleStickyScroll"
+        "terminal.selectDefaultProfile"
+        "terminal.moveToEditorArea"
+        "terminal.moveToPanel"
+        "coverage.toggleGutters"
+        "coverage.toggleUncoveredOnly"
+        "coverage.clear"
+        "ports.togglePanel"
+        "ports.clear"
+        "settingsSync.exportBundle"
+        "settingsSync.previewMerge"
+    ]
+    for id in ids {
+        match st.run_command(id) {
+            .Some(_) => ()
+            .None => assert false
+        }
+    }
+    assert aorta.debugpro.exists(st.bp_store, "main.blood", 0u64)
+    assert !st.inline_values_enabled
+    assert st.disasm_open
+    assert !st.term_sticky_enabled
+    assert !st.coverage_visible
+    assert st.coverage_uncovered_only
+    assert st.ports_open
+    assert !st.sync_last_bundle.is_empty()
+
+    // Once a breakpoint exists, the same add commands still report a handled miss.
+    let dup = st.run_command("debug.addLogpoint")
+    assert dup is .Some(m) && m.contains("already exists")
+    let dup_cond = st.run_command("debug.addConditionalBreakpoint")
+    assert dup_cond is .Some(m) && m.contains("already exists")
+
+    // Unknown and empty command IDs are not handled.
+    assert st.run_command("no.such.command") is .None
+    assert st.run_command("") is .None
+    assert st.run_command("debug.unknown") is .None
+    assert run_command(mut st, "also.unknown") is .None
+}

@@ -172,7 +172,15 @@ priv fn verify_present(candidate: str, s: Setting, want: Value) fails { EditErro
     }
     if !found { fail EditError { reason: "The edit did not keep ${s.key}; nothing was changed." } }
     let .Some(v) = parsed else { fail EditError { reason: "The edit would leave an invalid ${s.key}; nothing was changed." } }
-    if !same_value(v, want) { fail EditError { reason: "The edit would not store the chosen ${s.key}; nothing was changed." } }
+    let matches = if s.key == "editor.rulers" {
+        match (v, want) {
+            (.Text(a), .Text(b)) => aorta.preferences.parse_rulers_text(a) == aorta.preferences.parse_rulers_text(b)
+            _ => false
+        }
+    } else {
+        same_value(v, want)
+    }
+    if !matches { fail EditError { reason: "The edit would not store the chosen ${s.key}; nothing was changed." } }
 }
 
 /// Check that `candidate` parses and no longer contains `key`.
@@ -256,7 +264,7 @@ priv fn insert_member(text: str, lay: Layout, key: str, lit: str) -> str fails {
 pub fn set_json_value(text: str, s: Setting, value: Value) -> str fails { EditError } {
     let bad = check_value(s.clone(), value.clone())
     if !bad.is_empty() { fail EditError { reason: bad } }
-    let lit = literal_of(value.clone())
+    let lit = literal_for(s.clone(), value.clone())
     let d = doc_of(text)?
     let lay = layout_of(text, d)?
     let found: Option<u64> = .None

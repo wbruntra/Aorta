@@ -1,0 +1,715 @@
+/// Wave 18 Lane E desktop App adapter wiring five Workspace, Hierarchy, Profiles,
+/// Remote & Windowing modules into `namespace aorta.app`:
+///   - `aorta.codeindex`  (incremental trigram + workspace symbol index)
+///   - `aorta.hierarchy`  (Call Hierarchy & Type Hierarchy tree state + codecs)
+///   - `aorta.profiles`   (VS Code Settings Profiles + `.code-profile` export/import)
+///   - `aorta.remote`     (SSH config, WSL path conversion, remote URI + authority badges)
+///   - `aorta.auxwindows` (detached auxiliary windows over shared buffer refcounts)
+///
+/// Self-contained adapter for zero-conflict Phase 2 integration into `App`.
+namespace aorta.app
+
+/// Combined owned state for Workspace Pro features (`std.Storable`).
+pub struct WorkspaceProState {
+    pub code_index: aorta.codeindex.CodeIndex = aorta.codeindex.CodeIndex.new()
+    pub hierarchy: aorta.hierarchy.HierarchyTree = aorta.hierarchy.HierarchyTree.empty(.IncomingCalls)
+    pub hierarchy_open: bool = false
+    pub profiles: aorta.profiles.ProfileStore = aorta.profiles.ProfileStore.new()
+    pub remote_uri: str = ""
+    pub remote_badge: str = ""
+    pub ssh_hosts: Vec<str> = []
+    pub aux_windows: aorta.auxwindows.WindowManager = aorta.auxwindows.WindowManager.new()
+    pub status_note: str = ""
+    priv tab_buf_ids: std.Map<str, u64> = std.Map.new<str, u64>()
+    priv next_tab_buf_id: u64 = 1
+}
+
+/// Construct a fresh `WorkspaceProState` with default profile, empty hierarchy, and main window.
+pub fn WorkspaceProState.new() -> WorkspaceProState {
+    WorkspaceProState {}
+}
+
+/// Palette commands exported by Wave 18 Workspace Pro for Phase 2 registration.
+pub fn w18_workspace_pro_commands() -> Vec<aorta.palette.Command> {
+    [
+        aorta.palette.Command {
+            id: "workspace.reindexSymbols"
+            title: "Workspace: Reindex Symbols"
+            group: "Workspace"
+        }
+        aorta.palette.Command {
+            id: "hierarchy.showCallHierarchy"
+            title: "Calls: Show Call Hierarchy"
+            group: "Hierarchy"
+            shortcut: "Shift+Alt+H"
+        }
+        aorta.palette.Command {
+            id: "hierarchy.showTypeHierarchy"
+            title: "Types: Show Type Hierarchy"
+            group: "Hierarchy"
+        }
+        aorta.palette.Command {
+            id: "hierarchy.toggleDirection"
+            title: "Hierarchy: Toggle Direction"
+            group: "Hierarchy"
+        }
+        aorta.palette.Command {
+            id: "profiles.switchDefault"
+            title: "Profiles: Switch to Default Profile"
+            group: "Profiles"
+        }
+        aorta.palette.Command {
+            id: "profiles.createMinimal"
+            title: "Profiles: Create Minimal Profile"
+            group: "Profiles"
+        }
+        aorta.palette.Command {
+            id: "profiles.exportCodeProfile"
+            title: "Profiles: Export .code-profile"
+            group: "Profiles"
+        }
+        aorta.palette.Command {
+            id: "remote.parseSshConfig"
+            title: "Remote: Parse SSH Config"
+            group: "Remote"
+        }
+        aorta.palette.Command {
+            id: "remote.disconnect"
+            title: "Remote: Disconnect"
+            group: "Remote"
+        }
+        aorta.palette.Command {
+            id: "workbench.action.moveEditorToNewWindow"
+            title: "View: Move Editor into New Window"
+            group: "Window"
+        }
+        aorta.palette.Command {
+            id: "workbench.action.redockAuxiliaryWindow"
+            title: "View: Redock Auxiliary Window"
+            group: "Window"
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// CodeIndex hooks
+// ---------------------------------------------------------------------------
+
+/// Incrementally index or update one buffer in `st.code_index` and record a status note.
+pub fn WorkspaceProState.index_buffer(mut st: WorkspaceProState, path: str, text: str) {
+    let status = st.code_index.index_file(path, text)
+    let stats = st.code_index.stats()
+    match status {
+        .Indexed => {
+            st.status_note = "Indexed ${path} (${stats.active_files} file(s), ${stats.total_symbols} symbol(s))"
+        }
+        .SkippedTooLarge => {
+            st.status_note = "Skipped oversized file: ${path}"
+        }
+        .SkippedBinary => {
+            st.status_note = "Skipped binary file: ${path}"
+        }
+    }
+}
+
+/// Ranked top-K workspace symbol lookup across all indexed buffers.
+pub fn WorkspaceProState.search_workspace_symbols(
+    st: WorkspaceProState,
+    query: str,
+    limit: u64,
+) -> Vec<aorta.codeindex.SymbolHit> {
+    st.code_index.search_symbols(query, limit)
+}
+
+// ---------------------------------------------------------------------------
+// Remote hooks
+// ---------------------------------------------------------------------------
+
+/// Parse an `aorta-remote://` or `vscode-remote://` URI and compute the compact status-bar badge.
+/// Returns `false` and leaves the existing connection unchanged if `uri` is invalid.
+pub fn WorkspaceProState.set_remote_uri(mut st: WorkspaceProState, uri: str) -> bool {
+    let trimmed = uri.trim()
+    let parsed = try { aorta.remote.parse_remote_uri(trimmed)? } catch {
+        err => {
+            st.status_note = err.message()
+            return false
+        }
+    }
+    let badge = aorta.remote.authority_badge(parsed, .None, 40u64)
+    st.remote_uri = aorta.remote.format_remote_uri(parsed)
+    st.remote_badge = badge.label
+    st.status_note = badge.detail
+    true
+}
+
+/// Parse OpenSSH config text, replace `st.ssh_hosts` with concrete aliases, and return host count.
+pub fn WorkspaceProState.load_ssh_hosts(mut st: WorkspaceProState, config_text: str) -> u64 {
+    let cfg = try { aorta.remote.parse_ssh_config(config_text)? } catch {
+        err => {
+            st.ssh_hosts = []
+            st.status_note = err.message()
+            return 0
+        }
+    }
+    let hosts = aorta.remote.ssh_host_aliases(cfg)
+    let count = hosts.len()
+    st.ssh_hosts = hosts
+    st.status_note = if count == 0 {
+        "No SSH hosts found in config."
+    } else {
+        "Loaded ${count} SSH host(s)."
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Auxiliary window hooks
+// ---------------------------------------------------------------------------
+
+priv fn resolve_tab_buf_id(mut st: WorkspaceProState, tab_id: str) -> u64 {
+    if st.tab_buf_ids.get_cloned_str(tab_id) is .Some(existing) {
+        return existing
+    }
+    let id = st.next_tab_buf_id
+    st.next_tab_buf_id += 1
+    st.tab_buf_ids.insert(tab_id.clone(), id)
+    id
+}
+
+/// Detach `tab_id` into a new auxiliary window titled `title` and return the new `WindowId` value.
+pub fn WorkspaceProState.pop_out_tab(mut st: WorkspaceProState, tab_id: str, title: str) -> Option<u64> {
+    if tab_id.trim().is_empty() {
+        st.status_note = "Cannot pop out an empty tab id."
+        return .None
+    }
+    let buf_id = resolve_tab_buf_id(mut st, tab_id)
+    let main = aorta.auxwindows.WindowId.main()
+    let _ = st.aux_windows.open_tab(main, buf_id)
+    let .Some(win_id) = st.aux_windows.detach_tab(main, buf_id, 80, 60, []) else {
+        st.status_note = "Failed to detach tab ${tab_id}."
+        return .None
+    }
+    let label = if title.trim().is_empty() { tab_id.clone() } else { title.clone() }
+    let _ = st.aux_windows.set_title(win_id, label.clone())
+    st.status_note = "Opened ${label} in auxiliary window #${win_id.value}."
+    .Some(win_id.value)
+}
+
+/// Redock the focused auxiliary window (or most-recently-focused auxiliary window) into main.
+pub fn WorkspaceProState.redock_active(mut st: WorkspaceProState) -> bool {
+    let target: Option<aorta.auxwindows.WindowId> = match st.aux_windows.focused_window() {
+        .Some(id) if !id.is_main() => .Some(id)
+        _ => {
+            let pick: Option<aorta.auxwindows.WindowId> = .None
+            for id in st.aux_windows.mru_order() {
+                if !id.is_main() {
+                    pick = .Some(id)
+                    break
+                }
+            }
+            pick
+        }
+    }
+    let .Some(aux_id) = target else {
+        st.status_note = "No auxiliary window to redock."
+        return false
+    }
+    if st.aux_windows.redock_window(aux_id) {
+        st.status_note = "Redocked auxiliary window #${aux_id.value}."
+        true
+    } else {
+        st.status_note = "Failed to redock auxiliary window #${aux_id.value}."
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified palette command dispatcher
+// ---------------------------------------------------------------------------
+
+/// Execute one command from [[w18_workspace_pro_commands]].
+/// Returns `Some(message_or_payload)` when handled, or `None` for unknown command IDs.
+pub fn WorkspaceProState.run_command(
+    mut st: WorkspaceProState,
+    id: str,
+    workspace_root: str,
+) -> Option<str> {
+    match id {
+        "workspace.reindexSymbols" => {
+            let stats = st.code_index.stats()
+            let msg = "Workspace index: ${stats.active_files} file(s), ${stats.total_symbols} symbol(s)."
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "hierarchy.showCallHierarchy" => {
+            st.hierarchy_open = true
+            if st.hierarchy.kind.is_type() {
+                let _ = st.hierarchy.set_kind(.IncomingCalls)
+            }
+            let msg = "Call Hierarchy: ${st.hierarchy.kind.label()}"
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "hierarchy.showTypeHierarchy" => {
+            st.hierarchy_open = true
+            if st.hierarchy.kind.is_call() {
+                let _ = st.hierarchy.set_kind(.Supertypes)
+            }
+            let msg = "Type Hierarchy: ${st.hierarchy.kind.label()}"
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "hierarchy.toggleDirection" => {
+            let next = st.hierarchy.toggle_direction()
+            st.hierarchy_open = true
+            let msg = "Hierarchy direction: ${next.label()}"
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "profiles.switchDefault" => {
+            let msg = try {
+                let p = st.profiles.switch_profile(aorta.profiles.DEFAULT_PROFILE_ID)?
+                "Switched to profile: ${p.name}"
+            } catch {
+                err => err.format()
+            }
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "profiles.createMinimal" => {
+            let created_or_found: Option<aorta.profiles.Profile> = match st.profiles.find_by_name(aorta.profiles.TemplateKind.name(.Minimal)) {
+                .Some(existing) => .Some(existing)
+                .None => try {
+                    .Some(st.profiles.create_from_template(.Minimal, .None)?)
+                } catch {
+                    err => {
+                        let m = err.format()
+                        st.status_note = m.clone()
+                        return .Some(m)
+                    }
+                }
+            }
+            let .Some(profile) = created_or_found else { return .Some("Could not create Minimal profile.") }
+            let _ = try { st.profiles.switch_profile(profile.id)? } catch { _ => profile.clone() }
+            if !workspace_root.trim().is_empty() {
+                let _ = try { st.profiles.bind_workspace(workspace_root, profile.id)? } catch { _ => () }
+            }
+            let msg = "Active profile: ${profile.name}"
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "profiles.exportCodeProfile" => {
+            let active_id = st.profiles.active_id()
+            let json = try { st.profiles.export_code_profile(active_id)? } catch {
+                err => {
+                    let m = err.format()
+                    st.status_note = m.clone()
+                    return .Some(m)
+                }
+            }
+            st.status_note = "Exported ${st.profiles.active_profile().name} (.code-profile, ${json.len()} bytes)."
+            .Some(json)
+        }
+        "remote.parseSshConfig" => {
+            let msg = if st.ssh_hosts.is_empty() {
+                "No SSH hosts loaded. Call load_ssh_hosts with ~/.ssh/config text."
+            } else {
+                "SSH hosts (${st.ssh_hosts.len()}): ${std.text.join(st.ssh_hosts, ", ")}"
+            }
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "remote.disconnect" => {
+            st.remote_uri = ""
+            st.remote_badge = ""
+            let msg = "Disconnected from remote."
+            st.status_note = msg.clone()
+            .Some(msg)
+        }
+        "workbench.action.moveEditorToNewWindow" => {
+            let main = aorta.auxwindows.WindowId.main()
+            if st.aux_windows.active_tab_of(main) is .Some(buf_id) {
+                if st.aux_windows.detach_tab(main, buf_id, 80, 60, []) is .Some(win_id) {
+                    let _ = st.aux_windows.set_title(win_id, "Active Editor")
+                    let msg = "Moved buffer #${buf_id} to auxiliary window #${win_id.value}."
+                    st.status_note = msg.clone()
+                    return .Some(msg)
+                }
+            }
+            match st.pop_out_tab("active-editor", "Active Editor") {
+                .Some(wid) => .Some("Opened Active Editor in auxiliary window #${wid}.")
+                .None => .Some(st.status_note.clone())
+            }
+        }
+        "workbench.action.redockAuxiliaryWindow" => {
+            let _ = st.redock_active()
+            .Some(st.status_note.clone())
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless `ui.View<M>` draw helpers
+// ---------------------------------------------------------------------------
+
+/// Render the Call/Type Hierarchy panel rows into a `ui.View<M>`.
+pub fn draw_hierarchy_panel<M>(
+    st: WorkspaceProState,
+    pal: aorta.themes.Palette,
+    mut v: ui.View<M>,
+    max_rows: u64,
+) {
+    let bg_style = v.style(ui.Style { bg: .Some(col(pal.side)), pad: ui.Insets.xy(8.0, 6.0) })
+    let head_style = v.style(ui.Style {
+        color: .Some(col(pal.text))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let row_style = v.style(ui.Style {
+        color: .Some(col(pal.text))
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let sel_style = v.style(ui.Style {
+        color: .Some(col(pal.text))
+        bg: .Some(col(pal.select))
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let muted_style = v.style(ui.Style {
+        color: .Some(col(pal.muted))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    v.col("w18-hierarchy-panel", ui.Box { w: .Fill, h: .Hug, style: bg_style }) { mut v =>
+        v.text_box("w18-hierarchy-head", st.hierarchy.kind.label(), .Fill, .Fixed(22.0), head_style)
+        if !st.hierarchy_open || st.hierarchy.is_empty() {
+            v.text_box("w18-hierarchy-empty", "No hierarchy items loaded.", .Fill, .Fixed(20.0), muted_style)
+            return
+        }
+        let window = st.hierarchy.visible_window(max_rows)
+        let i: u64 = 0
+        while i < window.rows.len() {
+            let r = window.rows[i]
+            let marker = match r.chevron {
+                .Expanded => "v "
+                .Collapsed => "> "
+                .Loading => "... "
+                .None => "  "
+            }
+            let cycle_tag = if r.is_cycle { " [cycle]" } else { "" }
+            let calls_tag = if r.call_site_badge.is_empty() { "" } else { " (${r.call_site_badge})" }
+            let label = "${marker}[${r.kind_badge}] ${r.name}${calls_tag}${cycle_tag}  ${r.subtitle}"
+            let st_row = if r.selected { sel_style } else { row_style }
+            v.text_box("w18-hrow-${r.node_id}", label, .Fill, .Fixed(20.0), st_row)
+            i += 1
+        }
+    }
+}
+
+/// Render the compact remote authority badge for the status bar (`SSH: host`, `WSL: distro`, ...).
+pub fn draw_remote_status_badge<M>(
+    st: WorkspaceProState,
+    pal: aorta.themes.Palette,
+    mut v: ui.View<M>,
+) {
+    let active = !st.remote_badge.is_empty()
+    let bg = if active { col(pal.accent) } else { col(pal.hover) }
+    let fg = if active { col(pal.bg) } else { col(pal.muted) }
+    let badge_style = v.style(ui.Style {
+        color: .Some(fg)
+        bg: .Some(bg)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        radius: 3.0
+        pad: ui.Insets.xy(8.0, 2.0)
+    })
+    let text = if active { st.remote_badge.clone() } else { "Local" }
+    v.text_box("w18-remote-badge", text, .Hug, .Fixed(20.0), badge_style)
+}
+
+/// Render a compact summary strip of the active profile, total profiles, and workspace bindings.
+pub fn draw_profiles_summary<M>(
+    st: WorkspaceProState,
+    pal: aorta.themes.Palette,
+    mut v: ui.View<M>,
+) {
+    let box_style = v.style(ui.Style {
+        bg: .Some(col(pal.raised))
+        pad: ui.Insets.xy(8.0, 4.0)
+        radius: 3.0
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(col(pal.text))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let meta_style = v.style(ui.Style {
+        color: .Some(col(pal.muted))
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+    })
+    let active = st.profiles.active_profile()
+    let count = st.profiles.len()
+    let bound = st.profiles.bindings.len()
+    v.row("w18-profiles-summary", ui.Box { w: .Fill, h: .Fixed(26.0), style: box_style }) { mut v =>
+        v.text_box("w18-profile-active", "Profile: ${active.name}", .Hug, .Fixed(18.0), title_style)
+        v.spacer("w18-profile-gap", .Fixed(10.0), .Fixed(1.0))
+        v.text_box("w18-profile-meta", "${count} profile(s) · ${bound} binding(s)", .Hug, .Fixed(18.0), meta_style)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native tests (`w18_workspace_pro: ...`)
+// ---------------------------------------------------------------------------
+
+priv fn assert_storable<T: std.Storable>(_: T) {}
+
+priv fn sample_item(name: str, uri: str, line: u64, kind: u64) -> aorta.hierarchy.HierarchyItem {
+    aorta.hierarchy.HierarchyItem {
+        name: name.clone()
+        kind
+        uri: uri.clone()
+        range: aorta.hierarchy.Range.span(line, 0, line + 5, 1)
+        selection_range: aorta.hierarchy.Range.span(line, 4, line, 4 + name.len())
+    }
+}
+
+test "w18_workspace_pro: state satisfies std.Storable and command catalog covers all 11 ids" {
+    let st = WorkspaceProState.new()
+    assert_storable<WorkspaceProState>(st)
+    assert !st.hierarchy_open
+    assert st.profiles.active_id() == aorta.profiles.DEFAULT_PROFILE_ID
+    assert st.remote_uri.is_empty() && st.remote_badge.is_empty()
+    assert st.ssh_hosts.is_empty()
+    assert st.aux_windows.window_count() == 1
+    assert st.aux_windows.aux_window_count() == 0
+
+    let cmds = w18_workspace_pro_commands()
+    let expected = [
+        "workspace.reindexSymbols"
+        "hierarchy.showCallHierarchy"
+        "hierarchy.showTypeHierarchy"
+        "hierarchy.toggleDirection"
+        "profiles.switchDefault"
+        "profiles.createMinimal"
+        "profiles.exportCodeProfile"
+        "remote.parseSshConfig"
+        "remote.disconnect"
+        "workbench.action.moveEditorToNewWindow"
+        "workbench.action.redockAuxiliaryWindow"
+    ]
+    assert cmds.len() == expected.len()
+    for id in expected {
+        let found = false
+        for c in cmds {
+            if c.id == id {
+                found = true
+                assert !c.title.is_empty() && !c.group.is_empty()
+            }
+        }
+        assert found
+    }
+    assert st.run_command("unknown.command", "") is .None
+}
+
+test "w18_workspace_pro: codeindex trigram prefilter, symbol extraction, reindex and top-K search" {
+    let st = WorkspaceProState.new()
+    st.index_buffer("src/engine.blood", "pub struct WorkspaceEngine {}\npub fn render_frame() {}\nfn helper_calc() {}\n")
+    st.index_buffer("src/util.rs", "pub struct FrameTimer {}\npub fn compute_delta() {}\n")
+    st.index_buffer("assets/blob.bin", "abc\0def")
+
+    let stats = st.code_index.stats()
+    assert stats.active_files == 2
+    assert stats.total_symbols >= 5
+    assert st.status_note.contains("Skipped binary")
+
+    // Trigram candidate query hits only the matching file.
+    let cand_paths = st.code_index.query_paths("WorkspaceEngine")
+    assert cand_paths.len() == 1 && cand_paths[0] == "src/engine.blood"
+
+    // Top-K workspace symbol ranking puts exact/camel match first and obeys limit.
+    let hits = st.search_workspace_symbols("WorkspaceEngine", 2)
+    assert hits.len() >= 1 && hits[0].name == "WorkspaceEngine"
+    assert hits[0].path == "src/engine.blood"
+    let capped = st.search_workspace_symbols("e", 2)
+    assert capped.len() == 2
+
+    // Reindexing the same path updates symbols incrementally without duplicating file slots.
+    st.index_buffer("src/engine.blood", "pub fn build_scene() {}\n")
+    assert st.code_index.stats().active_files == 2
+    assert st.search_workspace_symbols("build_scene", 5).len() == 1
+    assert st.code_index.query_paths("WorkspaceEngine").is_empty()
+
+    let reindex_note = st.run_command("workspace.reindexSymbols", "")
+    assert reindex_note is .Some(msg) && msg.contains("2 file(s)")
+}
+
+test "w18_workspace_pro: call and type hierarchy navigation, cycle guard, toggle and headless draw" {
+    let st = WorkspaceProState.new()
+    let root = sample_item("dispatch", "file:///repo/src/main.blood", 10, 12)
+    let caller = sample_item("handle_event", "file:///repo/src/app.blood", 42, 12)
+    let recursive = sample_item("dispatch", "file:///repo/src/main.blood", 10, 12)
+    st.hierarchy = aorta.hierarchy.HierarchyTree.from_single(.IncomingCalls, root)
+    assert st.hierarchy.expand(0) is .NeedsFetch
+    assert st.hierarchy.set_incoming_calls(0, [
+        aorta.hierarchy.IncomingCall {
+            from: caller
+            call_site: aorta.hierarchy.CallSite.new([aorta.hierarchy.Range.span(44, 2, 44, 10)])
+        }
+        aorta.hierarchy.IncomingCall {
+            from: recursive
+            call_site: aorta.hierarchy.CallSite.empty()
+        }
+    ])
+
+    let rows = st.hierarchy.visible_rows()
+    assert rows.len() == 3
+    assert rows[1].name == "handle_event" && rows[1].call_site_badge == "1"
+    assert rows[2].is_cycle && !st.hierarchy.can_expand(rows[2].node_id)
+
+    let nav = st.hierarchy.on_nav(.Down)
+    assert nav.handled && nav.changed
+    assert st.hierarchy.selected_item() is .Some(sel) && sel.name == "handle_event"
+
+    assert st.run_command("hierarchy.showCallHierarchy", "") is .Some(_)
+    assert st.hierarchy_open && st.hierarchy.kind == .IncomingCalls
+
+    // Headless render of populated hierarchy panel.
+    let pal = aorta.themes.dark_modern()
+    let v1 = ui.View.new<u64>(128, 360.0, 400.0)
+    draw_hierarchy_panel<u64>(st, pal, mut v1, 20)
+    ui.View.finish_build(v1)
+
+    // Direction toggle swaps IncomingCalls <-> OutgoingCalls.
+    let dir_msg = st.run_command("hierarchy.toggleDirection", "")
+    assert dir_msg is .Some(m) && m.contains("Outgoing Calls")
+    assert st.hierarchy.kind == .OutgoingCalls
+
+    // Switching to Type Hierarchy switches family to Supertypes <-> Subtypes.
+    let type_msg = st.run_command("hierarchy.showTypeHierarchy", "")
+    assert type_msg is .Some(m) && m.contains("Supertypes")
+    assert st.hierarchy.kind == .Supertypes
+    assert st.hierarchy.toggle_direction() == .Subtypes
+}
+
+test "w18_workspace_pro: profiles CRUD, workspace binding, .code-profile round-trip and headless draw" {
+    let st = WorkspaceProState.new()
+    assert st.profiles.len() == 1
+
+    // Create Minimal via command and bind Windows-style path.
+    let created = st.run_command("profiles.createMinimal", "C:\\work\\MyRepo\\.")
+    assert created is .Some(m) && m.contains("Minimal")
+    assert st.profiles.len() == 2
+    let active = st.profiles.active_profile()
+    assert active.name == "Minimal"
+    // Case/slash-insensitive Windows binding lookup.
+    assert st.profiles.profile_for_workspace("c:/work/myrepo").id == active.id
+
+    // Export .code-profile JSON via command and re-import under Rename policy.
+    let .Some(exported) = st.run_command("profiles.exportCodeProfile", "") else {
+        assert false
+        return
+    }
+    assert exported.contains("\"name\": \"Minimal\"")
+    let imported = try {
+        st.profiles.import_code_profile(exported, .Rename)?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert imported.name == "Minimal (2)"
+    assert st.profiles.len() == 3
+
+    // Switch back to Default via command.
+    assert st.run_command("profiles.switchDefault", "") is .Some(_)
+    assert st.profiles.active_id() == aorta.profiles.DEFAULT_PROFILE_ID
+
+    // Deleting the bound profile cleanly rebinds workspace back to Default.
+    let _ = try { st.profiles.delete_profile(active.id)? } catch { _ => { assert false; return } }
+    assert st.profiles.profile_for_workspace("C:\\work\\MyRepo").id == aorta.profiles.DEFAULT_PROFILE_ID
+
+    // Headless render of profiles summary bar.
+    let v = ui.View.new<u64>(64, 480.0, 40.0)
+    draw_profiles_summary<u64>(st, aorta.themes.dark_modern(), mut v)
+    ui.View.finish_build(v)
+}
+
+test "w18_workspace_pro: remote SSH config parse, WSL path conversion, URI badge and headless draw" {
+    let st = WorkspaceProState.new()
+    let cfg = "Host prod-box\n    HostName 10.0.0.8\n    User deploy\nHost dev-wsl\n    HostName localhost\nHost *\n    ServerAliveInterval 30\n"
+    assert st.load_ssh_hosts(cfg) == 2
+    assert st.ssh_hosts[0] == "prod-box" && st.ssh_hosts[1] == "dev-wsl"
+    let ssh_note = st.run_command("remote.parseSshConfig", "")
+    assert ssh_note is .Some(m) && m.contains("prod-box")
+
+    // Invalid SSH config clears hosts and records error.
+    assert st.load_ssh_hosts("Host \"unterminated") == 0
+    assert st.ssh_hosts.is_empty()
+
+    // WSL path round-trip.
+    let wsl_path = try { aorta.remote.windows_to_wsl_path("C:\\Users\\dev\\repo")? } catch {
+        _ => { assert false; return }
+    }
+    assert wsl_path == "/mnt/c/Users/dev/repo"
+    let win_path = try { aorta.remote.wsl_to_windows_path(wsl_path, .None)? } catch {
+        _ => { assert false; return }
+    }
+    assert win_path == "C:\\Users\\dev\\repo"
+
+    // aorta-remote:// URI parse + badge computation.
+    assert st.set_remote_uri("aorta-remote://ssh-remote+prod-box/srv/app")
+    assert st.remote_badge == "SSH: prod-box"
+    assert st.remote_uri.starts_with("aorta-remote://ssh-remote+prod-box")
+
+    // Headless render of active badge.
+    let pal = aorta.themes.light_modern()
+    let v_on = ui.View.new<u64>(64, 240.0, 32.0)
+    draw_remote_status_badge<u64>(st, pal, mut v_on)
+    ui.View.finish_build(v_on)
+
+    // Invalid URI leaves previous valid connection intact.
+    assert !st.set_remote_uri("http://example.com/not-remote")
+    assert st.remote_badge == "SSH: prod-box"
+
+    // WSL authority badge and disconnect command.
+    assert st.set_remote_uri("aorta-remote://wsl+Ubuntu-24.04/home/dev/aorta")
+    assert st.remote_badge == "WSL: Ubuntu-24.04"
+    let disc = st.run_command("remote.disconnect", "")
+    assert disc is .Some(m) && m.contains("Disconnected")
+    assert st.remote_uri.is_empty() && st.remote_badge.is_empty()
+
+    // Headless render of Local fallback badge.
+    let v_off = ui.View.new<u64>(64, 240.0, 32.0)
+    draw_remote_status_badge<u64>(st, pal, mut v_off)
+    ui.View.finish_build(v_off)
+}
+
+test "w18_workspace_pro: auxwindows pop-out, bounds clamping, and redock active" {
+    let st = WorkspaceProState.new()
+    let .Some(win_id) = st.pop_out_tab("tab-editor-1", "main.blood") else {
+        assert false
+        return
+    }
+    assert win_id > 0
+    assert st.aux_windows.aux_window_count() == 1
+    let aux = aorta.auxwindows.WindowId.new(win_id)
+    assert st.aux_windows.title_of(aux) == "main.blood"
+    assert st.aux_windows.focused_window() == .Some(aux)
+
+    // Clamp off-screen bounds onto a secondary monitor with negative X origin.
+    let left_mon = aorta.auxwindows.Monitor { x: -1920, y: 0, w: 1920, h: 1080 }
+    let primary = aorta.auxwindows.Monitor { x: 0, y: 0, w: 1920, h: 1080 }
+    let off = aorta.auxwindows.WindowBounds { x: -2400, y: -120, w: 800, h: 600 }
+    assert st.aux_windows.set_bounds(aux, off, [left_mon, primary])
+    let .Some(clamped) = st.aux_windows.bounds_of(aux) else { assert false; return }
+    assert clamped.x >= left_mon.x && clamped.y >= left_mon.y
+    assert clamped.right() <= left_mon.x + left_mon.w
+    assert clamped.bottom() <= left_mon.y + left_mon.h
+
+    // Redock active returns tabs to main window and closes the auxiliary window.
+    assert st.redock_active()
+    assert st.aux_windows.aux_window_count() == 0
+    assert st.aux_windows.tab_count(aorta.auxwindows.WindowId.main()) == 1
+    assert !st.redock_active()
+
+    // Command palette pop-out and redock round-trip.
+    assert st.run_command("workbench.action.moveEditorToNewWindow", "") is .Some(_)
+    assert st.aux_windows.aux_window_count() == 1
+    let redock_msg = st.run_command("workbench.action.redockAuxiliaryWindow", "")
+    assert redock_msg is .Some(m) && m.contains("Redocked")
+    assert st.aux_windows.aux_window_count() == 0
+}

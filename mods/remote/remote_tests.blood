@@ -1,0 +1,490 @@
+/// Native tests for `aorta.remote` (SSH config, WSL & Dev Containers, Remote URIs & badges).
+/// Pure tests plus two TempDir load tests; never spawns ssh/wsl/docker or touches user files.
+namespace aorta.remote
+
+test "ssh config parses all supported directives, comments, quotes and equals syntax" {
+    let text = concat_lines([
+        "# global defaults",
+        "ServerAliveInterval 30",
+        "ForwardAgent no",
+        "Host prod",
+        "    HostName = \"prod.internal\" # inline comment",
+        "    User deploy",
+        "    Port 2222",
+        "    IdentityFile \"/keys/prod # key\"",
+        "    ProxyJump bastion:2200",
+        "    ForwardAgent yes",
+        "    LocalForward 8080 localhost:80",
+        "    RemoteForward 9000 127.0.0.1:3000",
+        "    Compression = yes",
+    ])
+    let cfg = parse_ssh_config(text)?
+    assert cfg.blocks.len() == 2
+    let r = resolve_ssh_host(cfg, "prod")?
+    assert r.alias == "prod"
+    assert r.hostname == "prod.internal"
+    assert r.user == .Some("deploy")
+    assert r.port == .Some(2222u16)
+    assert r.identity_files == ["/keys/prod # key"]
+    assert r.proxy_jump == .Some("bastion:2200")
+    // Global ForwardAgent no came first before Host prod ForwardAgent yes!
+    assert r.forward_agent == .Some(false)
+    assert r.local_forwards == [SshForward { bind_spec: "8080", target: "localhost:80" }]
+    assert r.remote_forwards == [SshForward { bind_spec: "9000", target: "127.0.0.1:3000" }]
+    assert r.options == [
+        SshOption { key: "ServerAliveInterval", value: "30" },
+        SshOption { key: "Compression", value: "yes" },
+    ]
+}
+
+priv fn concat_lines(lines: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    for l in lines {
+        out.push_str(l)
+        out.push_str("\n")
+    }
+    out.finish()
+}
+
+test "ssh first-match-wins resolution and accumulated identities and forwards" {
+    let cfg = parse_ssh_config(concat_lines([
+        "Host app",
+        "    HostName one.example",
+        "    User alice",
+        "    Port 2201",
+        "    ProxyJump jump1",
+        "    ForwardAgent yes",
+        "    IdentityFile ~/.ssh/id_one",
+        "    LocalForward 127.0.0.1:8080 10.0.0.5:80",
+        "",
+        "Host app",
+        "    HostName two.example",
+        "    User bob",
+        "    Port 2202",
+        "    ProxyJump jump2",
+        "    ForwardAgent no",
+        "    IdentityFile ~/.ssh/id_two",
+        "    LocalForward 8443 10.0.0.5:443",
+        "    RemoteForward 9090 localhost:9090",
+        "",
+        "Host *",
+        "    User fallback",
+        "    IdentityFile ~/.ssh/id_fallback",
+        "    ServerAliveInterval 60",
+    ]))?
+
+    let r = resolve_ssh_host(cfg, "app")?
+    assert r.hostname == "one.example"
+    assert r.user == .Some("alice")
+    assert r.port == .Some(2201u16)
+    assert r.proxy_jump == .Some("jump1")
+    assert r.forward_agent == .Some(true)
+    assert r.identity_files == ["~/.ssh/id_one", "~/.ssh/id_two", "~/.ssh/id_fallback"]
+    assert r.local_forwards == [
+        SshForward { bind_spec: "127.0.0.1:8080", target: "10.0.0.5:80" },
+        SshForward { bind_spec: "8443", target: "10.0.0.5:443" },
+    ]
+    assert r.remote_forwards == [SshForward { bind_spec: "9090", target: "localhost:9090" }]
+    assert r.options == [SshOption { key: "ServerAliveInterval", value: "60" }]
+
+    // Direct unknown host falls back to Host * and keeps hostname == alias.
+    let direct = resolve_ssh_host(cfg, "direct.example")?
+    assert direct.hostname == "direct.example"
+    assert direct.user == .Some("fallback")
+    assert direct.identity_files == ["~/.ssh/id_fallback"]
+}
+
+test "ssh wildcard matching with *, ?, character classes and !pattern negation" {
+    assert ssh_glob_match("web-*", "web-01")
+    assert !ssh_glob_match("web-*", "db-01")
+    assert ssh_glob_match("db-?", "db-1")
+    assert !ssh_glob_match("db-?", "db-12")
+    assert ssh_glob_match("node[0-9]", "node4")
+    assert !ssh_glob_match("node[!0-9]", "node4")
+
+    let cfg = parse_ssh_config(concat_lines([
+        "Host web-* !web-canary",
+        "    User www",
+        "    Port 2222",
+        "Host web-canary",
+        "    User canary",
+        "Host app-?",
+        "    User appuser",
+        "Host !onlyneg",
+        "    User should-never-apply",
+        "Host *",
+        "    User default",
+    ]))?
+
+    assert resolve_ssh_host(cfg, "web-1")?.user == .Some("www")
+    assert resolve_ssh_host(cfg, "web-canary")?.user == .Some("canary")
+    assert resolve_ssh_host(cfg, "app-a")?.user == .Some("appuser")
+    assert resolve_ssh_host(cfg, "onlyneg")?.user == .Some("default")
+}
+
+test "ssh_host_aliases returns concrete aliases in order without duplicates" {
+    let cfg = parse_ssh_config(concat_lines([
+        "Host alpha",
+        "    HostName 10.0.0.1",
+        "Host beta gamma alpha",
+        "    User shared",
+        "Host web-* !web-db",
+        "    User web",
+        "Host *.corp",
+        "    ProxyJump bastion",
+    ]))?
+    assert ssh_host_aliases(cfg) == ["alpha", "beta", "gamma"]
+}
+
+test "ssh validation prevents shell/option injection, bad ports and unsupported directives" {
+    let empty_cfg = parse_ssh_config("")?
+    for bad in ["", "-oProxyCommand=id", "host;rm", "a b", "web-*", "user@host", "a?b"] {
+        let failed = try { let _ = resolve_ssh_host(empty_cfg, bad)?; false } catch { _ => true }
+        assert failed
+    }
+
+    let bad_port = try {
+        let _ = resolve_ssh_host(parse_ssh_config("Host x\n Port 70000\n")?, "x")?
+        false
+    } catch { _ => true }
+    assert bad_port
+
+    let bad_jump = try {
+        let _ = resolve_ssh_host(parse_ssh_config("Host x\n ProxyJump \"jump;id\"\n")?, "x")?
+        false
+    } catch { _ => true }
+    assert bad_jump
+
+    let bad_fa = try {
+        let _ = resolve_ssh_host(parse_ssh_config("Host x\n ForwardAgent maybe\n")?, "x")?
+        false
+    } catch { _ => true }
+    assert bad_fa
+
+    let bad_inc: RemoteError = try {
+        let _ = parse_ssh_config("Include ~/.ssh/other\n")?
+        .EmptyInput { what: "none" }
+    } catch { e => e }
+    assert bad_inc is .UnsupportedSshDirective { .. }
+}
+
+test "safe ssh argv builder emits independent elements with -F none, -J, -A, -L, -R and --" {
+    let cfg = parse_ssh_config(concat_lines([
+        "Host prod",
+        "    HostName 192.0.2.50",
+        "    User ops",
+        "    Port 2202",
+        "    ProxyJump bastion.internal",
+        "    ForwardAgent yes",
+        "    IdentityFile \"/keys/my key\"",
+        "    LocalForward 8080 localhost:80",
+        "    RemoteForward 9000 127.0.0.1:3000",
+        "    ServerAliveInterval 15",
+    ]))?
+    let r = resolve_ssh_host(cfg, "prod")?
+    assert build_ssh_args(r)? == [
+        "-F", "none",
+        "-l", "ops",
+        "-p", "2202",
+        "-J", "bastion.internal",
+        "-A",
+        "-i", "/keys/my key",
+        "-L", "8080:localhost:80",
+        "-R", "9000:127.0.0.1:3000",
+        "-o", "ServerAliveInterval=15",
+        "--",
+        "192.0.2.50",
+    ]
+    assert build_ssh_argv(r, "ssh", ["uname", "-a"])? == [
+        "ssh",
+        "-F", "none",
+        "-l", "ops",
+        "-p", "2202",
+        "-J", "bastion.internal",
+        "-A",
+        "-i", "/keys/my key",
+        "-L", "8080:localhost:80",
+        "-R", "9000:127.0.0.1:3000",
+        "-o", "ServerAliveInterval=15",
+        "--",
+        "192.0.2.50",
+        "uname",
+        "-a",
+    ]
+}
+
+test "load_ssh_config reads config file from TempDir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-remote-ssh")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "config")
+        std.sys.write_text(path, "Host dev\n  HostName dev.local\n  User devuser\n  ProxyJump gw\n")?
+        let cfg = load_ssh_config(path)?
+        let r = resolve_ssh_host(cfg, "dev")?
+        assert r.hostname == "dev.local"
+        assert r.user == .Some("devuser")
+        assert r.proxy_jump == .Some("gw")
+    }
+}
+
+priv fn to_utf16le_bytes(text: str, with_bom: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if with_bom {
+        out.push_byte(0xFFu8)
+        out.push_byte(0xFEu8)
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(text.byte(i))
+        out.push_byte(0u8)
+        i += 1
+    }
+    out.into_vec()
+}
+
+test "wsl list parser decodes UTF-16LE with BOM" {
+    let sample = "  NAME                   STATE           VERSION\r\n* Ubuntu-22.04           Running         2\r\n  Debian                 Stopped         2\r\n"
+    let raw = to_utf16le_bytes(sample, true)
+    let distros = parse_wsl_list(raw.view_of())?
+    assert distros == [
+        WslDistro { name: "Ubuntu-22.04", is_default: true, state: .Running, version: 2u8 },
+        WslDistro { name: "Debian", is_default: false, state: .Stopped, version: 2u8 },
+    ]
+}
+
+test "wsl list parser decodes UTF-16LE NUL-interleaved without BOM" {
+    let sample = "  NAME            STATE           VERSION\r\n* Alpine          Installing      2\r\n  Ubuntu-18.04    Stopped         1\r\n"
+    let raw = to_utf16le_bytes(sample, false)
+    let distros = parse_wsl_list(raw.view_of())?
+    assert distros == [
+        WslDistro { name: "Alpine", is_default: true, state: .Installing, version: 2u8 },
+        WslDistro { name: "Ubuntu-18.04", is_default: false, state: .Stopped, version: 1u8 },
+    ]
+}
+
+test "wsl list parser decodes UTF-8 with and without BOM and rejects odd UTF-16LE" {
+    let utf8_bom = "\u{FEFF}  NAME      STATE   VERSION\n* NixOS     Running 2\n"
+    let d1 = parse_wsl_list(std.bytes.of_str(utf8_bom).view_of())?
+    assert d1 == [WslDistro { name: "NixOS", is_default: true, state: .Running, version: 2u8 }]
+
+    let utf8_plain = "  NAME      STATE   VERSION\n  kali      Stopped 2\n"
+    let d2 = parse_wsl_list(std.bytes.of_str(utf8_plain).view_of())?
+    assert d2 == [WslDistro { name: "kali", is_default: false, state: .Stopped, version: 2u8 }]
+
+    let odd_bytes: [u8; 3] = [0xFFu8, 0xFEu8, 0x41u8]
+    let failed = try { let _ = parse_wsl_list(odd_bytes)?; false } catch { _ => true }
+    assert failed
+}
+
+test "windows_to_wsl_path converts drive paths, extended prefixes and WSL UNC paths" {
+    assert windows_to_wsl_path("C:\\Users\\alice\\repo")? == "/mnt/c/Users/alice/repo"
+    assert windows_to_wsl_path("D:/work/aorta")? == "/mnt/d/work/aorta"
+    assert windows_to_wsl_path("C:\\")? == "/mnt/c"
+    assert windows_to_wsl_path("\\\\?\\E:\\data\\file.txt")? == "/mnt/e/data/file.txt"
+    assert windows_to_wsl_path("\\\\wsl.localhost\\Ubuntu-22.04\\home\\alice\\proj")? == "/home/alice/proj"
+    assert windows_to_wsl_path("\\\\wsl$\\Debian\\etc\\hosts")? == "/etc/hosts"
+
+    let bad_unc = try { let _ = windows_to_wsl_path("\\\\fileserver\\share\\a")?; false } catch { _ => true }
+    assert bad_unc
+    let bad_rel = try { let _ = windows_to_wsl_path("relative\\path")?; false } catch { _ => true }
+    assert bad_rel
+}
+
+test "wsl_to_windows_path converts /mnt/x paths, avoids /mnt/cdrom and maps native paths with distro" {
+    assert wsl_to_windows_path("/mnt/c/Users/alice/repo")? == "C:\\Users\\alice\\repo"
+    assert wsl_to_windows_path("/mnt/d")? == "D:\\"
+    assert wsl_to_windows_path("/mnt/d/")? == "D:\\"
+    assert wsl_to_windows_path("/home/alice/proj", .Some("Ubuntu-22.04"))? == "\\\\wsl.localhost\\Ubuntu-22.04\\home\\alice\\proj"
+    assert wsl_to_windows_path("/mnt/cdrom/iso", .Some("Ubuntu"))? == "\\\\wsl.localhost\\Ubuntu\\mnt\\cdrom\\iso"
+
+    let no_distro = try { let _ = wsl_to_windows_path("/home/alice/proj")?; false } catch { _ => true }
+    assert no_distro
+}
+
+test "wsl argv builder creates -d <distro> --cd <dir> -- <cmd> and rejects injection" {
+    assert build_wsl_args("Ubuntu-22.04", .Some("/home/alice/app"))? == ["-d", "Ubuntu-22.04", "--cd", "/home/alice/app"]
+    assert build_wsl_argv("Debian", .Some("/srv"), ["ls", "-la"])? == ["wsl.exe", "-d", "Debian", "--cd", "/srv", "--", "ls", "-la"]
+
+    let bad_distro = try { let _ = build_wsl_args("-e sh")?; false } catch { _ => true }
+    assert bad_distro
+    let bad_dir = try { let _ = build_wsl_args("Ubuntu", .Some("--cd=/bad"))?; false } catch { _ => true }
+    assert bad_dir
+}
+
+test "devcontainer.json JSONC parser handles BOM, comments, trailing commas, image, forwardPorts and extensions" {
+    let jsonc = concat_lines([
+        "\u{FEFF}// Dev container config",
+        "{",
+        "  /* basic image",
+        "     with comments */",
+        "  \"name\": \"Rust + Blood\",",
+        "  \"image\": \"mcr.microsoft.com/devcontainers/rust:1\",",
+        "  \"workspaceFolder\": \"/workspaces/aorta\",",
+        "  \"remoteUser\": \"vscode\",",
+        "  \"forwardPorts\": [3000, \"8080\", \"db:5432\",],",
+        "  \"remoteEnv\": {",
+        "    \"RUST_LOG\": \"info\",",
+        "    \"OLD_VAR\": null,",
+        "  },",
+        "  \"customizations\": {",
+        "    \"vscode\": {",
+        "      \"extensions\": [\"rust-lang.rust-analyzer\", \"tamasfe.even-better-toml\",],",
+        "    },",
+        "  },",
+        "}",
+    ])
+    let dc = parse_devcontainer_jsonc(jsonc)?
+    assert dc.name == .Some("Rust + Blood")
+    assert dc.image == .Some("mcr.microsoft.com/devcontainers/rust:1")
+    assert dc.workspace_folder == .Some("/workspaces/aorta")
+    assert dc.remote_user == .Some("vscode")
+    assert dc.forward_ports == [
+        .Port { port: 3000u16 },
+        .Port { port: 8080u16 },
+        .HostPort { host: "db", port: 5432u16 },
+    ]
+    assert dc.remote_env == [
+        DevContainerEnv { key: "RUST_LOG", value: .Some("info") },
+        DevContainerEnv { key: "OLD_VAR", value: .None },
+    ]
+    assert dc.vscode_extensions == ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"]
+}
+
+test "devcontainer.json JSONC parser handles build, compose, features and lifecycle commands" {
+    let jsonc = concat_lines([
+        "{",
+        "  \"name\": \"Compose Dev\",",
+        "  \"build\": {",
+        "    \"dockerfile\": \"Dockerfile.dev\",",
+        "    \"context\": \"..\",",
+        "    \"target\": \"dev\",",
+        "    \"args\": { \"VARIANT\": \"bookworm\" },",
+        "  },",
+        "  \"dockerComposeFile\": [\"docker-compose.yml\", \"docker-compose.override.yml\"],",
+        "  \"service\": \"app\",",
+        "  \"features\": {",
+        "    \"ghcr.io/devcontainers/features/git:1\": {},",
+        "    \"ghcr.io/devcontainers/features/node:1\": { \"version\": \"20\" },",
+        "  },",
+        "  \"extensions\": [\"ms-vscode.cpptools\"],",
+        "  \"postCreateCommand\": [\"cargo\", \"fetch\"],",
+        "  \"postStartCommand\": \"echo ready\",",
+        "  \"postAttachCommand\": { \"lint\": \"cargo clippy\", \"test\": \"cargo test\" },",
+        "  \"shutdownAction\": \"stopCompose\"",
+        "}",
+    ])
+    let dc = parse_devcontainer_jsonc(jsonc)?
+    assert dc.build == .Some(DevContainerBuild {
+        dockerfile: .Some("Dockerfile.dev"),
+        context: .Some(".."),
+        target: .Some("dev"),
+        args: [DevContainerEnv { key: "VARIANT", value: .Some("bookworm") }],
+    })
+    assert dc.docker_compose_files == ["docker-compose.yml", "docker-compose.override.yml"]
+    assert dc.service == .Some("app")
+    assert dc.features == [
+        "ghcr.io/devcontainers/features/git:1",
+        "ghcr.io/devcontainers/features/node:1",
+    ]
+    assert dc.vscode_extensions == ["ms-vscode.cpptools"]
+    assert dc.post_create_command == .Some(.Args { args: ["cargo", "fetch"] })
+    assert dc.post_start_command == .Some(.Shell { command: "echo ready" })
+    assert dc.post_attach_command == .Some(.Parallel {
+        entries: [
+            DevContainerNamedCommand { name: "lint", command: "cargo clippy" },
+            DevContainerNamedCommand { name: "test", command: "cargo test" },
+        ],
+    })
+    assert dc.shutdown_action == .Some("stopCompose")
+}
+
+test "devcontainer.json parser rejects invalid JSONC with line/column and bad types" {
+    let err: RemoteError = try {
+        let _ = parse_devcontainer_jsonc("{\n  \"name\": \"ok\",\n  \"forwardPorts\": [99999]\n}")?
+        .EmptyInput { what: "none" }
+    } catch { e => e }
+    assert err is .InvalidDevContainer { .. }
+
+    let syn_err: RemoteError = try {
+        let _ = parse_devcontainer_jsonc("{\n  \"name\": @\n}")?
+        .EmptyInput { what: "none" }
+    } catch { e => e }
+    assert syn_err is .JsonParseError { line: 2u64, column: 11u64, .. }
+}
+
+test "remote URI codec parses and formats aorta-remote:// and vscode-remote:// URIs" {
+    let u1 = parse_remote_uri("aorta-remote://ssh-remote+prod-box/home/deploy/app")?
+    assert u1.scheme == .AortaRemote
+    assert u1.authority == .SshRemote { host: "prod-box" }
+    assert u1.path == "/home/deploy/app"
+    assert format_remote_uri(u1) == "aorta-remote://ssh-remote+prod-box/home/deploy/app"
+
+    let u2 = parse_remote_uri("vscode-remote://wsl+Ubuntu%2022.04/home/alice/my%20repo?open=1#L12")?
+    assert u2.scheme == .VscodeRemote
+    assert u2.authority == .Wsl { distro: "Ubuntu 22.04" }
+    assert u2.path == "/home/alice/my repo"
+    assert u2.query == .Some("open=1")
+    assert u2.fragment == .Some("L12")
+    assert format_remote_uri(u2) == "vscode-remote://wsl+Ubuntu%2022.04/home/alice/my%20repo?open%3D1#L12"
+
+    let hex_payload = encode_devcontainer_hex("{\"hostPath\":\"/workspaces/aorta\"}")
+    let u3 = parse_remote_uri("vscode-remote://dev-container+${hex_payload}/workspaces/aorta")?
+    assert u3.authority == .DevContainer { target: hex_payload.clone() }
+    assert format_remote_uri(u3) == "vscode-remote://dev-container+${hex_payload}/workspaces/aorta"
+}
+
+test "remote URI codec rejects invalid schemes, empty authorities, bad escapes and NUL bytes" {
+    for bad in [
+        "",
+        "http://ssh-remote+prod/app",
+        "aorta-remote://unknown+prod/app",
+        "aorta-remote://ssh-remote+/app",
+        "vscode-remote://wsl+/home",
+        "aorta-remote://dev-container+/work",
+        "aorta-remote://ssh-remote+prod/bad%ZZpath",
+        "aorta-remote://ssh-remote+prod/nul%00byte",
+    ] {
+        let failed = try { let _ = parse_remote_uri(bad)?; false } catch { _ => true }
+        assert failed
+    }
+}
+
+test "dev-container authority decoding and compact status-bar authority badges" {
+    let u_ssh = parse_remote_uri("aorta-remote://ssh-remote+prod-api/srv/app")?
+    let b_ssh = authority_badge(u_ssh)
+    assert b_ssh.kind == .Ssh
+    assert b_ssh.label == "SSH: prod-api"
+    assert b_ssh.detail == "Remote SSH: prod-api (/srv/app)"
+
+    let u_wsl = parse_remote_uri("vscode-remote://wsl+Ubuntu-22.04/home/alice")?
+    let b_wsl = authority_badge(u_wsl)
+    assert b_wsl.kind == .Wsl
+    assert b_wsl.label == "WSL: Ubuntu-22.04"
+
+    let hex_payload = encode_devcontainer_hex("{\"hostPath\":\"/Users/dev/aorta-proj\",\"containerName\":\"aorta-dev\"}")
+    let u_dc = parse_remote_uri("aorta-remote://dev-container+${hex_payload}/workspaces/aorta-proj")?
+    let info = decode_devcontainer_authority(hex_payload)
+    assert info is .Some(_)
+    if info is .Some(i) {
+        assert i.host_path == .Some("/Users/dev/aorta-proj")
+        assert i.container_name == .Some("aorta-dev")
+    }
+    let b_dc = authority_badge(u_dc)
+    assert b_dc.kind == .DevContainer
+    assert b_dc.label == "Container: aorta-dev"
+
+    // Explicit container_name override and max_len truncation:
+    assert format_authority_badge(u_dc.authority, .Some("VeryLongContainerName"), 16u64) == "Container: Ve..."
+}
+
+test "load_devcontainer reads JSONC from TempDir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-remote-dc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "devcontainer.json")
+        std.sys.write_text(path, "// test\n{ \"name\": \"TempBox\", \"image\": \"ubuntu:24.04\", }\n")?
+        let dc = load_devcontainer(path)?
+        assert dc.name == .Some("TempBox")
+        assert dc.image == .Some("ubuntu:24.04")
+    }
+}

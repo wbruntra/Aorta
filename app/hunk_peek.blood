@@ -1,0 +1,128 @@
+/// App adapter for the inline Git hunk peek. All operations use exact text snapshots.
+namespace aorta.app
+
+pub struct HunkPeekAdapter {
+    priv peek: aorta.git.HunkPeekState = aorta.git.HunkPeekState {}
+    priv rel_path: str = ""
+    priv base: str = ""
+    priv working: str = ""
+}
+
+pub fn HunkPeekAdapter.new() -> HunkPeekAdapter { HunkPeekAdapter {} }
+
+/// The cursor row is zero-based. For staging, base must be the exact index text.
+pub fn HunkPeekAdapter.open(mut h: HunkPeekAdapter, rel_path: str, base: str, working: str, cursor_row: u64) -> bool {
+    let peek = aorta.git.HunkPeekState {}
+    if !peek.open(base, working, cursor_row) {
+        h.close()
+        return false
+    }
+    h.peek = peek
+    h.rel_path = rel_path.clone()
+    h.base = base.clone()
+    h.working = working.clone()
+    true
+}
+
+pub fn HunkPeekAdapter.close(mut h: HunkPeekAdapter) {
+    h.peek.close()
+    h.rel_path = ""
+    h.base = ""
+    h.working = ""
+}
+
+pub fn HunkPeekAdapter.active_hunk(h: HunkPeekAdapter) -> Option<aorta.git.PeekHunk> { h.peek.current_hunk() }
+
+pub fn HunkPeekAdapter.is_open(h: HunkPeekAdapter) -> bool { h.active_hunk().is_some() }
+
+pub fn HunkPeekAdapter.next(mut h: HunkPeekAdapter) { h.peek.next() }
+
+pub fn HunkPeekAdapter.previous(mut h: HunkPeekAdapter) { h.peek.prev() }
+
+pub fn HunkPeekAdapter.toggle_view(mut h: HunkPeekAdapter) { h.peek.toggle_view() }
+
+pub fn HunkPeekAdapter.header(h: HunkPeekAdapter) -> str { h.peek.header() }
+
+pub fn HunkPeekAdapter.rows(h: HunkPeekAdapter) -> Vec<aorta.git.HunkPeekRow> { h.peek.rows(h.base, h.working) }
+
+/// Return the patch for the captured index entry. The caller owns applying it to Git.
+pub fn HunkPeekAdapter.stage_hunk_patch(h: HunkPeekAdapter) -> Option<str> {
+    let .Some(active) = h.active_hunk() else { return .None }
+    .Some(aorta.git.stage_hunk_patch(h.rel_path, h.base, h.working, active))
+}
+
+/// Return the new buffer text if the working snapshot still matches the live buffer.
+pub fn HunkPeekAdapter.revert_text(h: HunkPeekAdapter, live_working: str) -> Option<str> {
+    let .Some(active) = h.active_hunk() else { return .None }
+    if live_working != h.working { return .None }
+    .Some(aorta.git.revert_hunk(h.working, h.base, active))
+}
+
+priv fn hunk_peek_requires_storable<T: std.Storable>() {}
+
+test "hunk_peek opens at a changed cursor row and closes on a miss" {
+    hunk_peek_requires_storable<HunkPeekAdapter>()
+    let h = HunkPeekAdapter.new()
+    assert !h.is_open()
+    assert h.open("a.txt", "keep\nold\n", "keep\nnew\n", 1)
+    assert h.is_open() && h.active_hunk() is .Some(aorta.git.PeekHunk { kind: .Modified, anchor_line: 1, .. })
+    assert h.header().ends_with("1 of 1")
+    assert !h.open("a.txt", "keep\nold\n", "keep\nnew\n", 0)
+    assert !h.is_open() && h.rows().is_empty()
+}
+
+test "hunk_peek walks all hunks and wraps in both directions" {
+    let h = HunkPeekAdapter.new()
+    assert h.open("a.txt", "a\nkeep\nb\nend\nc\n", "A\nkeep\nB\nend\nC\n", 2)
+    assert h.header().ends_with("2 of 3")
+    h.next()
+    assert h.active_hunk() is .Some(aorta.git.PeekHunk { anchor_line: 4, .. })
+    h.next()
+    assert h.active_hunk() is .Some(aorta.git.PeekHunk { anchor_line: 0, .. })
+    h.previous()
+    assert h.header().ends_with("3 of 3")
+}
+
+test "hunk_peek formats inline rows and unified context with one-based line numbers" {
+    let h = HunkPeekAdapter.new()
+    assert h.open("a.txt", "before\r\nold\r\nafter\r\n", "before\r\nnew\r\nafter\r\n", 1)
+    let inline = h.rows()
+    assert inline.len() == 2
+    assert inline[0] == aorta.git.HunkPeekRow { kind: .Removed, text: "old", original_line: .Some(2), current_line: .None }
+    assert inline[1] == aorta.git.HunkPeekRow { kind: .Added, text: "new", original_line: .None, current_line: .Some(2) }
+    h.toggle_view()
+    let unified = h.rows()
+    assert unified.len() == 4 && unified[0].marker() == " " && unified[3].marker() == " "
+    assert h.open("a.txt", "before\r\nold\r\nafter\r\n", "before\r\nnew\r\nafter\r\n", 1)
+    assert h.rows() == inline
+}
+
+test "hunk_peek stage patch uses index coordinates and includes only the active change" {
+    let h = HunkPeekAdapter.new()
+    assert h.open("x.txt", "one\ntwo\nold\nfour\n", "extra\none\ntwo\nnew\nfour\n", 3)
+    let .Some(patch) = h.stage_hunk_patch() else { assert false; return }
+    assert patch == "diff --git \"a/x.txt\" \"b/x.txt\"\n--- \"a/x.txt\"\n+++ \"b/x.txt\"\n@@ -1,4 +1,4 @@\n one\n two\n-old\n+new\n four\n"
+}
+
+test "hunk_peek reverts one change with CRLF and EOF preserved and rejects stale text" {
+    let h = HunkPeekAdapter.new()
+    let base = "before\r\nold\r\nkeep\r\ntail"
+    let working = "before\r\nnew\r\nkeep\r\nedited"
+    assert h.open("a.txt", base, working, 1)
+    assert h.revert_text(working) == .Some("before\r\nold\r\nkeep\r\nedited")
+    assert h.revert_text("before\r\nnew\r\nkeep\r\nedited!") is .None
+}
+
+test "hunk_peek opens an EOF deletion and releases outputs on close" {
+    let h = HunkPeekAdapter.new()
+    assert h.open("a.txt", "stay\nremoved", "stay\n", 0)
+    assert h.active_hunk() is .Some(aorta.git.PeekHunk { kind: .Deleted, anchor_line: 0, .. })
+    assert h.revert_text("stay\n") == .Some("stay\nremoved")
+    let .Some(patch) = h.stage_hunk_patch() else { assert false; return }
+    assert patch.ends_with("-removed\n\\ No newline at end of file\n")
+    h.close()
+    h.next()
+    h.previous()
+    assert !h.is_open() && h.rows().is_empty() && h.header().is_empty()
+    assert h.stage_hunk_patch() is .None && h.revert_text("stay\n") is .None
+}

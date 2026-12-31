@@ -1,0 +1,964 @@
+/// Wave 18 desktop App adapter wiring `aorta.gitgraph`, `aorta.gitops`, `aorta.merge3`,
+/// and `aorta.timeline` into `namespace aorta.app`.
+///
+/// Self-contained adapter holding plain owned `std.Storable` state (`GitProState`), palette
+/// commands, buffer-mutating conflict and snapshot helpers, command dispatcher, and headless
+/// `ui.View<M>` panel renderers ready for Phase 2 integration into `App`.
+///
+/// Note: `mods/timeline/timeline.blood` exports `aorta.timeline.HistoryStore` (not
+/// `TimelineStore`); `GitProState.timeline` stores that type directly.
+namespace aorta.app
+
+// ---------------------------------------------------------------------------------------------
+// Storable assertion helper
+
+priv fn w18_git_pro_requires_storable<T: std.Storable>() {}
+
+// ---------------------------------------------------------------------------------------------
+// State
+
+/// Plain owned `std.Storable` state for Wave 18 Git Pro, 3-way merge conflict resolution,
+/// and in-memory local timeline features.
+pub struct GitProState {
+    // Visual Git Graph (`aorta.gitgraph`)
+    pub graph_open: bool = false
+    pub graph_layout: aorta.gitgraph.GraphLayout = aorta.gitgraph.GraphLayout {}
+    pub graph_filter: aorta.gitgraph.GraphFilter = aorta.gitgraph.GraphFilter {}
+    pub graph_scroll: u64 = 0u64
+    pub graph_selected: u64 = 0u64
+
+    // Git Worktrees & Interactive Rebase (`aorta.gitops`)
+    pub worktrees: Vec<aorta.gitops.WorktreeEntry> = []
+    pub rebase_plan: Option<aorta.gitops.RebasePlan> = .None
+    pub rebase_open: bool = false
+
+    // 3-Way Merge Conflicts (`aorta.merge3`)
+    pub conflicts: Vec<aorta.merge3.ConflictBlock> = []
+    pub conflict_index: u64 = 0u64
+
+    // Local Timeline (`aorta.timeline`)
+    pub timeline: aorta.timeline.HistoryStore = aorta.timeline.HistoryStore.new(aorta.timeline.HistoryLimits {})
+    pub timeline_open: bool = false
+    pub timeline_selected: u64 = 0u64
+
+    // Latest user-facing status message
+    pub status_note: str = ""
+}
+
+/// Construct a default `GitProState`.
+pub fn GitProState.new() -> GitProState {
+    GitProState {
+        timeline: aorta.timeline.HistoryStore.new(aorta.timeline.HistoryLimits {}),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Palette commands
+
+/// Command palette entries exposed by the Wave 18 Git Pro adapter.
+pub fn w18_git_pro_commands() -> Vec<aorta.palette.Command> {
+    [
+        aorta.palette.Command { id: "git.openCommitGraph", title: "Git: Open Commit Graph", group: "Git" }
+        aorta.palette.Command { id: "git.closeCommitGraph", title: "Git: Close Commit Graph", group: "Git" }
+        aorta.palette.Command { id: "git.listWorktrees", title: "Git: List Worktrees", group: "Git" }
+        aorta.palette.Command { id: "git.openInteractiveRebase", title: "Git: Open Interactive Rebase", group: "Git" }
+        aorta.palette.Command { id: "merge.scanConflicts", title: "Merge: Scan Conflicts", group: "Merge" }
+        aorta.palette.Command { id: "merge.acceptCurrent", title: "Merge: Accept Current Change", group: "Merge" }
+        aorta.palette.Command { id: "merge.acceptIncoming", title: "Merge: Accept Incoming Change", group: "Merge" }
+        aorta.palette.Command { id: "merge.acceptBoth", title: "Merge: Accept Both Changes", group: "Merge" }
+        aorta.palette.Command { id: "merge.acceptAllCurrent", title: "Merge: Accept All Current Changes", group: "Merge" }
+        aorta.palette.Command { id: "merge.acceptAllIncoming", title: "Merge: Accept All Incoming Changes", group: "Merge" }
+        aorta.palette.Command { id: "merge.nextConflict", title: "Merge: Next Conflict", group: "Merge" }
+        aorta.palette.Command { id: "merge.prevConflict", title: "Merge: Previous Conflict", group: "Merge" }
+        aorta.palette.Command { id: "timeline.toggle", title: "Timeline: Toggle Local Timeline", group: "Timeline" }
+        aorta.palette.Command { id: "timeline.recordSnapshot", title: "Timeline: Record Snapshot", group: "Timeline" }
+        aorta.palette.Command { id: "timeline.restoreSelected", title: "Timeline: Restore Selected Snapshot", group: "Timeline" }
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Internal helpers
+
+priv fn w18_buffer_key(buf: Buffer) -> str {
+    match buf.path {
+        .Some(p) => if !p.is_empty() { p.clone() } else { buf.name.clone() }
+        .None => buf.name.clone()
+    }
+}
+
+priv fn w18_choice_label(choice: aorta.merge3.ConflictChoice) -> str {
+    match choice {
+        .AcceptCurrent => "Current"
+        .AcceptIncoming => "Incoming"
+        .AcceptBothCurrentFirst => "Both (Current First)"
+        .AcceptBothIncomingFirst => "Both (Incoming First)"
+        .AcceptBase => "Base"
+    }
+}
+
+priv fn w18_clamp_conflict_index(mut st: GitProState) {
+    let n = st.conflicts.len()
+    if n == 0u64 {
+        st.conflict_index = 0u64
+    } else if st.conflict_index >= n {
+        st.conflict_index = n - 1u64
+    }
+}
+
+priv fn w18_hex_digit(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+    else { 0u32 }
+}
+
+priv fn w18_parse_hex_color(hex: str, alpha: f32) -> ui.Color {
+    let start: u64 = if hex.len() > 0u64 && hex.byte(0u64) == 35u8 { 1u64 } else { 0u64 }
+    if hex.len() - start < 6u64 {
+        return ui.Color.from_rgb(0x0072b2u32, alpha)
+    }
+    let rgb: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        rgb = (rgb << 4u32) | w18_hex_digit(hex.byte(start + i))
+        i += 1u64
+    }
+    ui.Color.from_rgb(rgb, alpha)
+}
+
+priv fn w18_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || s.is_empty() { return "" }
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    if cut == 0u64 { return "" }
+    "${s[0u64..cut]}…"
+}
+
+priv fn w18_rebase_action_color(action: aorta.gitops.RebaseAction, dark: bool) -> ui.Color {
+    match action {
+        .Pick => ui.Color.from_rgb(if dark { 0x4ec9b0u32 } else { 0x007a5au32 }, 1.0)
+        .Reword => ui.Color.from_rgb(if dark { 0x569cd6u32 } else { 0x005fb8u32 }, 1.0)
+        .Edit => ui.Color.from_rgb(if dark { 0xdcdcaau32 } else { 0x8f6b00u32 }, 1.0)
+        .Squash => ui.Color.from_rgb(if dark { 0xc586c0u32 } else { 0x7b3fa0u32 }, 1.0)
+        .Fixup => ui.Color.from_rgb(if dark { 0x9cdcfeu32 } else { 0x1d6f96u32 }, 1.0)
+        .Drop => ui.Color.from_rgb(if dark { 0xf48771u32 } else { 0xb52a1cu32 }, 1.0)
+        _ => ui.Color.from_rgb(if dark { 0xb0b0b0u32 } else { 0x555555u32 }, 1.0)
+    }
+}
+
+priv fn w18_note_mut(mut st: GitProState, note: str) -> str {
+    st.status_note = note.clone()
+    note.clone()
+}
+
+priv fn w18_move_to_conflict(mut st: GitProState, mut buf: Buffer, idx: u64) -> str {
+    st.conflict_index = idx
+    let c = st.conflicts[idx]
+    let pos = if c.start_byte <= buf.len() { c.start_byte } else { buf.len() }
+    buf.move_to(pos, false)
+    w18_note_mut(mut st, "Conflict ${idx + 1u64}/${st.conflicts.len()} (line ${c.start_line}).")
+}
+
+// ---------------------------------------------------------------------------------------------
+// State operations
+
+/// Parse NUL/record-delimited `git log` output and compute the DAG swimlane layout.
+pub fn GitProState.load_git_log(mut st: GitProState, raw_log: str) {
+    let parsed = aorta.gitgraph.parse_git_log_checked(raw_log)
+    let layout = aorta.gitgraph.layout_graph(parsed.commits)
+    let count = layout.len()
+    let lanes = layout.max_lanes
+    st.graph_layout = layout
+    st.graph_scroll = 0u64
+    st.graph_selected = 0u64
+    if parsed.skipped_records > 0u64 {
+        st.status_note = "Loaded ${count} commit(s) across ${lanes} lane(s) (${parsed.skipped_records} skipped)."
+    } else {
+        st.status_note = "Loaded ${count} commit(s) across ${lanes} lane(s)."
+    }
+}
+
+/// Parse `git worktree list --porcelain` output into `st.worktrees`.
+pub fn GitProState.load_worktrees(mut st: GitProState, porcelain: str) {
+    let res = aorta.gitops.parse_worktree_porcelain(porcelain)
+    let count = res.entries.len()
+    let diag_count = res.diagnostics.len()
+    st.worktrees = res.entries
+    if diag_count > 0u64 {
+        st.status_note = "Loaded ${count} worktree(s) (${diag_count} diagnostic(s))."
+    } else {
+        st.status_note = "Loaded ${count} worktree(s)."
+    }
+}
+
+/// Parse a `git-rebase-todo` script into `st.rebase_plan`.
+pub fn GitProState.load_rebase_todo(mut st: GitProState, todo: str) {
+    let plan = aorta.gitops.RebasePlan.parse(todo)
+    let actions = plan.action_count()
+    let kept = plan.resulting_commit_count()
+    let valid = plan.is_valid()
+    st.rebase_plan = .Some(plan)
+    if valid {
+        st.status_note = "Loaded rebase plan: ${actions} action(s), ${kept} commit(s) kept."
+    } else {
+        st.status_note = "Loaded rebase plan with errors: ${actions} action(s), ${kept} commit(s) kept."
+    }
+}
+
+/// Scan `buf` for 2-way and diff3 3-way merge conflict markers and cache the blocks.
+pub fn GitProState.scan_buffer_conflicts(mut st: GitProState, buf: Buffer) {
+    let scan = aorta.merge3.scan_conflicts(buf.full_text())
+    if !scan.ok {
+        st.conflicts = []
+        st.conflict_index = 0u64
+        st.status_note = "Malformed conflict markers (${scan.errors.len()} error(s))."
+        return
+    }
+    let total = scan.conflicts.len()
+    st.conflicts = scan.conflicts
+    w18_clamp_conflict_index(mut st)
+    if total == 0u64 {
+        st.status_note = "No merge conflicts found."
+    } else {
+        st.status_note = "Found ${total} merge conflict(s)."
+    }
+}
+
+/// Resolve the currently selected conflict (`st.conflict_index`) directly inside `buf`.
+/// Returns `true` when the conflict was resolved and applied to `buf`.
+pub fn GitProState.resolve_conflict_in_buffer(
+    mut st: GitProState,
+    mut buf: Buffer,
+    choice: aorta.merge3.ConflictChoice,
+) -> bool {
+    let text = buf.full_text()
+    let res = aorta.merge3.resolve_conflict(text, st.conflict_index, choice)
+    if !res.ok {
+        st.status_note = "Cannot resolve conflict: ${res.error}"
+        return false
+    }
+    let caret = if buf.caret <= res.text.len() { buf.caret } else { res.text.len() }
+    let anchor = if buf.anchor <= res.text.len() { buf.anchor } else { res.text.len() }
+    let _ = buf.become_text(res.text, anchor, caret)
+    let remaining = aorta.merge3.scan_conflicts(buf.full_text())
+    if remaining.ok {
+        st.conflicts = remaining.conflicts
+    } else {
+        st.conflicts = []
+    }
+    w18_clamp_conflict_index(mut st)
+    st.status_note = "Accepted ${w18_choice_label(choice)}; ${st.conflicts.len()} conflict(s) remaining."
+    true
+}
+
+/// Resolve every conflict block in `buf` using `choice`.
+/// Returns `true` when resolution succeeded (including zero conflicts present).
+pub fn GitProState.resolve_all_conflicts_in_buffer(
+    mut st: GitProState,
+    mut buf: Buffer,
+    choice: aorta.merge3.ConflictChoice,
+) -> bool {
+    let text = buf.full_text()
+    let res = aorta.merge3.resolve_all(text, choice)
+    if !res.ok {
+        st.status_note = "Cannot resolve conflicts: ${res.error}"
+        return false
+    }
+    if res.resolved_count > 0u64 {
+        let caret = if buf.caret <= res.text.len() { buf.caret } else { res.text.len() }
+        let anchor = if buf.anchor <= res.text.len() { buf.anchor } else { res.text.len() }
+        let _ = buf.become_text(res.text, anchor, caret)
+    }
+    let remaining = aorta.merge3.scan_conflicts(buf.full_text())
+    if remaining.ok {
+        st.conflicts = remaining.conflicts
+    } else {
+        st.conflicts = []
+    }
+    w18_clamp_conflict_index(mut st)
+    st.status_note = "Accepted ${w18_choice_label(choice)} for ${res.resolved_count} conflict(s)."
+    true
+}
+
+/// Record a manual snapshot of `buf` into the in-memory local timeline store.
+pub fn GitProState.record_buffer_snapshot(
+    mut st: GitProState,
+    path: str,
+    label: str,
+    buf: Buffer,
+    ts_ms: u64,
+) {
+    let ts_s = (ts_ms / 1000u64).to_i64()
+    match st.timeline.record_text(path, buf.full_text(), ts_s, .Manual, label) {
+        .Some(id) => {
+            st.timeline_selected = 0u64
+            st.status_note = "Recorded snapshot #${id} (${label}) for ${path}."
+        }
+        .None => {
+            st.status_note = "Could not record snapshot for ${path}."
+        }
+    }
+}
+
+/// Restore the snapshot at newest-first `index` for `path` directly into `buf`.
+/// Returns `true` when the snapshot was found, decoded as UTF-8, and applied.
+pub fn GitProState.restore_snapshot_to_buffer(
+    mut st: GitProState,
+    path: str,
+    index: u64,
+    mut buf: Buffer,
+) -> bool {
+    let snaps = st.timeline.snapshots(path)
+    if index >= snaps.len() {
+        st.status_note = "No snapshot at index ${index} for ${path}."
+        return false
+    }
+    let snap = snaps[index].clone()
+    let .Some(bytes) = st.timeline.restore(snap.id) else {
+        st.status_note = "Snapshot #${snap.id} could not be restored."
+        return false
+    }
+    let text: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    let .Some(restored) = text else {
+        st.status_note = "Snapshot #${snap.id} is not valid UTF-8."
+        return false
+    }
+    let _ = buf.become_text(restored, 0u64, 0u64)
+    st.timeline_selected = index
+    st.status_note = "Restored snapshot #${snap.id} (${snap.label}) for ${path}."
+    true
+}
+
+/// Execute a Wave 18 Git Pro palette command against `st` and `buf`.
+/// Returns `.Some(status_note)` when `id` is handled, or `.None` for unknown command ids.
+pub fn GitProState.run_command(mut st: GitProState, id: str, mut buf: Buffer, ts_ms: u64) -> Option<str> {
+    if id == "git.openCommitGraph" {
+        st.graph_open = true
+        return .Some(w18_note_mut(mut st, "Commit graph opened (${st.graph_layout.len()} commit(s))."))
+    }
+    if id == "git.closeCommitGraph" {
+        st.graph_open = false
+        return .Some(w18_note_mut(mut st, "Commit graph closed."))
+    }
+    if id == "git.listWorktrees" {
+        return .Some(w18_note_mut(mut st, "${st.worktrees.len()} worktree(s) loaded."))
+    }
+    if id == "git.openInteractiveRebase" {
+        st.rebase_open = true
+        let note = match st.rebase_plan {
+            .Some(plan) => "Interactive rebase opened (${plan.action_count()} action(s))."
+            .None => "Interactive rebase opened (no plan loaded)."
+        }
+        return .Some(w18_note_mut(mut st, note))
+    }
+    if id == "merge.scanConflicts" {
+        st.scan_buffer_conflicts(buf)
+        return .Some(st.status_note.clone())
+    }
+    if id == "merge.acceptCurrent" {
+        let _ = st.resolve_conflict_in_buffer(mut buf, .AcceptCurrent)
+        return .Some(st.status_note.clone())
+    }
+    if id == "merge.acceptIncoming" {
+        let _ = st.resolve_conflict_in_buffer(mut buf, .AcceptIncoming)
+        return .Some(st.status_note.clone())
+    }
+    if id == "merge.acceptBoth" {
+        let _ = st.resolve_conflict_in_buffer(mut buf, .AcceptBothCurrentFirst)
+        return .Some(st.status_note.clone())
+    }
+    if id == "merge.acceptAllCurrent" {
+        let _ = st.resolve_all_conflicts_in_buffer(mut buf, .AcceptCurrent)
+        return .Some(st.status_note.clone())
+    }
+    if id == "merge.acceptAllIncoming" {
+        let _ = st.resolve_all_conflicts_in_buffer(mut buf, .AcceptIncoming)
+        return .Some(st.status_note.clone())
+    }
+    if id == "merge.nextConflict" {
+        if st.conflicts.is_empty() {
+            st.scan_buffer_conflicts(buf)
+        }
+        if st.conflicts.is_empty() {
+            return .Some(st.status_note.clone())
+        }
+        let next = (st.conflict_index + 1u64) % st.conflicts.len()
+        return .Some(w18_move_to_conflict(mut st, mut buf, next))
+    }
+    if id == "merge.prevConflict" {
+        if st.conflicts.is_empty() {
+            st.scan_buffer_conflicts(buf)
+        }
+        if st.conflicts.is_empty() {
+            return .Some(st.status_note.clone())
+        }
+        let n = st.conflicts.len()
+        let prev = if st.conflict_index == 0u64 { n - 1u64 } else { st.conflict_index - 1u64 }
+        return .Some(w18_move_to_conflict(mut st, mut buf, prev))
+    }
+    if id == "timeline.toggle" {
+        st.timeline_open = !st.timeline_open
+        let msg = if st.timeline_open { "Local timeline opened." } else { "Local timeline closed." }
+        return .Some(w18_note_mut(mut st, msg))
+    }
+    if id == "timeline.recordSnapshot" {
+        let path = w18_buffer_key(buf)
+        st.record_buffer_snapshot(path, "Manual Snapshot", buf, ts_ms)
+        return .Some(st.status_note.clone())
+    }
+    if id == "timeline.restoreSelected" {
+        let path = w18_buffer_key(buf)
+        let _ = st.restore_snapshot_to_buffer(path, st.timeline_selected, mut buf)
+        return .Some(st.status_note.clone())
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless ui.View<M> panel renderers
+
+priv fn w18_panel_chrome<M>(mut v: ui.View<M>, x: f32, y: f32, w: f32, h: f32, title: str, subtitle: str, dark: bool) {
+    let bg = ui.Color.from_rgb(if dark { 0x1e1e1eu32 } else { 0xfafafau32 }, 1.0)
+    let hdr = ui.Color.from_rgb(if dark { 0x252526u32 } else { 0xefefefu32 }, 1.0)
+    let border = ui.Color.from_rgb(if dark { 0x3c3c3cu32 } else { 0xd0d0d0u32 }, 1.0)
+    let fg = ui.Color.from_rgb(if dark { 0xe0e0e0u32 } else { 0x222222u32 }, 1.0)
+    let muted = ui.Color.from_rgb(if dark { 0x999999u32 } else { 0x666666u32 }, 1.0)
+
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(x, y, w, h)
+        fill: bg
+        border_w: 1.0
+        border_color: border
+    })
+    let hdr_h: f32 = if h < 28.0 { h } else { 28.0 }
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(x, y, w, hdr_h)
+        fill: hdr
+    })
+    let _ = v.paint_text(title, ui.PaintText {
+        at: ui.Rect.new(x + 10.0, y, w * 0.55, hdr_h)
+        color: fg
+        font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Left)
+    })
+    let _ = v.paint_text(subtitle, ui.PaintText {
+        at: ui.Rect.new(x + w * 0.50, y, w * 0.50 - 10.0, hdr_h)
+        color: muted
+        font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right)
+    })
+}
+
+/// Render the visual commit graph panel using `aorta.gitgraph` swimlane layout and filter.
+pub fn draw_git_graph_panel<M>(
+    st: GitProState,
+    mut v: ui.View<M>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    dark: bool,
+) {
+    let fg = ui.Color.from_rgb(if dark { 0xe0e0e0u32 } else { 0x222222u32 }, 1.0)
+    let muted = ui.Color.from_rgb(if dark { 0x9a9a9au32 } else { 0x666666u32 }, 1.0)
+    let sel_bg = ui.Color.from_rgb(if dark { 0x094771u32 } else { 0xd6ebffu32 }, 1.0)
+
+    let filtered = !st.graph_filter.is_empty()
+    let indices: Vec<u64> = if filtered {
+        aorta.gitgraph.filter_row_indices(st.graph_layout, st.graph_filter)
+    } else {
+        []
+    }
+    let total_shown: u64 = if filtered { indices.len() } else { st.graph_layout.len() }
+    let subtitle = if filtered {
+        "${total_shown}/${st.graph_layout.len()} commits · ${st.graph_layout.max_lanes} lanes"
+    } else {
+        "${st.graph_layout.len()} commits · ${st.graph_layout.max_lanes} lanes"
+    }
+    w18_panel_chrome(mut v, x, y, w, h, "Git Commit Graph", subtitle, dark)
+
+    let body_y = y + 28.0
+    let row_h: f32 = 22.0
+    if total_shown == 0u64 {
+        let empty = if st.graph_layout.is_empty() { "No commits loaded" } else { "No commits match filter" }
+        let _ = v.paint_text(empty, ui.PaintText {
+            at: ui.Rect.new(x + 12.0, body_y + 8.0, w - 24.0, row_h)
+            color: muted
+            font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Left)
+        })
+        return
+    }
+
+    let body_h = if h > 28.0 { h - 28.0 } else { 0.0 }
+    let max_rows: u64 = (body_h / row_h).to_u64()
+    if max_rows == 0u64 { return }
+
+    let lane_step: f32 = 12.0
+    let graph_w = (st.graph_layout.max_lanes.to_f32() + 1.0) * lane_step
+    let graph_col_w = if graph_w < 96.0 { graph_w } else { 96.0 }
+
+    let start = if st.graph_scroll < total_shown { st.graph_scroll } else { total_shown }
+    let remaining = total_shown - start
+    let take = if max_rows < remaining { max_rows } else { remaining }
+
+    let slot: u64 = 0u64
+    while slot < take {
+        let pos = start + slot
+        let row_idx = if filtered { indices[pos] } else { pos }
+        let row = st.graph_layout.rows[row_idx]
+        let ry = body_y + slot.to_f32() * row_h
+
+        if pos == st.graph_selected {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(x + 1.0, ry, w - 2.0, row_h)
+                fill: sel_bg
+            })
+        }
+
+        // Pass-through rails.
+        for pt in row.pass_through_lanes {
+            let lx = x + 10.0 + pt.lane_index.to_f32() * lane_step
+            let lcolor = w18_parse_hex_color(aorta.gitgraph.branch_color(pt.color_slot), 0.75)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(lx - 1.0, ry, 2.0, row_h)
+                fill: lcolor
+            })
+        }
+
+        // Outgoing merge rails.
+        for edge in row.outgoing_edges {
+            let ex = x + 10.0 + edge.to_lane.to_f32() * lane_step
+            let ecolor = w18_parse_hex_color(aorta.gitgraph.branch_color(edge.color_slot), 0.9)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(ex - 1.0, ry + row_h * 0.5, 2.0, row_h * 0.5)
+                fill: ecolor
+            })
+        }
+
+        // Commit node dot.
+        let cx = x + 10.0 + row.lane_index.to_f32() * lane_step
+        let node_color = w18_parse_hex_color(aorta.gitgraph.branch_color(row.color_slot), 1.0)
+        let dot_sz: f32 = if row.is_merge { 8.0 } else { 7.0 }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(cx - dot_sz * 0.5, ry + (row_h - dot_sz) * 0.5, dot_sz, dot_sz)
+            fill: node_color
+            radius: dot_sz * 0.5
+        })
+
+        // Short hash + ref badge + subject + author.
+        let text_x = x + 14.0 + graph_col_w
+        let text_w = if x + w > text_x + 8.0 { x + w - text_x - 8.0 } else { 0.0 }
+        let ref_prefix = if row.commit.refs.is_empty() {
+            ""
+        } else {
+            "[${row.commit.refs[0u64].name}] "
+        }
+        let hash = row.commit.short_hash()
+        let line = w18_truncate_utf8("${hash}  ${ref_prefix}${row.commit.subject}", 96u64)
+        let _ = v.paint_text(line, ui.PaintText {
+            at: ui.Rect.new(text_x, ry, text_w * 0.72, row_h)
+            color: fg
+            font: ui.Font.aligned(11.5, ui.FACE_MONO, .Left)
+        })
+        let _ = v.paint_text(w18_truncate_utf8(row.commit.author, 28u64), ui.PaintText {
+            at: ui.Rect.new(text_x + text_w * 0.72, ry, text_w * 0.28, row_h)
+            color: muted
+            font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right)
+        })
+
+        slot += 1u64
+    }
+}
+
+/// Render the interactive rebase (`git-rebase-todo`) panel from `st.rebase_plan`.
+pub fn draw_rebase_panel<M>(
+    st: GitProState,
+    mut v: ui.View<M>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    dark: bool,
+) {
+    let fg = ui.Color.from_rgb(if dark { 0xe0e0e0u32 } else { 0x222222u32 }, 1.0)
+    let muted = ui.Color.from_rgb(if dark { 0x9a9a9au32 } else { 0x666666u32 }, 1.0)
+    let err_bg = ui.Color.from_rgb(if dark { 0x5a1d1du32 } else { 0xfdececu32 }, 1.0)
+    let err_fg = ui.Color.from_rgb(if dark { 0xf48771u32 } else { 0xa1260du32 }, 1.0)
+
+    let .Some(plan) = st.rebase_plan else {
+        w18_panel_chrome(mut v, x, y, w, h, "Interactive Rebase", "No plan loaded", dark)
+        let _ = v.paint_text("Load a git-rebase-todo plan to edit.", ui.PaintText {
+            at: ui.Rect.new(x + 12.0, y + 36.0, w - 24.0, 22.0)
+            color: muted
+            font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Left)
+        })
+        return
+    }
+
+    let action_idxs = plan.action_indices()
+    let kept = plan.resulting_commit_count()
+    let diags = plan.validate()
+    let err_count: u64 = 0u64
+    for d in diags {
+        if d.severity is .Error { err_count += 1u64 }
+    }
+    let subtitle = "${action_idxs.len()} actions · ${kept} kept · ${err_count} errors"
+    w18_panel_chrome(mut v, x, y, w, h, "Interactive Rebase", subtitle, dark)
+
+    let cur_y = y + 28.0
+    if err_count > 0u64 && h > 52.0 {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(x + 1.0, cur_y, w - 2.0, 22.0)
+            fill: err_bg
+        })
+        let msg = w18_truncate_utf8(diags[0u64].message, 84u64)
+        let _ = v.paint_text(msg, ui.PaintText {
+            at: ui.Rect.new(x + 10.0, cur_y, w - 20.0, 22.0)
+            color: err_fg
+            font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left)
+        })
+        cur_y += 22.0
+    }
+
+    let row_h: f32 = 22.0
+    let avail = if y + h > cur_y { y + h - cur_y } else { 0.0 }
+    let max_rows = (avail / row_h).to_u64()
+    let take = if max_rows < action_idxs.len() { max_rows } else { action_idxs.len() }
+
+    let i: u64 = 0u64
+    while i < take {
+        let li = action_idxs[i]
+        let ry = cur_y + i.to_f32() * row_h
+        if plan.lines[li].kind is .Action { action, target, message, .. } {
+            let badge_col = w18_rebase_action_color(action, dark)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(x + 10.0, ry + 3.0, 56.0, row_h - 6.0)
+                fill: badge_col
+                radius: 3.0
+            })
+            let _ = v.paint_text(action.keyword(), ui.PaintText {
+                at: ui.Rect.new(x + 10.0, ry + 3.0, 56.0, row_h - 6.0)
+                color: ui.Color.from_rgb(0x111111u32, 1.0)
+                font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center)
+            })
+            let sha = if target.len() > 7u64 { target[0u64..7u64].clone() } else { target.clone() }
+            let _ = v.paint_text(sha, ui.PaintText {
+                at: ui.Rect.new(x + 74.0, ry, 62.0, row_h)
+                color: muted
+                font: ui.Font.aligned(11.5, ui.FACE_MONO, .Left)
+            })
+            let msg_w = if w > 146.0 { w - 146.0 } else { 0.0 }
+            let _ = v.paint_text(w18_truncate_utf8(message, 84u64), ui.PaintText {
+                at: ui.Rect.new(x + 138.0, ry, msg_w, row_h)
+                color: fg
+                font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Left)
+            })
+        }
+        i += 1u64
+    }
+}
+
+/// Render the local snapshot timeline panel for `path` from `st.timeline`.
+pub fn draw_timeline_panel<M>(
+    st: GitProState,
+    path: str,
+    mut v: ui.View<M>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    now_s: i64,
+    dark: bool,
+) {
+    let fg = ui.Color.from_rgb(if dark { 0xe0e0e0u32 } else { 0x222222u32 }, 1.0)
+    let muted = ui.Color.from_rgb(if dark { 0x9a9a9au32 } else { 0x666666u32 }, 1.0)
+    let sel_bg = ui.Color.from_rgb(if dark { 0x094771u32 } else { 0xd6ebffu32 }, 1.0)
+
+    let snaps = st.timeline.snapshots(path)
+    let subtitle = "${snaps.len()} snapshot(s)"
+    w18_panel_chrome(mut v, x, y, w, h, "Local Timeline", subtitle, dark)
+
+    let body_y = y + 28.0
+    let row_h: f32 = 24.0
+    if snaps.is_empty() {
+        let _ = v.paint_text("No local snapshots for ${w18_truncate_utf8(path, 48u64)}", ui.PaintText {
+            at: ui.Rect.new(x + 12.0, body_y + 8.0, w - 24.0, row_h)
+            color: muted
+            font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Left)
+        })
+        return
+    }
+
+    let body_h = if h > 28.0 { h - 28.0 } else { 0.0 }
+    let max_rows = (body_h / row_h).to_u64()
+    let take = if max_rows < snaps.len() { max_rows } else { snaps.len() }
+
+    let i: u64 = 0u64
+    while i < take {
+        let snap = snaps[i]
+        let ry = body_y + i.to_f32() * row_h
+        if i == st.timeline_selected {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(x + 1.0, ry, w - 2.0, row_h)
+                fill: sel_bg
+            })
+        }
+        let rel = aorta.timeline.relative_time(snap.timestamp_s, now_s)
+        let left_text = w18_truncate_utf8("#${snap.id} ${snap.label} (${snap.source.label()})", 64u64)
+        let right_text = "${rel} · ${snap.size_bytes} B"
+        let inner_w = if w > 20.0 { w - 20.0 } else { 0.0 }
+        let _ = v.paint_text(left_text, ui.PaintText {
+            at: ui.Rect.new(x + 10.0, ry, inner_w * 0.68, row_h)
+            color: fg
+            font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Left)
+        })
+        let _ = v.paint_text(right_text, ui.PaintText {
+            at: ui.Rect.new(x + 10.0 + inner_w * 0.68, ry, inner_w * 0.32, row_h)
+            color: muted
+            font: ui.Font.aligned(11.0, ui.FACE_MONO, .Right)
+        })
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+
+priv fn w18_sample_git_log() -> str {
+    let b = std.text.Builder.with_capacity(512u64)
+    b.push_str("aaa1111222233334444555566667777888899990\u{0}bbb1111222233334444555566667777888899990 ccc1111222233334444555566667777888899990\u{0}HEAD -> main, origin/main\u{0}Alice\u{0}1700000300\u{0}Merge feature branch\u{1e}")
+    b.push_str("ccc1111222233334444555566667777888899990\u{0}ddd1111222233334444555566667777888899990\u{0}feature/graph\u{0}Bob\u{0}1700000200\u{0}Add swimlane layout\u{1e}")
+    b.push_str("bbb1111222233334444555566667777888899990\u{0}ddd1111222233334444555566667777888899990\u{0}\u{0}Alice\u{0}1700000100\u{0}Fix parser edge case\u{1e}")
+    b.push_str("ddd1111222233334444555566667777888899990\u{0}\u{0}tag: v0.1.0\u{0}Carol\u{0}1700000000\u{0}Initial commit\u{1e}")
+    b.finish()
+}
+
+test "w18_git_pro: GitProState satisfies std.Storable and exposes all 15 commands" {
+    w18_git_pro_requires_storable<GitProState>()
+    let cmds = w18_git_pro_commands()
+    assert cmds.len() == 15u64
+    let expected: Vec<str> = [
+        "git.openCommitGraph"
+        "git.closeCommitGraph"
+        "git.listWorktrees"
+        "git.openInteractiveRebase"
+        "merge.scanConflicts"
+        "merge.acceptCurrent"
+        "merge.acceptIncoming"
+        "merge.acceptBoth"
+        "merge.acceptAllCurrent"
+        "merge.acceptAllIncoming"
+        "merge.nextConflict"
+        "merge.prevConflict"
+        "timeline.toggle"
+        "timeline.recordSnapshot"
+        "timeline.restoreSelected"
+    ]
+    for id in expected {
+        let found = false
+        for c in cmds {
+            if c.id == id { found = true; break }
+        }
+        assert found
+    }
+    let st = GitProState.new()
+    assert !st.graph_open && !st.rebase_open && !st.timeline_open
+    assert st.graph_layout.is_empty() && st.worktrees.is_empty() && st.conflicts.is_empty()
+}
+
+test "w18_git_pro: commit graph parse, layout, filter, toggle, and headless draw" {
+    let st = GitProState.new()
+    let buf = Buffer.new(1u64, .Some("src/main.blood"), "main.blood", "fn main() {}\n")
+    st.load_git_log(w18_sample_git_log())
+    assert st.graph_layout.len() == 4u64
+    assert st.graph_layout.max_lanes >= 2u64
+    assert st.graph_layout.rows[0u64].is_merge
+    assert st.graph_layout.rows[0u64].commit.is_head()
+    assert st.status_note.contains("4 commit(s)")
+
+    // Toggle open/close through run_command.
+    assert st.run_command("git.openCommitGraph", mut buf, 1_700_000_500_000u64) is .Some(_)
+    assert st.graph_open
+    assert st.run_command("git.closeCommitGraph", mut buf, 1_700_000_500_000u64) is .Some(_)
+    assert !st.graph_open
+
+    // Headless draw unfiltered.
+    let v1 = ui.View.new<Msg>(256, 800.0, 400.0)
+    draw_git_graph_panel(st, mut v1, 0.0, 0.0, 760.0, 300.0, true)
+    ui.View.finish_build(v1)
+
+    // Filter by author and verify headless draw with active filter.
+    st.graph_filter = aorta.gitgraph.GraphFilter.by_author("bob")
+    let hits = aorta.gitgraph.filter_row_indices(st.graph_layout, st.graph_filter)
+    assert hits.len() == 1u64 && hits[0u64] == 1u64
+    let v2 = ui.View.new<Msg>(256, 800.0, 400.0)
+    draw_git_graph_panel(st, mut v2, 0.0, 0.0, 760.0, 300.0, false)
+    ui.View.finish_build(v2)
+
+    // Unknown command returns None.
+    assert st.run_command("does.not.exist", mut buf, 0u64) is .None
+}
+
+test "w18_git_pro: worktrees porcelain parse and argv command builders" {
+    let st = GitProState.new()
+    let buf = Buffer.new(1u64, .None, "untitled", "")
+    let porcelain = "worktree C:/repo/main\r\nHEAD 1111111111111111111111111111111111111111\r\nbranch refs/heads/main\r\n\r\nworktree C:/repo/feat with spaces\r\nHEAD 2222222222222222222222222222222222222222\r\nbranch refs/heads/feature/gitpro\r\nlocked reviewing changes\r\n"
+    st.load_worktrees(porcelain)
+    assert st.worktrees.len() == 2u64
+    assert st.worktrees[0u64].is_main
+    assert st.worktrees[1u64].locked
+    assert st.worktrees[1u64].short_branch() == .Some("feature/gitpro")
+    assert st.run_command("git.listWorktrees", mut buf, 0u64) is .Some(msg) && msg.contains("2 worktree(s)")
+
+    // Add linked worktree command builder.
+    let add_res = aorta.gitops.build_worktree_add(
+        aorta.gitops.WorktreeAddOptions {
+            path: "C:/repo/next"
+            mode: .NewBranch { name: "feature/next", start_point: .Some("HEAD") }
+        },
+        st.worktrees,
+    )
+    let .Ok(add_cmd) = add_res else { assert false; return }
+    assert add_cmd.program == "git"
+    assert add_cmd.args.contains("-b")
+    assert add_cmd.args.contains("feature/next")
+
+    // Refuse removing main worktree and locked worktree without force.
+    assert aorta.gitops.build_worktree_remove(
+        aorta.gitops.WorktreeRemoveOptions { path: "C:/repo/main", force: true },
+        st.worktrees,
+    ) is .Err(_)
+    assert aorta.gitops.build_worktree_remove(
+        aorta.gitops.WorktreeRemoveOptions { path: "C:/repo/feat with spaces", force: false },
+        st.worktrees,
+    ) is .Err(_)
+    let rm_forced = aorta.gitops.build_worktree_remove(
+        aorta.gitops.WorktreeRemoveOptions { path: "C:/repo/feat with spaces", force: true },
+        st.worktrees,
+    )
+    let .Ok(rm_cmd) = rm_forced else { assert false; return }
+    let force_count: u64 = 0u64
+    for a in rm_cmd.args {
+        if a == "--force" { force_count += 1u64 }
+    }
+    assert force_count == 2u64
+}
+
+test "w18_git_pro: interactive rebase parse, edit, undo/redo, lossless serialize, and draw" {
+    let st = GitProState.new()
+    let buf = Buffer.new(1u64, .None, "git-rebase-todo", "")
+    let todo = "pick aaa1111 First commit\r\npick bbb2222 Second commit\r\npick ccc3333 Third commit\r\n\r\n# Rebase instructions\r\n"
+    st.load_rebase_todo(todo)
+    assert st.run_command("git.openInteractiveRebase", mut buf, 0u64) is .Some(_)
+    assert st.rebase_open
+
+    let .Some(plan) = st.rebase_plan else { assert false; return }
+    // Lossless round-trip before editing.
+    assert plan.serialize() == todo
+    assert plan.is_valid()
+    assert plan.resulting_commit_count() == 3u64
+
+    // Change second commit to squash and move third commit up.
+    assert plan.set_entry_action(1u64, .Squash) is .Ok(())
+    assert plan.resulting_commit_count() == 2u64
+    assert plan.move_entry_up(2u64)
+    assert plan.can_undo()
+
+    // Invalid squash on first commit is caught by validate().
+    assert plan.undo()
+    assert plan.undo()
+    assert plan.serialize() == todo
+    assert plan.redo()
+    assert plan.resulting_commit_count() == 2u64
+    assert plan.set_entry_action(0u64, .Drop) is .Ok(())
+    assert !plan.is_valid()
+    st.rebase_plan = .Some(plan)
+
+    // Headless draw including validation error banner.
+    let v = ui.View.new<Msg>(256, 800.0, 400.0)
+    draw_rebase_panel(st, mut v, 0.0, 0.0, 720.0, 260.0, true)
+    ui.View.finish_build(v)
+}
+
+test "w18_git_pro: 3-way conflict scan, navigation, and buffer mutations" {
+    let st = GitProState.new()
+    let conflicted = "header\n<<<<<<< HEAD\nours1\n=======\ntheirs1\n>>>>>>> feat\nmid\n<<<<<<< HEAD\nours2\n||||||| base\nbase2\n=======\ntheirs2\n>>>>>>> feat\nfooter\n"
+
+    // Accept Current on first conflict, then Accept Incoming on remaining conflict.
+    let buf1 = Buffer.new(1u64, .Some("a.txt"), "a.txt", conflicted.clone())
+    assert st.run_command("merge.scanConflicts", mut buf1, 0u64) is .Some(_)
+    assert st.conflicts.len() == 2u64
+    assert st.conflict_index == 0u64
+
+    assert st.run_command("merge.nextConflict", mut buf1, 0u64) is .Some(_)
+    assert st.conflict_index == 1u64
+    assert st.run_command("merge.prevConflict", mut buf1, 0u64) is .Some(_)
+    assert st.conflict_index == 0u64
+
+    assert st.run_command("merge.acceptCurrent", mut buf1, 0u64) is .Some(_)
+    assert st.conflicts.len() == 1u64
+    assert buf1.full_text().contains("ours1\n")
+    assert !buf1.full_text().contains("theirs1\n")
+
+    assert st.run_command("merge.acceptIncoming", mut buf1, 0u64) is .Some(_)
+    assert st.conflicts.is_empty()
+    assert buf1.full_text() == "header\nours1\nmid\ntheirs2\nfooter\n"
+
+    // Accept Both on a single-conflict buffer.
+    let buf2 = Buffer.new(2u64, .Some("b.txt"), "b.txt", "a\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> branch\nz\n")
+    st.scan_buffer_conflicts(buf2)
+    assert st.conflicts.len() == 1u64
+    assert st.run_command("merge.acceptBoth", mut buf2, 0u64) is .Some(_)
+    assert st.conflicts.is_empty()
+    assert buf2.full_text() == "a\nleft\nright\nz\n"
+
+    // Accept All Current / Accept All Incoming.
+    let buf3 = Buffer.new(3u64, .Some("c.txt"), "c.txt", conflicted.clone())
+    assert st.run_command("merge.acceptAllCurrent", mut buf3, 0u64) is .Some(_)
+    assert st.conflicts.is_empty()
+    assert buf3.full_text() == "header\nours1\nmid\nours2\nfooter\n"
+
+    let buf4 = Buffer.new(4u64, .Some("d.txt"), "d.txt", conflicted.clone())
+    assert st.run_command("merge.acceptAllIncoming", mut buf4, 0u64) is .Some(_)
+    assert st.conflicts.is_empty()
+    assert buf4.full_text() == "header\ntheirs1\nmid\ntheirs2\nfooter\n"
+}
+
+test "w18_git_pro: local timeline snapshot record, diff, restore to Buffer, and draw" {
+    let st = GitProState.new()
+    let path = "src/demo.blood"
+    let buf = Buffer.new(10u64, .Some(path.clone()), "demo.blood", "line1\nline2\n")
+
+    // Toggle open and record first snapshot via command.
+    assert st.run_command("timeline.toggle", mut buf, 1_700_000_000_000u64) is .Some(_)
+    assert st.timeline_open
+    assert st.run_command("timeline.recordSnapshot", mut buf, 1_700_000_000_000u64) is .Some(_)
+
+    // Mutate buffer and record second snapshot.
+    let _ = buf.become_text("line1\nline2\nline3\n", 0u64, 0u64)
+    st.record_buffer_snapshot(path, "Added line3", buf, 1_700_000_120_000u64)
+
+    let snaps = st.timeline.snapshots(path)
+    assert snaps.len() == 2u64
+    // Newest first.
+    assert snaps[0u64].label == "Added line3"
+    assert snaps[1u64].label == "Manual Snapshot"
+
+    // Diff between older snapshot and newer snapshot.
+    let .Some(diff) = st.timeline.diff_summary(snaps[1u64].id, snaps[0u64].id) else {
+        assert false
+        return
+    }
+    assert !diff.same && !diff.binary && diff.added == 1u64 && diff.removed == 0u64
+
+    // Headless draw before restore.
+    let v = ui.View.new<Msg>(256, 600.0, 300.0)
+    draw_timeline_panel(st, path, mut v, 0.0, 0.0, 560.0, 220.0, 1_700_000_180i64, true)
+    ui.View.finish_build(v)
+
+    // Select older snapshot (index 1) and restore via run_command.
+    st.timeline_selected = 1u64
+    assert st.run_command("timeline.restoreSelected", mut buf, 1_700_000_180_000u64) is .Some(_)
+    assert buf.full_text() == "line1\nline2\n"
+
+    // Out-of-bounds restore fails cleanly.
+    assert !st.restore_snapshot_to_buffer(path, 99u64, mut buf)
+}

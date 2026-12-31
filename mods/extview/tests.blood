@@ -639,3 +639,127 @@ test "sidebar and details draw empty-state card and polished header headlessly" 
     assert vd.node_count() > 0u64
     }
 }
+
+test "hybrid data extensions classify as Works with honest note while pure-JS stays NotSupported" {
+    let hybrid_json = "{\"name\":\"onedark\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"main\":\"./out/extension.js\",\"activationEvents\":[\"onStartupFinished\"],\"contributes\":{\"themes\":[{\"label\":\"One Dark\"}],\"commands\":[{\"command\":\"onedark.changelog\",\"title\":\"Changelog\"}],\"menus\":{\"explorer/context\":[]},\"semanticTokenScopes\":[{\"language\":\"js\"}],\"configuration\":{\"title\":\"One Dark\"}}}"
+    let .Ok(hybrid) = aorta.extensions.parse(hybrid_json) else { assert false; return }
+    assert hybrid.needs_runtime
+    let h = build_entry(aorta.extensions.Discovered { folder: "acme.onedark-1.0.0", manifest_path: "x", manifest: hybrid }, hybrid_json, true, "")
+    assert h.support is .Works
+    assert has(h.support_note, "Themes and snippets work in Aorta")
+    assert has(h.support_note, "JS runtime code is not executed")
+
+    let hybrid_grammar_only = "{\"name\":\"grammar-js\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"main\":\"./out.js\",\"contributes\":{\"grammars\":[{\"language\":\"foo\",\"scopeName\":\"source.foo\",\"path\":\"./syntaxes/foo.json\"}]}}"
+    let .Ok(hg) = aorta.extensions.parse(hybrid_grammar_only) else { assert false; return }
+    let hg_entry = build_entry(aorta.extensions.Discovered { folder: "acme.grammar-js-1.0.0", manifest_path: "g", manifest: hg }, hybrid_grammar_only, true, "")
+    assert hg_entry.support is .NotSupported
+
+    let js_only_json = "{\"name\":\"runner\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"main\":\"./out.js\",\"contributes\":{\"commands\":[{\"command\":\"acme.run\",\"title\":\"Run\"}]}}"
+    let .Ok(js_only) = aorta.extensions.parse(js_only_json) else { assert false; return }
+    let j = build_entry(aorta.extensions.Discovered { folder: "acme.runner-1.0.0", manifest_path: "z", manifest: js_only }, js_only_json, true, "")
+    assert j.support is .NotSupported
+}
+
+test "extension support requires a nonempty supported contribution" {
+    let product_icons = "\"productIconThemes\":[{\"id\":\"p\"}]"
+    let localizations = "\"localizations\":[{\"languageId\":\"ja\"}]"
+    for contributions in [product_icons.clone(), localizations.clone(), "${product_icons},${localizations}"] {
+        let raw = "{\"name\":\"pack\",\"version\":\"1.0.0\",\"contributes\":{${contributions}}}"
+        let .Ok(manifest) = aorta.extensions.parse(raw) else { assert false; return }
+        let entry = build_entry(aorta.extensions.Discovered { folder: "pack-1.0.0", manifest_path: "x", manifest }, raw, true, "")
+        assert entry.support is .NotSupported
+    }
+    let companion = "{\"name\":\"pack\",\"version\":\"1.0.0\",\"contributes\":{${product_icons},${localizations},\"themes\":[{\"label\":\"A Theme\"}]}}"
+    let .Ok(mixed) = aorta.extensions.parse(companion) else { assert false; return }
+    let supported = build_entry(aorta.extensions.Discovered { folder: "pack-1.0.0", manifest_path: "x", manifest: mixed }, companion, true, "")
+    assert supported.support is .Works
+    assert has(supported.support_note, "Works in Aorta")
+
+    let empty = "{\"name\":\"runner\",\"version\":\"1.0.0\",\"main\":\"./out.js\",\"contributes\":{\"themes\":[],\"commands\":[{\"command\":\"run\"}]}}"
+    let .Ok(manifest) = aorta.extensions.parse(empty) else { assert false; return }
+    let entry = build_entry(aorta.extensions.Discovered { folder: "runner-1.0.0", manifest_path: "x", manifest }, empty, true, "")
+    assert entry.support is .NotSupported
+}
+
+test "VSIX allows hash characters and dot-slash paths while rejecting unsafe paths and encrypted local headers" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-vsix-hash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "extensions")
+        let pkg = "{\"name\":\"csharp-grammar\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"contributes\":{\"grammars\":[{\"language\":\"csharp\",\"scopeName\":\"source.cs\",\"path\":\"./syntaxes/c#.tmLanguage.json\"}]}}"
+        let zip = make_zip([
+            ("extension/package.json", pkg)
+            ("extension/./syntaxes/c#.tmLanguage.json", "{\"scopeName\":\"source.cs\"}")
+        ])
+        let vsix = std.path.join(t.path(), "cs.vsix")
+        std.sys.Fs.write(vsix.clone(), zip.clone())?
+        let st = State {}
+        st.reload(root.clone())
+        let .Ok(e) = install_vsix(mut st, vsix) else { assert false; return }
+        assert e.id == "acme.csharp-grammar" && e.support is .Works
+        assert std.sys.Fs.exists(std.path.join(root.clone(), "acme.csharp-grammar-1.0.0/syntaxes/c#.tmLanguage.json"))?
+
+        // Non-encryption flag bit mismatch between local and central header is tolerated when CRC matches.
+        let flagged = zip.clone()
+        flagged[6u64] = 8u8 // general purpose bit 3 (data descriptor) in local header only
+        let flagged_path = std.path.join(t.path(), "flagged.vsix")
+        std.sys.Fs.write(flagged_path.clone(), flagged)?
+        assert install_vsix(mut st, flagged_path) is .Ok
+
+        // Encrypted bit in local header is still refused.
+        let enc = zip.clone()
+        enc[6u64] = 1u8
+        let enc_path = std.path.join(t.path(), "enc.vsix")
+        std.sys.Fs.write(enc_path.clone(), enc)?
+        assert install_vsix(mut st, enc_path) is .Err
+
+        // safe_vsix_path allows # and normalizes ./, while rejecting traversal/invalid names.
+        assert safe_vsix_path("./syntaxes/c#.tmLanguage.json") == .Some("syntaxes/c#.tmLanguage.json")
+        assert safe_vsix_path("../escape.txt").is_none()
+        assert safe_vsix_path("/etc/passwd").is_none()
+        assert safe_vsix_path("a\\b.txt").is_none()
+        assert safe_vsix_path("CON.txt").is_none()
+        assert safe_vsix_path("a:b.txt").is_none()
+        assert safe_vsix_path("a?b.txt").is_none()
+        assert safe_vsix_path("a//b.txt").is_none()
+        assert safe_vsix_path("dir/").is_none()
+        assert safe_vsix_path("trail.").is_none()
+        assert safe_vsix_path("trail ").is_none()
+        assert confined_contrib_path("./themes/é.json") == .Some("themes/é.json")
+        assert confined_contrib_path("./themes\\café/../café.json") == .Some("themes/café.json")
+        assert confined_contrib_path("../escape.json").is_none()
+    }
+}
+
+test "sidebar renders Import VS Code button and Act.ImportVsCode updates message" {
+    provide { std.sys.Host } {
+        let st = State {}
+        st.act(.ImportVsCode, true)
+        assert has(st.message, "Import from VS Code")
+        let look = Look {
+            bg: ui.Color.from_rgb(0x151110, 1.0)
+            side: ui.Color.from_rgb(0x1E1917, 1.0)
+            raised: ui.Color.from_rgb(0x211A18, 1.0)
+            hover: ui.Color.from_rgb(0x2A211E, 1.0)
+            edge: ui.Color.from_rgb(0x382C28, 1.0)
+            text: ui.Color.from_rgb(0xE8DFD8, 1.0)
+            muted: ui.Color.from_rgb(0xA89C95, 1.0)
+            faint: ui.Color.from_rgb(0x76695F, 1.0)
+            accent: ui.Color.from_rgb(0xD9584C, 1.0)
+            select: ui.Color.from_rgb(0x5A2622, 1.0)
+            error: ui.Color.from_rgb(0xF0936B, 1.0)
+        }
+        let vs = ui.View.empty<Act>(300.0, 500.0)
+        vs.begin()
+        sidebar(mut vs, st, look, 300.0, 500.0, |move a| a)
+        vs.finish_build()
+        let btn_id = ui.key("extview-side").child("ext-foot").child("ext-import-vscode")
+        let .Some(ix) = vs.decl.find(btn_id) else { assert false; return }
+        let at = vs.decl.text_at[ix.to_u64()].to_u64()
+        let len = vs.decl.text_len[ix.to_u64()].to_u64()
+        let label = std.text.from_utf8(vs.decl.bytes[at..at + len].to_vec()) ?? ""
+        assert label == "Import VS Code"
+        let .Some(m_ix) = vs.decl.msg[ix.to_u64()] else { assert false; return }
+        assert vs.msgs[m_ix.to_u64()] is .ImportVsCode
+    }
+}

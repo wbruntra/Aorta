@@ -249,8 +249,290 @@ priv fn vi_write_settings(dest: str, existing: str, next: str) -> SettingsWrite 
     out
 }
 
-priv fn vi_ext_manifest_has_code(raw: str) -> bool {
-    raw.contains("\"main\"") || raw.contains("\"browser\"") || raw.contains("\"activationEvents\"")
+/// Bounds for copying an extension directory into Aorta's own extensions folder.
+const VI_COPY_MAX_FILES: u64 = 16_000u64
+const VI_COPY_MAX_BYTES: u64 = 128_000_000u64
+const VI_COPY_MAX_DEPTH: u64 = 24u64
+
+priv fn vi_safe_ext_folder(folder: str) -> bool {
+    if folder.is_empty() || folder.len() > 255u64 || folder.starts_with(".") { return false }
+    for i in 0..folder.len() {
+        let c = folder.byte(i)
+        if c < 32u8 || c == 127u8 || c == 47u8 || c == 92u8 || c == 58u8 { return false }
+    }
+    aorta.extensions.safe_icon_path(folder) == folder
+}
+
+/// Manifest versions are validated before scanning. Compare digit counts to avoid integer overflow.
+priv fn vi_version_number_cmp(a: str, b: str) -> Ordering {
+    if a.len() != b.len() { a.len().cmp(b.len()) } else { std.text.cmp(a, b) }
+}
+
+priv fn vi_numeric_identifier(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn vi_ext_version_cmp(a: str, b: str) -> Ordering {
+    let a_without_build = a.split("+")[0].clone()
+    let b_without_build = b.split("+")[0].clone()
+    let av = try { std.text.split_once(a_without_build, "-")? } catch {
+        _ => std.text.Pair { before: a_without_build, after: "" }
+    }
+    let bv = try { std.text.split_once(b_without_build, "-")? } catch {
+        _ => std.text.Pair { before: b_without_build, after: "" }
+    }
+    let a_core = av.before.split(".")
+    let b_core = bv.before.split(".")
+    for i in 0..3u64 {
+        let order = vi_version_number_cmp(a_core[i], b_core[i])
+        if !(order is .Equal) { return order }
+    }
+    if av.after.is_empty() { return if bv.after.is_empty() { .Equal } else { .Greater } }
+    if bv.after.is_empty() { return .Less }
+    let a_pre = av.after.split(".")
+    let b_pre = bv.after.split(".")
+    for i in 0..std.num.min(a_pre.len(), b_pre.len()) {
+        let x = a_pre[i]
+        let y = b_pre[i]
+        let x_num = vi_numeric_identifier(x)
+        let y_num = vi_numeric_identifier(y)
+        let order: Ordering = if x_num && y_num { vi_version_number_cmp(x, y) }
+            else if x_num { .Less }
+            else if y_num { .Greater }
+            else { std.text.cmp(x, y) }
+        if !(order is .Equal) { return order }
+    }
+    a_pre.len().cmp(b_pre.len())
+}
+
+priv fn vi_preferred_extension(a: aorta.extensions.Discovered, b: aorta.extensions.Discovered) -> bool {
+    match vi_ext_version_cmp(a.manifest.version, b.manifest.version) {
+        .Greater => true
+        .Less => false
+        .Equal => std.text.cmp(a.folder, b.folder) is .Less
+    }
+}
+
+priv fn vi_latest_compatible_extensions(found: Vec<aorta.extensions.Discovered>, root: str) -> Map<str, u64> {
+    let latest = Map.new<str, u64>()
+    let compat = Map.new<str, bool>()
+    for i in 0..found.len() {
+        let d = found[i]
+        let id = d.manifest.id
+        let works = aorta.extview.build_entry(d, "", true, root.clone()).support is .Works
+        let prev_opt: Option<u64> = try { .Some(latest.get(id)?) } catch { _ => .None }
+        if prev_opt is .Some(prev) {
+            let prev_works = try { compat.get(id)? } catch { _ => false }
+            if prev_works && !works { continue }
+            if prev_works == works && !vi_preferred_extension(found[i], found[prev]) { continue }
+        }
+        latest.insert(id.clone(), i)
+        compat.insert(id.clone(), works)
+    }
+    latest
+}
+
+priv fn vi_copy_dir_rec(src: str, dst: str, mut files: u64, mut bytes: u64, depth: u64) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > VI_COPY_MAX_DEPTH { return .Err("extension directory nesting exceeds limit") }
+    let entries = try { std.sys.Fs.list(src.clone())? } catch { _ => return .Err("could not list extension folder") }
+    try { std.sys.Fs.make_dir_all(dst.clone())? } catch { _ => return .Err("could not create staging folder") }
+    for e in entries {
+        if e.name == "." || e.name == ".." || e.name == ".git" || e.name == "node_modules" { continue }
+        if e.kind is std.sys.FileKind.Symlink || e.kind is std.sys.FileKind.Other { continue }
+        let src_child = std.path.join(src.clone(), e.name.clone())
+        let dst_child = std.path.join(dst.clone(), e.name.clone())
+        let st = try { std.sys.Fs.stat(src_child.clone())? } catch { _ => return .Err("could not stat ${e.name}") }
+        if st.kind is std.sys.FileKind.Dir {
+            vi_copy_dir_rec(src_child, dst_child, mut files, mut bytes, depth + 1u64)?
+        } else if st.kind is std.sys.FileKind.File {
+            if files + 1u64 > VI_COPY_MAX_FILES { return .Err("extension has too many files") }
+            if bytes > VI_COPY_MAX_BYTES || st.len > VI_COPY_MAX_BYTES - bytes {
+                return .Err("extension exceeds 128 MB copy limit")
+            }
+            let copied = try { std.sys.Fs.copy_file_with(src_child, dst_child, std.sys.CopyOptions {})? } catch {
+                _ => return .Err("could not copy ${e.name}")
+            }
+            files += 1u64
+            if copied > VI_COPY_MAX_BYTES - bytes {
+                return .Err("extension exceeds 128 MB copy limit")
+            }
+            bytes += copied
+        }
+    }
+    .Ok(())
+}
+
+priv fn vi_dir_matches_src(src: str, dst: str, mut checked_bytes: u64, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > VI_COPY_MAX_DEPTH { return false }
+    let entries = try { std.sys.Fs.list(src.clone())? } catch { _ => return false }
+    for e in entries {
+        if e.name == "." || e.name == ".." || e.name == ".git" || e.name == "node_modules" { continue }
+        if e.kind is std.sys.FileKind.Symlink || e.kind is std.sys.FileKind.Other { continue }
+        let src_child = std.path.join(src.clone(), e.name.clone())
+        let dst_child = std.path.join(dst.clone(), e.name.clone())
+        let src_st = try { std.sys.Fs.stat(src_child.clone())? } catch { _ => return false }
+        let dst_st = try { std.sys.Fs.lstat(dst_child.clone())? } catch { _ => return false }
+        if src_st.kind is std.sys.FileKind.Dir {
+            if !(dst_st.kind is std.sys.FileKind.Dir) { return false }
+            if !vi_dir_matches_src(src_child, dst_child, mut checked_bytes, depth + 1u64) { return false }
+        } else if src_st.kind is std.sys.FileKind.File {
+            if !(dst_st.kind is std.sys.FileKind.File) || dst_st.len != src_st.len { return false }
+            if src_st.len > VI_COPY_MAX_BYTES - checked_bytes { return false }
+            let src_bytes = try { std.sys.Fs.read_regular_bounded(src_child, VI_COPY_MAX_BYTES)? } catch { _ => return false }
+            let dst_bytes = try { std.sys.Fs.read_regular_bounded(dst_child, VI_COPY_MAX_BYTES)? } catch { _ => return false }
+            if src_bytes.view_of() != dst_bytes.view_of() { return false }
+            checked_bytes += src_st.len
+        }
+    }
+    true
+}
+
+priv fn vi_staged_contribs_complete(staging: str) -> bool needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(std.path.join(staging.clone(), "package.json"))? } catch { _ => return false }
+    aorta.extview.staged_contribs_complete(staging, raw)
+}
+
+/// Safely copies one VS Code extension folder into Aorta's extensions directory without modifying
+/// the source. Skips symlinks, special files, `.git`, and `node_modules`; enforces file/byte/depth
+/// bounds; stages inside `<data_dir>/extensions` and atomically renames into `dst_dir`.
+/// Returns `.Ok(false)` when the same extension, version, and payload files are already intact.
+/// If the same version exists with missing or mismatched payload files, repairs it atomically.
+priv fn vi_copy_ext_folder(src_dir: str, dst_dir: str, id: str, version: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if src_dir.is_empty() || dst_dir.is_empty() { return .Err("invalid extension path") }
+    let dst_not_dir = try { !(std.sys.Fs.lstat(dst_dir.clone())?.kind is std.sys.FileKind.Dir) } catch { _ => false }
+    if dst_not_dir { return .Err("destination is not a regular directory") }
+    let manifest_path = std.path.join(dst_dir, "package.json")
+    let repair_existing = false
+    if vi_file_exists(manifest_path) {
+        let raw = try { std.sys.Fs.read_text(manifest_path)? } catch { _ => return .Err("could not read destination manifest") }
+        if aorta.extensions.parse(raw) is .Ok(m) && m.id == id && m.version == version {
+            let checked = 0u64
+            if vi_dir_matches_src(src_dir.clone(), dst_dir.clone(), mut checked, 0u64) { return .Ok(false) }
+            repair_existing = true
+        } else {
+            return .Err("destination contains a different extension or version")
+        }
+    }
+    if !repair_existing {
+        let already = try { std.sys.Fs.exists(dst_dir.clone())? } catch { _ => return .Err("could not inspect destination") }
+        if already { return .Err("destination already exists") }
+    }
+    let src_st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(src_dir.clone()))? } catch {
+        _ => return .Err("source extension folder not accessible")
+    }
+    if !(src_st.kind is std.sys.FileKind.Dir) { return .Err("source extension is not a directory") }
+    let parent = parent_folder(dst_dir.clone())
+    if parent.is_empty() { return .Err("invalid destination directory") }
+    try { std.sys.Fs.make_dir_all(parent.clone())? } catch { _ => return .Err("could not create extensions folder") }
+    let scratch = try {
+        let temp = std.r#test.TempDir.new_in(parent.clone(), ".vi-stage")?
+        std.r#test.TempDir.keep(move temp)
+    } catch { _ => return .Err("could not create staging directory") }
+    let keep_backup = false
+    defer { if !keep_backup { let _ = try { std.sys.Fs.remove_tree(scratch.clone())? } catch { _ => () } } }
+    let staging = std.path.join(scratch, "payload")
+    let files = 0u64
+    let bytes = 0u64
+    vi_copy_dir_rec(src_dir, staging.clone(), mut files, mut bytes, 0u64)?
+    if !vi_file_exists(std.path.join(staging.clone(), "package.json")) {
+        return .Err("staged extension is missing package.json")
+    }
+    if !vi_staged_contribs_complete(staging.clone()) {
+        return .Err("staged extension is missing declared theme or snippet files")
+    }
+    if repair_existing {
+        let backup = std.path.join(scratch, "previous")
+        try { std.sys.Fs.rename(dst_dir.clone(), backup.clone())? } catch {
+            _ => return .Err("could not preserve incomplete destination before repair")
+        }
+        if try { std.sys.Fs.rename(staging, dst_dir.clone())?; false } catch { _ => true } {
+            if try { std.sys.Fs.rename(backup, dst_dir)?; false } catch { _ => true } {
+                keep_backup = true
+            }
+            return .Err("could not move repaired extension into place")
+        }
+    } else {
+        try { std.sys.Fs.rename(staging, dst_dir)? } catch { _ => return .Err("could not move extension into place") }
+    }
+    .Ok(true)
+}
+
+pub fn vi_same_ext_root(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let from = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(src))? } catch { _ => return false }
+    let to = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dst))? } catch { _ => return false }
+    if from.file_id() is .Some(id) && to.file_id() == .Some(id) { return true }
+    let from_path = try { std.sys.Fs.resolve(src)? } catch { _ => return false }
+    let to_path = try { std.sys.Fs.resolve(dst)? } catch { _ => return false }
+    vi_same_ext_path(from_path, to_path)
+}
+
+priv fn vi_same_ext_path(a: str, b: str) -> bool {
+    a == b || (std.os.target() is .Windows && aorta.files.same_path(a, b))
+}
+
+/// Fallback editor profile folders (Cursor, Windsurf, VSCodium) checked when neither VS Code
+/// nor Code - Insiders has any profile or extensions folder on disk.
+pub fn vscode_fallback_dirs_current() -> Vec<VsCodeDirs> needs { std.sys.Env } {
+    let out: Vec<VsCodeDirs> = []
+    let windows = std.os.target() is .Windows
+    let mac = std.os.target() is .MacOs
+    let home: Option<str> = if windows {
+        match std.sys.Env.var("USERPROFILE") {
+            .Some(v) => .Some(v)
+            .None => std.sys.Env.var("HOME")
+        }
+    } else {
+        std.sys.Env.var("HOME")
+    }
+    let support: Option<str> = if windows {
+        match std.sys.Env.var("APPDATA") {
+            .Some(base) => .Some(base.clone())
+            .None => match home {
+                .Some(base) => .Some(std.path.join(std.path.join(base.clone(), "AppData"), "Roaming"))
+                .None => .None
+            }
+        }
+    } else if mac {
+        match home {
+            .Some(h) => .Some(std.path.join(std.path.join(h.clone(), "Library"), "Application Support"))
+            .None => .None
+        }
+    } else {
+        match home {
+            .Some(h) => .Some(std.path.join(h.clone(), ".config"))
+            .None => .None
+        }
+    }
+    let .Some(h) = home else { return out }
+    let .Some(sup) = support else { return out }
+    out.push(VsCodeDirs {
+        user_dir: std.path.join(std.path.join(sup.clone(), "Cursor"), "User")
+        extensions_dir: std.path.join(std.path.join(h.clone(), ".cursor"), "extensions")
+    })
+    out.push(VsCodeDirs {
+        user_dir: std.path.join(std.path.join(sup.clone(), "Windsurf"), "User")
+        extensions_dir: std.path.join(std.path.join(h.clone(), ".windsurf"), "extensions")
+    })
+    out.push(VsCodeDirs {
+        user_dir: std.path.join(std.path.join(sup.clone(), "VSCodium"), "User")
+        extensions_dir: std.path.join(std.path.join(h.clone(), ".vscode-oss"), "extensions")
+    })
+    out
+}
+
+priv fn vi_any_dir_on_disk(candidates: Vec<VsCodeDirs>) -> bool needs { std.sys.Fs } {
+    for c in candidates {
+        if vi_file_exists(std.path.join(c.user_dir.clone(), "settings.json"))
+            || vi_file_exists(std.path.join(c.user_dir.clone(), "keybindings.json"))
+            || vi_dir_exists(c.extensions_dir.clone())
+            || vi_dir_exists(c.user_dir.clone()) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn vi_eq_ascii_ci(a: str, b: str) -> bool {
@@ -286,6 +568,7 @@ priv fn vi_join(parts: Vec<str>, sep: str) -> str {
 /// extensions as data-only (compatible/imported) vs skipped (JS/runtime).
 pub fn App.import_from_vscode_at(mut s: App, user_dir: str, ext_dir: str) -> aorta.welcome.ImportSummary needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let summary = aorta.welcome.ImportSummary { ran: true, ok: false }
+    let data_dir = s.vscode_import_data_dir()
     let anything = false
     let wanted_theme: Option<str> = .None
     let settings_added: u64 = 0u64
@@ -431,22 +714,132 @@ pub fn App.import_from_vscode_at(mut s: App, user_dir: str, ext_dir: str) -> aor
 
     // 3. Themes (aorta.vscode discovery + include-chain loading)
     if !ext_dir.is_empty() && vi_dir_exists(ext_dir.clone()) {
+        let scan = aorta.extensions.scan(ext_dir.clone())
+        let latest = vi_latest_compatible_extensions(scan.found, ext_dir.clone())
+        let superseded = Set.new<str>()
+        let aorta_ext_dir = if data_dir.is_empty() { "".clone() } else { std.path.join(data_dir.clone(), "extensions") }
+        let installed = aorta.extensions.scan(aorta_ext_dir.clone())
+        let installed_latest = vi_latest_compatible_extensions(installed.found.clone(), aorta_ext_dir.clone())
+        let newer_installed = Map.new<str, str>()
+        for i in 0..scan.found.len() {
+            let d = scan.found[i]
+            if (latest.get(d.manifest.id) ?? i) != i {
+                superseded.insert(d.folder.clone())
+                continue
+            }
+            let inst_opt: Option<u64> = try { .Some(installed_latest.get(d.manifest.id)?) } catch { _ => .None }
+            if inst_opt is .Some(inst_i) {
+                let inst = installed.found[inst_i]
+                if vi_ext_version_cmp(inst.manifest.version, d.manifest.version) is .Greater {
+                    superseded.insert(d.folder.clone())
+                    newer_installed.insert(d.manifest.id.clone(), inst.manifest.version.clone())
+                }
+            }
+        }
+        // 3. Local extensions: classify and copy compatible extensions into Aorta's extensions folder
+        // before persisting/activating themes so a rejected extension copy never overwrites themes.
+        let failed_ext_folders: std.Set<str> = std.Set.new()
+        let same_root = !data_dir.is_empty() && vi_same_ext_root(ext_dir, aorta_ext_dir)
+        for i in 0..scan.found.len() {
+            let d = scan.found[i]
+            if superseded.contains_str(d.folder) {
+                if (latest.get(d.manifest.id) ?? i) == i {
+                    let newer_ver: Option<str> = try { .Some(newer_installed.get(d.manifest.id)?) } catch { _ => .None }
+                    if newer_ver is .Some(inst_ver) {
+                        summary.skipped_extensions.push("${d.manifest.id} (newer version ${inst_ver} already installed)")
+                    }
+                }
+                continue
+            }
+            let folder = d.folder.clone()
+            let version = d.manifest.version.clone()
+            let needs_rt = d.manifest.needs_runtime
+            let raw = try { std.sys.Fs.read_text(d.manifest_path.clone())? } catch { _ => "" }
+            let entry = aorta.extview.build_entry(d, raw, true, ext_dir.clone())
+            if entry.support is .Works {
+                if data_dir.is_empty() {
+                    summary.imported_extensions.push(entry.id.clone())
+                    continue
+                }
+                let target = if vi_safe_ext_folder(folder) { folder.clone() } else { "${entry.id}-${version}" }
+                if !vi_safe_ext_folder(target) {
+                    failed_ext_folders.insert(folder.clone())
+                    summary.skipped_extensions.push("${entry.id} (invalid folder)")
+                    continue
+                }
+                if same_root {
+                    failed_ext_folders.insert(folder.clone())
+                    summary.skipped_extensions.push("${entry.id} (source is Aorta's extensions folder)")
+                    continue
+                }
+                let src = std.path.join(ext_dir, folder)
+                let dst = std.path.join(aorta_ext_dir, target)
+                match vi_copy_ext_folder(src.clone(), dst.clone(), entry.id, version) {
+                    .Ok(_) => {
+                        summary.imported_extensions.push(entry.id.clone())
+                        for old in installed.found {
+                            if old.manifest.id != entry.id || vi_same_ext_path(old.folder, target) { continue }
+                            let old_path = std.path.join(aorta_ext_dir, old.folder)
+                            if vi_same_ext_root(old_path.clone(), dst.clone()) || vi_same_ext_root(old_path.clone(), src.clone()) { continue }
+                            try { std.sys.Fs.remove_tree(old_path)? } catch {
+                                _ => summary.skipped_extensions.push("${old.folder} (could not remove previous version)")
+                            }
+                        }
+                    }
+                    .Err(reason) => {
+                        failed_ext_folders.insert(folder.clone())
+                        summary.skipped_extensions.push("${entry.id} (copy failed: ${reason})")
+                    }
+                }
+            } else {
+                let reason = if needs_rt { "JS/runtime" } else { "unsupported" }
+                summary.skipped_extensions.push("${entry.id} (${reason})")
+            }
+        }
+        if !aorta_ext_dir.is_empty() {
+            s.extview.reload(aorta_ext_dir)
+            s.extview.load_icons()
+            s.trust_refresh_page()
+            s.snip.svc_key = "".clone()
+            s.snippet_sync_dir(data_dir.clone())
+            let imp_n = summary.imported_extensions.len()
+            let skip_n = summary.skipped_extensions.len()
+            s.extview.message = if skip_n > 0u64 {
+                "Imported ${imp_n} extension(s) from VS Code (${skip_n} skipped)"
+            } else {
+                "Imported ${imp_n} extension(s) from VS Code"
+            }
+        }
+        if !summary.imported_extensions.is_empty() || !summary.skipped_extensions.is_empty() {
+            anything = true
+        }
+
+        // 4. Themes: persist & activate only from extensions that were not superseded or rejected.
         let discovered = aorta.vscode.discover_themes(ext_dir.clone())
         let applied_name = ""
         let cached: u64 = 0u64
         for entry in discovered {
-            if cached >= 32u64 { break }
+            if cached >= 128u64 { break }
+            if superseded.contains_str(entry.extension) || failed_ext_folders.contains_str(entry.extension) { continue }
             let th_opt: Option<aorta.vscode.Theme> = try { .Some(aorta.vscode.load_theme(entry.path.clone())?) } catch { _ => .None }
             let .Some(th) = th_opt else { continue }
+            if th.name.trim().is_empty() { th.name = entry.label.clone() }
+            let raw_name = th.name.clone()
+            let stored_id = imported_theme_id(raw_name.clone())
+            if th.theme_type.trim().is_empty() { th.theme_type = entry.ui_theme.clone() }
+            if !data_dir.is_empty() {
+                theme_persist_imported_at(data_dir.clone(), aorta.vscode.clone_theme(th))
+            }
             let is_wanted = match wanted_theme {
-                .Some(w) => vi_eq_ascii_ci(entry.label, w.clone()) || vi_eq_ascii_ci(th.name, w.clone())
+                .Some(w) => vi_eq_ascii_ci(entry.label, w.clone()) || vi_eq_ascii_ci(raw_name, w.clone())
                 .None => false
             }
             if is_wanted && applied_name.is_empty() {
-                applied_name = if th.name.is_empty() { entry.label.clone() } else { th.name.clone() }
+                applied_name = imported_theme_label(stored_id)
                 s.apply_vscode_theme(move th)
             } else {
-                let fb = fallback_full_for_type(th.theme_type.clone(), s.theme_full.clone())
+                th.name = stored_id
+                let fb = fallback_full_for_type(th.theme_type.clone(), .None)
                 let full = aorta.themes.from_vscode_full(th, fb)
                 let _ = s.theme_cache_add(move full, true)
             }
@@ -468,22 +861,6 @@ pub fn App.import_from_vscode_at(mut s: App, user_dir: str, ext_dir: str) -> aor
             }
         } else {
             summary.themes_note = "Themes: none found in extensions folder"
-        }
-
-        // 4. Local extensions classification: data-only vs JS/runtime
-        let scan = aorta.extensions.scan(ext_dir)
-        for d in scan.found {
-            let raw = try { std.sys.Fs.read_text(d.manifest_path.clone())? } catch { _ => "" }
-            let entry = aorta.extview.build_entry(d, raw.clone(), true, ext_dir.clone())
-            if entry.support is .Works {
-                summary.imported_extensions.push(entry.id.clone())
-            } else {
-                let reason = if vi_ext_manifest_has_code(raw) { "JS/runtime" } else { "unsupported" }
-                summary.skipped_extensions.push("${entry.id} (${reason})")
-            }
-        }
-        if !summary.imported_extensions.is_empty() || !summary.skipped_extensions.is_empty() {
-            anything = true
         }
     } else {
         if wanted_theme is .Some(w) && s.theme_use_name(w.clone()) {
@@ -521,10 +898,18 @@ pub fn App.import_from_vscode_at(mut s: App, user_dir: str, ext_dir: str) -> aor
 }
 
 /// Welcome screen "Import from VS Code" action and command palette entry using the active
-/// platform VS Code profile folders (stable Code, or Code - Insiders when stable has no profile).
+/// platform VS Code profile folders (stable Code, or Code - Insiders, falling back to
+/// Cursor, Windsurf, or VSCodium when neither VS Code flavor exists on disk).
 pub fn App.import_from_vscode(mut s: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let user_dir = vscode_user_dir() ?? ""
-    let ext_dir = vscode_extensions_dir() ?? ""
+    let cands = vscode_dirs_current()
+    let chosen = if vi_any_dir_on_disk(cands.clone()) {
+        pick_vscode_dirs(cands)
+    } else {
+        let fb = vscode_fallback_dirs_current()
+        if vi_any_dir_on_disk(fb.clone()) { pick_vscode_dirs(fb) } else { pick_vscode_dirs(cands) }
+    }
+    let user_dir = match chosen { .Some(c) => c.user_dir.clone(), .None => "".clone() }
+    let ext_dir = match chosen { .Some(c) => c.extensions_dir.clone(), .None => "".clone() }
     let _ = s.import_from_vscode_at(user_dir, ext_dir)
 }
 
@@ -814,5 +1199,338 @@ test "vscode settings.json parse failures are reported without clobbering live p
         assert summary.settings_note.contains("failed to parse settings.json")
         assert s.prefs.tab_size == before
         assert !(std.sys.Fs.exists(settings_user_path(data_dir))?)
+    }
+}
+
+test "vscode import uses the manifest theme label and uiTheme and handles unsafe extension folders" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-vscode-theme-manifest")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let user_dir = temp.join("Code/User")?
+        let ext_dir = temp.join("vscode-extensions")?
+        let data_dir = temp.join("data")?
+        let linked = std.path.join(ext_dir, "linked#theme")
+        let invalid = std.path.join(ext_dir, "invalid#pack")
+        std.sys.Fs.make_dir_all(user_dir)?
+        std.sys.Fs.make_dir_all(linked)?
+        std.sys.Fs.make_dir_all(invalid)?
+        std.sys.write_text(std.path.join(user_dir, "settings.json"), "{\"workbench.colorTheme\":\"Manifest Light\"}")?
+        std.sys.write_text(std.path.join(linked, "package.json"), "{\"name\":\"linked-theme\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"contributes\":{\"themes\":[{\"label\":\"Manifest Light\",\"uiTheme\":\"vs\",\"path\":\"./light.json\"}]}}")?
+        std.sys.write_text(std.path.join(linked, "light.json"), "{\"name\":\"\",\"colors\":{\"editor.background\":\"#ECEDEF\"}}")?
+        std.sys.write_text(std.path.join(invalid, "package.json"), "{\"name\":\"pack\",\"publisher\":\"con\",\"version\":\"1.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./pack.json\"}]}}")?
+
+        let s = App {}
+        s.session_dir = data_dir.clone()
+        let summary = s.import_from_vscode_at(user_dir, ext_dir)
+        assert summary.imported_extensions.len() == 1u64 && summary.imported_extensions[0] == "acme.linked-theme"
+        assert summary.skipped_extensions.len() == 1u64 && summary.skipped_extensions[0] == "con.pack (invalid folder)"
+        let dst = std.path.join(data_dir, "extensions")
+        assert s.extview.entries.len() == 1u64 && s.extview.entries[0].folder == "acme.linked-theme-1.0.0"
+        assert vi_file_exists(std.path.join(dst, "acme.linked-theme-1.0.0/package.json"))
+        assert !vi_dir_exists(std.path.join(dst, "linked#theme"))
+        assert !vi_dir_exists(std.path.join(dst, "invalid#pack"))
+        assert s.pal.name == "Manifest Light" && s.pal.bg == aorta.themes.rgb(0xECEDEF)
+        assert s.theme_full is .Some(full) && full.kind is .Light
+        let themes_dir = imported_themes_dir(data_dir)
+        assert vi_file_exists(std.path.join(themes_dir, "Manifest_Light.json"))
+
+        let fresh = App {}
+        fresh.settings_load_at(data_dir)
+        assert fresh.pal.name == "Manifest Light" && fresh.pal.bg == aorta.themes.rgb(0xECEDEF)
+        assert fresh.theme_full is .Some(full) && full.kind is .Light
+    }
+}
+
+priv fn vi_test_write_snippet_extension(root: str, folder: str, version: str, prefix: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, folder)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "package.json"), "{\"name\":\"snippets\",\"publisher\":\"acme\",\"version\":\"${version}\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./s.json\"}]}}")?
+    std.sys.write_text(std.path.join(dir, "s.json"), "{\"One\":{\"prefix\":\"${prefix}\",\"body\":\"sample\"}}")?
+}
+
+test "vscode import keeps the old extension until a higher version is copied and then activates only the replacement" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-vscode-replace-extension")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ext_dir = temp.join("vscode-extensions")?
+        let data_dir = temp.join("data")?
+        let first = "acme.snippets-1.0.0"
+        let second = "acme.snippets-2.0.0"
+        let prerelease = "acme.snippets-2.0.0-beta.10"
+        vi_test_write_snippet_extension(ext_dir, first, "1.0.0", "old")?
+        let s = App {}
+        s.session_dir = data_dir.clone()
+        let initial = s.import_from_vscode_at("", ext_dir)
+        assert initial.imported_extensions.len() == 1u64
+        let dst = std.path.join(data_dir, "extensions")
+        let old_path = std.path.join(dst, first)
+        let target = std.path.join(dst, second)
+        assert vi_dir_exists(old_path)
+
+        vi_test_write_snippet_extension(ext_dir, second, "2.0.0", "new")?
+        vi_test_write_snippet_extension(ext_dir, prerelease, "2.0.0-beta.10", "pre")?
+        vi_test_write_snippet_extension(ext_dir, "duplicate", "2.0.0+other-build", "duplicate")?
+        std.sys.write_text(target, "blocks the replacement")?
+        let blocked = s.import_from_vscode_at("", ext_dir)
+        assert blocked.imported_extensions.is_empty() && blocked.skipped_extensions.len() == 1u64
+        assert vi_dir_exists(old_path)
+        std.sys.Fs.remove(target)?
+
+        let replaced = s.import_from_vscode_at("", ext_dir)
+        assert replaced.imported_extensions.len() == 1u64 && replaced.imported_extensions[0] == "acme.snippets"
+        assert replaced.skipped_extensions.is_empty()
+        assert s.extview.entries.len() == 1u64 && s.extview.entries[0].version == "2.0.0"
+        assert !vi_dir_exists(old_path) && vi_dir_exists(target)
+        assert !vi_dir_exists(std.path.join(dst, prerelease))
+        assert !vi_dir_exists(std.path.join(dst, "duplicate"))
+        for folder in [first, second, prerelease, "duplicate"] {
+            assert vi_file_exists(std.path.join(std.path.join(ext_dir, folder), "s.json"))
+        }
+        let snippets = s.snip.svc.get_snippets_sync("blood".clone(), .None, aorta.snippet.GetOptions {})
+        assert snippets.len() == 1u64 && snippets[0].prefix == "new"
+
+        let same_root = s.import_from_vscode_at("", dst)
+        assert same_root.imported_extensions.is_empty() && same_root.skipped_extensions.len() == 1u64
+        assert vi_dir_exists(target)
+    }
+}
+
+test "vscode import compares extension versions with numeric SemVer precedence" {
+    assert vi_ext_version_cmp("10.0.0", "2.0.0") is .Greater
+    assert vi_ext_version_cmp("1.10.0", "1.2.0") is .Greater
+    assert vi_ext_version_cmp("1.0.10", "1.0.2") is .Greater
+    assert vi_ext_version_cmp("1.0.0-beta.10", "1.0.0-beta.2") is .Greater
+    assert vi_ext_version_cmp("1.0.0-rc.1", "1.0.0") is .Less
+    assert vi_ext_version_cmp("1.0.0+first", "1.0.0+second") is .Equal
+}
+
+test "vscode import physically copies compatible extensions, activates snippets, persists all themes, and is idempotent" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let d = "$"
+        let temp = std.r#test.TempDir.with_prefix("aorta-vscode-issue4")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let user_dir = temp.join("Code/User")?
+        let ext_dir = temp.join("vscode-extensions")?
+        let data_dir = temp.join("data")?
+        std.sys.Fs.make_dir_all(user_dir.clone())?
+        std.sys.Fs.make_dir_all(ext_dir.clone())?
+
+        let settings_text = "{\"workbench.colorTheme\":\"Hybrid Dark\"}\n"
+        std.sys.write_text(std.path.join(user_dir.clone(), "settings.json"), settings_text.clone())?
+
+        // 1. Hybrid theme + snippet extension with "main" and "semanticTokenScopes"
+        // Also includes .git, node_modules, and an interior symlink that must NOT be copied.
+        let hyb_dir = std.path.join(ext_dir.clone(), "acme.hybrid-1.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(hyb_dir.clone(), "themes"))?
+        std.sys.Fs.make_dir_all(std.path.join(hyb_dir.clone(), "snippets"))?
+        std.sys.Fs.make_dir_all(std.path.join(hyb_dir.clone(), ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(hyb_dir.clone(), "node_modules/pkg"))?
+        let hyb_pkg = "{\"name\":\"hybrid\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"displayName\":\"Hybrid Pack\",\"main\":\"./dist/ext.js\",\"contributes\":{\"themes\":[{\"label\":\"Hybrid Dark\",\"uiTheme\":\"vs-dark\",\"path\":\"./themes/dark.json\"}],\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/blood.json\"}],\"semanticTokenScopes\":[{\"language\":\"blood\"}]}}"
+        std.sys.write_text(std.path.join(hyb_dir.clone(), "package.json"), hyb_pkg.clone())?
+        std.sys.write_text(std.path.join(hyb_dir.clone(), "themes/dark.json"), "{\"name\":\"Hybrid Dark\",\"type\":\"dark\",\"colors\":{\"editor.background\":\"#111213\",\"editor.foreground\":\"#EAEAEA\"}}")?
+        std.sys.write_text(std.path.join(hyb_dir.clone(), "snippets/blood.json"), "{\"HybFn\":{\"prefix\":\"hfn\",\"body\":\"fn ${d}{1:go}() {$0}\",\"description\":\"hybrid snippet\"}}")?
+        std.sys.write_text(std.path.join(hyb_dir.clone(), ".git/HEAD"), "ref: refs/heads/main\n")?
+        std.sys.write_text(std.path.join(hyb_dir.clone(), "node_modules/pkg/index.js"), "module.exports = {}\n")?
+        let secret = temp.join("secret.txt")?
+        std.sys.write_text(secret.clone(), "do-not-copy")?
+        let _ = try { std.sys.Fs.symlink(secret, std.path.join(hyb_dir.clone(), "leak-link"))?; true } catch { _ => false }
+
+        // 2. Second theme extension with empty "activationEvents": [] (inactive theme must also persist!)
+        let sec_dir = std.path.join(ext_dir.clone(), "acme.calm-2.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(sec_dir.clone(), "themes"))?
+        std.sys.write_text(std.path.join(sec_dir.clone(), "package.json"), "{\"name\":\"calm\",\"publisher\":\"acme\",\"version\":\"2.0.0\",\"displayName\":\"Calm Theme\",\"activationEvents\":[],\"contributes\":{\"themes\":[{\"label\":\"Calm Extra\",\"uiTheme\":\"vs-dark\",\"path\":\"./themes/calm.json\"}]}}")?
+        std.sys.write_text(std.path.join(sec_dir.clone(), "themes/calm.json"), "{\"name\":\"Calm Extra\",\"type\":\"dark\",\"colors\":{\"editor.background\":\"#1B1E24\",\"editor.foreground\":\"#DCDFE4\"}}")?
+
+        // 3. Pure JS extension (must be skipped)
+        let js_dir = std.path.join(ext_dir.clone(), "acme.js-runner-1.0.0")
+        std.sys.Fs.make_dir_all(js_dir.clone())?
+        std.sys.write_text(std.path.join(js_dir.clone(), "package.json"), "{\"name\":\"js-runner\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"main\":\"./out.js\",\"contributes\":{\"commands\":[{\"command\":\"acme.run\",\"title\":\"Run\"}]}}")?
+
+        let s = App {}
+        s.session_dir = data_dir.clone()
+        let summary = s.import_from_vscode_at(user_dir.clone(), ext_dir.clone())
+        assert summary.ran && summary.ok
+        assert summary.imported_extensions.len() == 2u64
+        assert summary.skipped_extensions.len() == 1u64
+        assert summary.skipped_extensions[0].contains("acme.js-runner")
+        assert summary.skipped_extensions[0].contains("JS/runtime")
+
+        // Physical copy landed in <data_dir>/extensions, skipping .git, node_modules and symlinks.
+        let dst_hyb = std.path.join(std.path.join(data_dir.clone(), "extensions"), "acme.hybrid-1.0.0")
+        let dst_calm = std.path.join(std.path.join(data_dir.clone(), "extensions"), "acme.calm-2.0.0")
+        let dst_js = std.path.join(std.path.join(data_dir.clone(), "extensions"), "acme.js-runner-1.0.0")
+        assert vi_file_exists(std.path.join(dst_hyb.clone(), "package.json"))
+        assert vi_file_exists(std.path.join(dst_calm.clone(), "package.json"))
+        assert !(std.sys.Fs.exists(dst_js)?)
+        assert !(std.sys.Fs.exists(std.path.join(dst_hyb.clone(), ".git"))?)
+        assert !(std.sys.Fs.exists(std.path.join(dst_hyb.clone(), "node_modules"))?)
+        assert !(std.sys.Fs.exists(std.path.join(dst_hyb.clone(), "leak-link"))?)
+
+        // Extview reloaded immediately with both imported extensions and clear message.
+        assert s.extview.entries.len() == 2u64
+        assert s.extview.message.contains("Imported 2 extension(s) from VS Code")
+        assert s.extview.message.contains("1 skipped")
+
+        // Snippets activated immediately!
+        let snips = s.snip.svc.get_snippets_sync("blood".clone(), .None, aorta.snippet.GetOptions {})
+        assert snips.len() == 1u64 && snips[0].prefix == "hfn"
+
+        // BOTH themes persisted under <data_dir>/User/themes/ and survive restart on a fresh App.
+        let themes_dir = imported_themes_dir(data_dir.clone())
+        assert vi_file_exists(std.path.join(themes_dir.clone(), "${theme_slug("Hybrid Dark")}.json"))
+        assert vi_file_exists(std.path.join(themes_dir.clone(), "${theme_slug("Calm Extra")}.json"))
+
+        let fresh = App {}
+        fresh.settings_load_at(data_dir.clone())
+        let cmds = ui.Cmds.new<Msg>()
+        fresh.open_theme_picker(mut cmds)
+        assert fresh.theme_use_name("Hybrid Dark")
+        assert fresh.pal.bg == aorta.themes.rgb(0x111213)
+        assert fresh.theme_use_name("Calm Extra")
+        assert fresh.pal.bg == aorta.themes.rgb(0x1B1E24)
+
+        // Idempotent on re-run: no error, no clobber, VS Code source untouched.
+        let marker = std.path.join(dst_hyb.clone(), "marker.txt")
+        std.sys.write_text(marker.clone(), "kept")?
+        let summary2 = s.import_from_vscode_at(user_dir.clone(), ext_dir.clone())
+        assert summary2.ran && summary2.ok
+        assert summary2.imported_extensions.len() == 2u64
+        assert std.sys.Fs.read_text(marker)? == "kept"
+        assert std.sys.Fs.read_text(std.path.join(user_dir, "settings.json"))? == settings_text
+        assert std.sys.Fs.read_text(std.path.join(hyb_dir, "package.json"))? == hyb_pkg
+    }
+}
+
+test "vscode import preserves higher installed versions, repairs incomplete payloads, and resolves symlinked theme slugs" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-vscode-cr2")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let user_dir = temp.join("Code/User")?
+        let ext_dir = temp.join("extensions")?
+        let data_dir = temp.join("data")?
+        let aorta_ext = std.path.join(data_dir.clone(), "extensions")
+        std.sys.Fs.make_dir_all(user_dir.clone())?
+        std.sys.Fs.make_dir_all(ext_dir.clone())?
+        std.sys.Fs.make_dir_all(aorta_ext.clone())?
+
+        // 1. Aorta already has acme.snip v2.0.0; VS Code only has v1.0.0 -> must NOT downgrade.
+        let inst_v2 = std.path.join(aorta_ext.clone(), "acme.snip-2.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(inst_v2.clone(), "snippets"))?
+        std.sys.write_text(std.path.join(inst_v2.clone(), "package.json"), "{\"name\":\"snip\",\"publisher\":\"acme\",\"version\":\"2.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/b.json\"}]}}")?
+        std.sys.write_text(std.path.join(inst_v2.clone(), "snippets/b.json"), "{\"V2\":{\"prefix\":\"v2fn\",\"body\":\"v2\"}}")?
+
+        let src_v1 = std.path.join(ext_dir.clone(), "acme.snip-1.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(src_v1.clone(), "snippets"))?
+        std.sys.write_text(std.path.join(src_v1.clone(), "package.json"), "{\"name\":\"snip\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/b.json\"}]}}")?
+        std.sys.write_text(std.path.join(src_v1.clone(), "snippets/b.json"), "{\"V1\":{\"prefix\":\"v1fn\",\"body\":\"v1\"}}")?
+
+        // 2. Aorta has a working v1.0.0 and a manifest-only incomplete v2.0.0 for acme.repair;
+        // VS Code has a complete v2.0.0 -> must repair v2.0.0 before retiring v1.0.0.
+        let rep_v1 = std.path.join(aorta_ext.clone(), "acme.repair-1.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(rep_v1.clone(), "snippets"))?
+        std.sys.write_text(std.path.join(rep_v1.clone(), "package.json"), "{\"name\":\"repair\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/r.json\"}]}}")?
+        std.sys.write_text(std.path.join(rep_v1.clone(), "snippets/r.json"), "{\"R1\":{\"prefix\":\"r1\",\"body\":\"r1\"}}")?
+        let rep_v2_broken = std.path.join(aorta_ext.clone(), "acme.repair-2.0.0")
+        std.sys.Fs.make_dir_all(rep_v2_broken.clone())?
+        std.sys.write_text(std.path.join(rep_v2_broken.clone(), "package.json"), "{\"name\":\"repair\",\"publisher\":\"acme\",\"version\":\"2.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/r.json\"}]}}")?
+
+        let src_rep_v2 = std.path.join(ext_dir.clone(), "acme.repair-2.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(src_rep_v2.clone(), "snippets"))?
+        std.sys.write_text(std.path.join(src_rep_v2.clone(), "package.json"), "{\"name\":\"repair\",\"publisher\":\"acme\",\"version\":\"2.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/r.json\"}]}}")?
+        std.sys.write_text(std.path.join(src_rep_v2.clone(), "snippets/r.json"), "{\"R2\":{\"prefix\":\"r2\",\"body\":\"r2\"}}")?
+
+        let s = App {}
+        s.session_dir = data_dir.clone()
+        let summary = s.import_from_vscode_at(user_dir.clone(), ext_dir.clone())
+        assert summary.ok
+        // Higher installed v2.0.0 preserved; v1.0.0 not installed.
+        assert vi_file_exists(std.path.join(inst_v2.clone(), "snippets/b.json"))
+        assert !(std.sys.Fs.exists(std.path.join(aorta_ext.clone(), "acme.snip-1.0.0"))?)
+        // Incomplete v2.0.0 repaired with missing snippet file; v1.0.0 retired.
+        assert vi_file_exists(std.path.join(rep_v2_broken.clone(), "snippets/r.json"))
+        assert !(std.sys.Fs.exists(rep_v1)?)
+        let snips = s.snip.svc.get_snippets_sync("blood".clone(), .None, aorta.snippet.GetOptions {})
+        let has_v2 = false
+        let has_r2 = false
+        for sn in snips {
+            if sn.prefix == "v2fn" { has_v2 = true }
+            if sn.prefix == "r2" { has_r2 = true }
+        }
+        assert has_v2 && has_r2
+
+        // 3. Symlinked theme slug in User/themes/ must not shadow a reinstalled hashed theme on restart.
+        let themes_dir = imported_themes_dir(data_dir.clone())
+        std.sys.Fs.make_dir_all(themes_dir.clone())?
+        let old_target = temp.join("old-theme.json")?
+        std.sys.write_text(old_target.clone(), "{\"name\":\"A.B\",\"type\":\"dark\",\"colors\":{\"editor.background\":\"#010203\"}}")?
+        let slug_link = std.path.join(themes_dir.clone(), "${theme_slug("A.B")}.json")
+        let linked = try { std.sys.Fs.symlink(old_target, slug_link)?; true } catch { _ => false }
+        if linked {
+            let new_th = aorta.vscode.parse_theme("{\"name\":\"A.B\",\"type\":\"dark\",\"colors\":{\"editor.background\":\"#334455\"}}")?
+            theme_persist_imported_at(data_dir.clone(), new_th)
+            std.sys.write_text(settings_user_path(data_dir.clone()), "{\"workbench.colorTheme\":\"A.B\"}\n")?
+            let fresh = App {}
+            fresh.settings_load_at(data_dir.clone())
+            assert fresh.pal.name == "A.B"
+            assert fresh.pal.bg == aorta.themes.rgb(0x334455)
+        }
+
+        // 4. HighContrastLight maps to Light High Contrast fallback tokens.
+        let hc_fb = fallback_full_for_type("HighContrastLight", .None)
+        assert hc_fb.name == "Light High Contrast"
+
+        // 5. Persisted imported theme sharing a built-in name ("Monokai") gets collision-free ID "imported:Monokai" on restart.
+        let mono_th = aorta.vscode.parse_theme("{\"name\":\"Monokai\",\"type\":\"dark\",\"colors\":{\"editor.background\":\"#123456\"}}")?
+        theme_persist_imported_at(data_dir.clone(), mono_th)
+        std.sys.write_text(settings_user_path(data_dir.clone()), "{\"workbench.colorTheme\":\"imported:Monokai\"}\n")?
+        let fresh_mono = App {}
+        fresh_mono.settings_load_at(data_dir.clone())
+        assert fresh_mono.pal.name == "imported:Monokai"
+        assert fresh_mono.pal.bg == aorta.themes.rgb(0x123456)
+
+        // 6. Damaged same-version source missing declared snippet file must NOT overwrite a complete installed copy.
+        let good_v3 = std.path.join(aorta_ext.clone(), "acme.safe-1.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(good_v3.clone(), "snippets"))?
+        std.sys.write_text(std.path.join(good_v3.clone(), "package.json"), "{\"name\":\"safe\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/s.json\"}]}}")?
+        std.sys.write_text(std.path.join(good_v3.clone(), "snippets/s.json"), "{\"Safe\":{\"prefix\":\"sfn\",\"body\":\"ok\"}}")?
+        let bad_src = std.path.join(ext_dir.clone(), "acme.safe-1.0.0")
+        std.sys.Fs.make_dir_all(bad_src.clone())?
+        std.sys.write_text(std.path.join(bad_src.clone(), "package.json"), "{\"name\":\"safe\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/s.json\"}]}}")?
+        std.sys.write_text(std.path.join(bad_src.clone(), "extra.txt"), "forces mismatch")?
+        assert vi_copy_ext_folder(bad_src, good_v3.clone(), "acme.safe", "1.0.0") is .Err
+        assert vi_file_exists(std.path.join(good_v3, "snippets/s.json"))
+
+        // 7. Equal-length changed payload is detected and repaired; confined ./../ and backslash paths validate.
+        let eq_src = std.path.join(ext_dir.clone(), "acme.eq-1.0.0")
+        let eq_dst = std.path.join(aorta_ext.clone(), "acme.eq-1.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(eq_src.clone(), "snippets"))?
+        std.sys.Fs.make_dir_all(std.path.join(eq_dst.clone(), "snippets"))?
+        let eq_pkg = "{\"name\":\"eq\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/../snippets\\\\e.json\"}]}}"
+        std.sys.write_text(std.path.join(eq_src.clone(), "package.json"), eq_pkg.clone())?
+        std.sys.write_text(std.path.join(eq_dst.clone(), "package.json"), eq_pkg)?
+        std.sys.write_text(std.path.join(eq_src.clone(), "snippets/e.json"), "{\"E\":{\"prefix\":\"new\",\"body\":\"x\"}}")?
+        std.sys.write_text(std.path.join(eq_dst.clone(), "snippets/e.json"), "{\"E\":{\"prefix\":\"old\",\"body\":\"x\"}}")?
+        assert vi_copy_ext_folder(eq_src, eq_dst.clone(), "acme.eq", "1.0.0") is .Ok(true)
+        assert std.sys.Fs.read_text(std.path.join(eq_dst, "snippets/e.json"))?.contains("\"new\"")
+
+        // 8. Incomplete new-version source (v2.0.0 missing declared snippet) is rejected before publishing.
+        let bad_new_src = std.path.join(ext_dir.clone(), "acme.newbad-2.0.0")
+        std.sys.Fs.make_dir_all(bad_new_src.clone())?
+        std.sys.write_text(std.path.join(bad_new_src.clone(), "package.json"), "{\"name\":\"newbad\",\"publisher\":\"acme\",\"version\":\"2.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/missing.json\"}]}}")?
+        assert vi_copy_ext_folder(bad_new_src, std.path.join(aorta_ext.clone(), "acme.newbad-2.0.0"), "acme.newbad", "2.0.0") is .Err
+
+        // 9. Compatible older source version (1.0.0) wins over unsupported newer JS-only source (2.0.0).
+        let compat_dir = temp.join("compat-ext")?
+        let c_v1 = std.path.join(compat_dir.clone(), "acme.mix-1.0.0")
+        let c_v2 = std.path.join(compat_dir.clone(), "acme.mix-2.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(c_v1.clone(), "snippets"))?
+        std.sys.Fs.make_dir_all(c_v2.clone())?
+        std.sys.write_text(std.path.join(c_v1.clone(), "package.json"), "{\"name\":\"mix\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/m.json\"}]}}")?
+        std.sys.write_text(std.path.join(c_v1, "snippets/m.json"), "{\"M\":{\"prefix\":\"mix\",\"body\":\"ok\"}}")?
+        std.sys.write_text(std.path.join(c_v2, "package.json"), "{\"name\":\"mix\",\"publisher\":\"acme\",\"version\":\"2.0.0\",\"main\":\"./out.js\",\"contributes\":{\"commands\":[{\"command\":\"mix.run\",\"title\":\"Run\"}]}}")?
+        let compat_scan = aorta.extensions.scan(compat_dir.clone())
+        let compat_latest = vi_latest_compatible_extensions(compat_scan.found.clone(), compat_dir)
+        let .Some(chosen_i) = (try { .Some(compat_latest.get("acme.mix")?) } catch { _ => .None }) else { assert false; return }
+        assert compat_scan.found[chosen_i].manifest.version == "1.0.0"
     }
 }

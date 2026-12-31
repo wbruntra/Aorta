@@ -1,0 +1,5 @@
+/// `aorta.hierarchy`: Call Hierarchy and Type Hierarchy tree state, virtualized flat
+/// row projection, keyboard navigation, and LSP JSON-RPC request/response codecs.
+Package {
+    name: "aorta.hierarchy"
+}

@@ -1,0 +1,421 @@
+/// Native test suite for `aorta.dataview` (CSV/TSV table engine & Safe SVG live preview).
+namespace aorta.dataview
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "all exported types satisfy std.Storable" {
+    needs_storable<LineEnding>()
+    needs_storable<SortDir>()
+    needs_storable<SortMode>()
+    needs_storable<ColumnKind>()
+    needs_storable<CsvParseOptions>()
+    needs_storable<TableRowView>()
+    needs_storable<CsvTable>()
+    needs_storable<SvgUnit>()
+    needs_storable<SvgLength>()
+    needs_storable<SvgViewBox>()
+    needs_storable<SvgAlign>()
+    needs_storable<SvgMeetOrSlice>()
+    needs_storable<PreserveAspectRatio>()
+    needs_storable<SvgRect>()
+    needs_storable<SvgStats>()
+    needs_storable<SvgSanitizeResult>()
+    needs_storable<SvgPreview>()
+}
+
+test "delimiter auto-detection respects quoted commas and UTF-8 BOM" {
+    assert detect_delimiter("a,b,c\n1,2,3\n") == ','
+    assert detect_delimiter("id\tname\tscore\n1\tAlice\t99\n") == '\t'
+    assert detect_delimiter("\u{feff}\"Smith, John\";30;\"NY, USA\"\n\"Doe, Jane\";25;\"LA, CA\"\n") == ';'
+    assert detect_delimiter("k|v|note\n1|ok|\"a,b;c\"\n2|no|\"x\ty\"\n") == '|'
+    // Single-column fallback defaults to comma
+    assert detect_delimiter("header\nvalue\n") == ','
+    assert detect_delimiter("") == ','
+}
+
+test "RFC 4180 parsing handles quotes, escaped quotes, embedded newlines, CRLF, and BOM" {
+    let raw = "\u{feff}name,bio,score\r\n\"Ada, Lovelace\",\"Line 1\r\nLine \"\"2\"\"\",42\r\n\"Grace\",\"Hello\",100\r\n"
+    let t = CsvTable.parse(raw)
+    assert t.has_bom
+    assert t.delimiter == ','
+    assert t.line_ending is .CrLf
+    assert t.trailing_newline
+    assert t.col_count() == 3u64
+    assert t.row_count() == 2u64
+    assert t.headers == ["name", "bio", "score"]
+    assert t.get_cell(0u64, 0u64) == .Some("Ada, Lovelace")
+    assert t.get_cell(0u64, 1u64) == .Some("Line 1\r\nLine \"2\"")
+    assert t.get_cell(0u64, 2u64) == .Some("42")
+    assert t.get_cell(1u64, 0u64) == .Some("Grace")
+    assert t.get_cell(2u64, 0u64) is .None
+    assert t.get_cell(0u64, 3u64) is .None
+}
+
+test "empty CSV, BOM-only CSV, and headerless parsing" {
+    let empty = CsvTable.parse("")
+    assert empty.row_count() == 0u64
+    assert empty.col_count() == 0u64
+    assert empty.to_csv() == ""
+
+    let bom_only = CsvTable.parse("\u{feff}")
+    assert bom_only.has_bom
+    assert bom_only.row_count() == 0u64
+    assert bom_only.to_csv() == "\u{feff}"
+
+    let no_hdr = CsvTable.parse_with("10\talpha\n2\tbeta", CsvParseOptions {
+        delimiter: .Some('\t'),
+        has_header: false,
+    })
+    assert !no_hdr.has_header
+    assert !no_hdr.trailing_newline
+    assert no_hdr.headers.is_empty()
+    assert no_hdr.row_count() == 2u64
+    assert no_hdr.get_cell(0u64, 1u64) == .Some("alpha")
+    assert no_hdr.to_csv() == "10\talpha\n2\tbeta"
+}
+
+test "virtualized visible_rows slices cleanly and pads ragged rows" {
+    let raw = "a,b,c\n1,2,3\n4,5\n6,7,8\n9,10,11\n"
+    let t = CsvTable.parse(raw)
+    assert t.row_count() == 4u64
+
+    let win = t.visible_rows(1u64, 2u64)
+    assert win.len() == 2u64
+    assert win[0u64].source_row == 1u64
+    assert win[0u64].cells == ["4", "5", ""]
+    assert win[1u64].source_row == 2u64
+    assert win[1u64].cells == ["6", "7", "8"]
+
+    assert t.visible_rows(10u64, 5u64).is_empty()
+    assert t.visible_rows(0u64, 0u64).is_empty()
+    assert t.visible_rows(3u64, 10u64).len() == 1u64
+}
+
+test "per-column auto-width estimator handles UTF-8 scalars, newlines, and clamping" {
+    let raw = "id,city,note\n1,Zürich,\"short\nlonger line\"\n2,Tokyo,x\n"
+    let t = CsvTable.parse(raw)
+    let widths = t.estimate_column_widths(3u64, 8u64)
+    // "id"/"1"/"2" -> clamped to min 3
+    assert widths[0u64] == 3u64
+    // "Zürich" is 6 scalars (7 UTF-8 bytes)
+    assert widths[1u64] == 6u64
+    // "longer line" is 11 chars -> clamped to max 8
+    assert widths[2u64] == 8u64
+}
+
+test "smart numeric vs lexical stable column sorting" {
+    let raw = "tag,val,mixed\nfirst,10,10\nsecond,2,2\nthird,-3.5,abc\nfourth,1e2,20\nfifth,,\nsixth,2.0,1\n"
+    let t = CsvTable.parse(raw)
+    assert t.detect_column_kind(0u64) is .Text
+    assert t.detect_column_kind(1u64) is .Numeric
+    assert t.detect_column_kind(2u64) is .Mixed
+
+    // Numeric ascending: -3.5, 2, 2.0 (stable order preserved: second before sixth), 10, 1e2, ""
+    t.sort_by_column(1u64, .Asc)
+    assert t.get_cell(0u64, 0u64) == .Some("third")
+    assert t.get_cell(1u64, 0u64) == .Some("second")
+    assert t.get_cell(2u64, 0u64) == .Some("sixth")
+    assert t.get_cell(3u64, 0u64) == .Some("first")
+    assert t.get_cell(4u64, 0u64) == .Some("fourth")
+    assert t.get_cell(5u64, 0u64) == .Some("fifth")
+
+    // Numeric descending: 1e2, 10, 2, 2.0 (still stable: second before sixth), -3.5, ""
+    t.sort_by_column(1u64, .Desc)
+    assert t.get_cell(0u64, 0u64) == .Some("fourth")
+    assert t.get_cell(1u64, 0u64) == .Some("first")
+    assert t.get_cell(2u64, 0u64) == .Some("second")
+    assert t.get_cell(3u64, 0u64) == .Some("sixth")
+    assert t.get_cell(4u64, 0u64) == .Some("third")
+    assert t.get_cell(5u64, 0u64) == .Some("fifth")
+
+    // Mixed column falls back to lexical sort ("1" < "10" < "2" < "20" < "abc")
+    t.sort_by_column(2u64, .Asc)
+    assert t.get_cell(0u64, 2u64) == .Some("")
+    assert t.get_cell(1u64, 2u64) == .Some("1")
+    assert t.get_cell(2u64, 2u64) == .Some("10")
+    assert t.get_cell(3u64, 2u64) == .Some("2")
+    assert t.get_cell(4u64, 2u64) == .Some("20")
+    assert t.get_cell(5u64, 2u64) == .Some("abc")
+}
+
+test "case-insensitive substring row filter and sort interaction" {
+    let raw = "name,role\nAlice,Engineer\nBob,Designer\nCharlie,Staff Engineer\n"
+    let t = CsvTable.parse(raw)
+    t.set_filter("ENGIN")
+    assert t.visible_row_count() == 2u64
+    let vis = t.visible_rows(0u64, 10u64)
+    assert vis[0u64].source_row == 0u64
+    assert vis[0u64].cells[0u64] == "Alice"
+    assert vis[1u64].source_row == 2u64
+    assert vis[1u64].cells[0u64] == "Charlie"
+
+    // Sorting refreshes the active filter indices
+    t.sort_by_column(0u64, .Desc)
+    let vis2 = t.visible_rows(0u64, 10u64)
+    assert vis2.len() == 2u64
+    assert vis2[0u64].cells[0u64] == "Charlie"
+    assert vis2[1u64].cells[0u64] == "Alice"
+
+    t.clear_filter()
+    assert t.visible_row_count() == 3u64
+}
+
+test "cell editing and lossless RFC 4180 round-trip serialization" {
+    let raw = "id,item,note\r\n1,Apple,\"crisp, red\"\r\n2,Banana,sweet\r\n"
+    let t = CsvTable.parse(raw)
+    assert t.set_cell(1u64, 2u64, "has \"quotes\"\nand newline")
+    assert !t.set_cell(99u64, 0u64, "bad")
+    assert !t.set_cell(0u64, 99u64, "bad")
+
+    let out = t.to_csv()
+    let t2 = CsvTable.parse(out)
+    assert t2.delimiter == ','
+    assert t2.line_ending is .CrLf
+    assert t2.trailing_newline
+    assert t2.headers == t.headers
+    assert t2.rows == t.rows
+
+    // Editing through a filtered view updates the underlying source row
+    t2.set_filter("banana")
+    assert t2.visible_row_count() == 1u64
+    assert t2.set_visible_cell(0u64, 1u64, "Plantain")
+    assert t2.get_cell(1u64, 1u64) == .Some("Plantain")
+}
+
+test "20,000-row CSV parse, numeric sort, filter, and virtualization performance" {
+    provide { std.sys.Clock.Live } {
+        let b = std.bytes.Bytes.with_capacity(700_000u64)
+        b.push_str("id,score,label\n")
+        for i in 0u64..20_000u64 {
+            let rev = 20_000u64 - i
+            b.push_u64(i)
+            b.push_byte(',')
+            b.push_u64(rev)
+            b.push_str(",row_")
+            b.push_u64(i % 100u64)
+            b.push_byte('\n')
+        }
+        let raw = b.to_str()?
+
+        let t0 = std.sys.Clock.now()
+        let tbl = CsvTable.parse(raw)
+        assert tbl.row_count() == 20_000u64
+        tbl.sort_by_column(1u64, .Asc)
+        tbl.set_filter("row_42")
+        let vis = tbl.visible_rows(0u64, 25u64)
+        let elapsed_ns = std.sys.Clock.now().saturating_sub(t0)
+
+        assert tbl.get_cell(0u64, 1u64) == .Some("1")
+        assert tbl.get_cell(19_999u64, 1u64) == .Some("20000")
+        assert tbl.visible_row_count() == 200u64
+        assert vis.len() == 25u64
+        // Generous wall-clock budget (2.0s) for parse + sort + filter + virtual slice
+        assert elapsed_ns < 2_000_000_000u64
+    }
+}
+
+test "SVG length parsing supports px, pt, %, unitless floats, and scientific notation" {
+    let l_unitless = parse_svg_length("120.5")
+    assert l_unitless == .Some(SvgLength { value: 120.5, unit: .Unitless })
+
+    let l_px = parse_svg_length("  64px ")
+    assert l_px == .Some(SvgLength { value: 64.0, unit: .Px })
+
+    let l_pt = parse_svg_length("72PT")
+    assert l_pt == .Some(SvgLength { value: 72.0, unit: .Pt })
+    let .Some(pt_val) = l_pt else { assert false; return }
+    assert approx_eq(pt_val.to_px(0.0), 96.0, 0.0001)
+
+    let l_pct = parse_svg_length("50%")
+    assert l_pct == .Some(SvgLength { value: 50.0, unit: .Percent })
+    let .Some(pct_val) = l_pct else { assert false; return }
+    assert approx_eq(pct_val.to_px(800.0), 400.0, 0.0001)
+
+    let l_sci = parse_svg_length("1.5e2px")
+    assert l_sci == .Some(SvgLength { value: 150.0, unit: .Px })
+
+    let l_sci2 = parse_svg_length("-2.5E-1pt")
+    assert l_sci2 == .Some(SvgLength { value: -0.25, unit: .Pt })
+
+    assert parse_svg_length("NaN") is .None
+    assert parse_svg_length("infpx") is .None
+    assert parse_svg_length("10em") is .None
+    assert parse_svg_length("") is .None
+}
+
+test "SVG viewBox and preserveAspectRatio parsing handles whitespace, commas, and sci notation" {
+    let vb = parse_view_box(" -10, -20.5 1e2 , 2.5E+2 ")
+    let .Some(v) = vb else { assert false; return }
+    assert approx_eq(v.min_x, -10.0, 0.0001)
+    assert approx_eq(v.min_y, -20.5, 0.0001)
+    assert approx_eq(v.width, 100.0, 0.0001)
+    assert approx_eq(v.height, 250.0, 0.0001)
+
+    assert parse_view_box("0 0 -10 20") is .None
+    assert parse_view_box("0 0 10") is .None
+    assert parse_view_box("0 0 10 20 extra") is .None
+
+    let p1 = parse_preserve_aspect_ratio("defer xMinYMax slice")
+    assert p1.align is .XMinYMax
+    assert p1.meet_or_slice is .Slice
+
+    let p2 = parse_preserve_aspect_ratio("none")
+    assert p2.align is .None
+    assert parse_preserve_aspect_ratio("").align is .XMidYMid
+    assert parse_preserve_aspect_ratio("").meet_or_slice is .Meet
+}
+
+test "SvgPreview root attribute inspection and intrinsic aspect ratio" {
+    let doc = "<?xml version=\"1.0\"?><!-- <svg width=\"999\"> --><svg width=\"150pt\" height=\"75pt\" viewBox=\"0 0 400 200\" preserveAspectRatio=\"xMidYMid meet\"><path stroke-width=\"2\" d=\"M0 0 L10 10\"/></svg>"
+    let p = SvgPreview.inspect(doc)
+    assert p.has_svg_root
+    assert p.width == .Some(SvgLength { value: 150.0, unit: .Pt })
+    assert p.height == .Some(SvgLength { value: 75.0, unit: .Pt })
+    assert p.view_box == .Some(SvgViewBox { min_x: 0.0, min_y: 0.0, width: 400.0, height: 200.0 })
+    let .Some(ar) = p.aspect_ratio() else { assert false; return }
+    assert approx_eq(ar, 2.0, 0.0001)
+
+    // Percentage dimensions fall back to viewBox for aspect ratio
+    let p_pct = SvgPreview.inspect("<svg width=\"100%\" height=\"100%\" viewBox=\"0 0 160 90\"></svg>")
+    let .Some(ar2) = p_pct.aspect_ratio() else { assert false; return }
+    assert approx_eq(ar2, 160.0 / 90.0, 0.0001)
+}
+
+test "SVG viewport fit, preserveAspectRatio alignment, zoom, and pan rect math" {
+    // 2:1 SVG inside 400x400 viewport -> xMidYMid meet fits at 400x200 centered vertically (y=100)
+    let p = SvgPreview.inspect("<svg viewBox=\"0 0 200 100\" preserveAspectRatio=\"xMidYMid meet\"></svg>")
+    let fit = p.fit_rect(400.0, 400.0)
+    assert approx_eq(fit.x, 0.0, 0.001)
+    assert approx_eq(fit.y, 100.0, 0.001)
+    assert approx_eq(fit.width, 400.0, 0.001)
+    assert approx_eq(fit.height, 200.0, 0.001)
+
+    // Zoom 2x centered on (200, 200) + pan (+15, -25)
+    p.zoom_by(2.0)
+    p.pan_by(15.0, -25.0)
+    let vr = p.view_rect(400.0, 400.0)
+    assert approx_eq(vr.width, 800.0, 0.001)
+    assert approx_eq(vr.height, 400.0, 0.001)
+    assert approx_eq(vr.x, -185.0, 0.001)
+    assert approx_eq(vr.y, -25.0, 0.001)
+
+    p.reset_view()
+    assert p.view_rect(400.0, 400.0) == fit
+
+    // xMaxYMax slice on 2:1 inside 400x400 -> scales by 4.0 -> 800x400, x = -400, y = 0
+    let p_slice = SvgPreview.inspect("<svg viewBox=\"0 0 200 100\" preserveAspectRatio=\"xMaxYMax slice\"></svg>")
+    let fs = p_slice.fit_rect(400.0, 400.0)
+    assert approx_eq(fs.x, -400.0, 0.001)
+    assert approx_eq(fs.y, 0.0, 0.001)
+    assert approx_eq(fs.width, 800.0, 0.001)
+    assert approx_eq(fs.height, 400.0, 0.001)
+
+    // preserveAspectRatio="none" stretches to exact viewport
+    let p_none = SvgPreview.inspect("<svg viewBox=\"0 0 200 100\" preserveAspectRatio=\"none\"></svg>")
+    let fn_rect = p_none.fit_rect(400.0, 400.0)
+    assert fn_rect == SvgRect { x: 0.0, y: 0.0, width: 400.0, height: 400.0 }
+}
+
+test "sanitize_svg strips scripts, foreignObject, on* events, and javascript URLs with stats" {
+    let dirty = "<svg viewBox=\"0 0 100 100\" onload=\"alert(1)\"><SCRIPT>evil()</SCRIPT><foreignObject width=\"50\" height=\"50\"><body onclick='x()'><foreignObject></foreignObject></body></foreignObject><a href=\"  j&#97;vascript:alert(2)\" xlink:href='javascript:void(0)'><path d=\"M0 0 H10\" stroke-linejoin=\"round\" ONCLICK=\"hack()\" onmouseover=evil()/></a><a href=\"https://example.com\"><circle cx=\"5\" cy=\"5\" r=\"2\"/></a></svg>"
+    let res = sanitize_svg(dirty)
+
+    assert !res.svg.contains("SCRIPT")
+    assert !res.svg.contains("evil()")
+    assert !res.svg.contains("foreignObject")
+    assert !res.svg.contains("onload")
+    assert !res.svg.contains("ONCLICK")
+    assert !res.svg.contains("onmouseover")
+    assert !res.svg.contains("javascript:")
+    assert !res.svg.contains("j&#97;vascript:")
+    // Legitimate SVG elements and attributes containing "on" are preserved
+    assert res.svg.contains("stroke-linejoin=\"round\"")
+    assert !res.svg.contains("https://example.com")
+    assert res.svg.contains("<path")
+    assert res.svg.contains("<circle")
+
+    assert res.stats.raw_bytes == dirty.len()
+    assert res.stats.sanitized_bytes == res.svg.len()
+    assert res.stats.sanitized_bytes < res.stats.raw_bytes
+    assert res.stats.stripped_scripts == 1u64
+    assert res.stats.stripped_foreign_objects == 1u64
+    assert res.stats.stripped_event_attrs == 3u64
+    assert res.stats.stripped_js_urls == 2u64
+    // Elements remaining: svg, a, path, a, circle = 5
+    assert res.stats.element_count == 5u64
+    assert res.stats.path_count == 1u64
+}
+
+test "SVG sanitizer handles empty and non-SVG input safely" {
+    let empty = SvgPreview.inspect("")
+    assert !empty.has_svg_root
+    assert empty.stats.element_count == 0u64
+    assert empty.aspect_ratio() is .None
+
+    let non_svg = SvgPreview.inspect("<div><script>x()</script><svg/></div>")
+    assert !non_svg.has_svg_root
+    assert !non_svg.sanitized.contains("script")
+    assert non_svg.sanitized.is_empty()
+    assert non_svg.stats.element_count == 0u64
+}
+
+test "lossless CSV retains optional quotes and mixed physical record separators" {
+    let raw = "\u{feff}\"id\",label\r\n2,\"caf?\"\r1,\u{feff}first\n\"3\",\"\""
+    let table = CsvTable.parse(raw)
+    assert table.to_csv() == raw
+    table.sort_by_column(0u64, .Asc)
+    assert table.to_csv() == "\u{feff}\"id\",label\r\n1,\u{feff}first\r2,\"caf?\"\n\"3\",\"\""
+    table.set_filter("caf?")
+    assert table.set_visible_cell(0u64, 1u64, "red, green")
+    assert table.to_csv() == "\u{feff}\"id\",label\r\n1,\u{feff}first\r2,\"red, green\"\n\"3\",\"\""
+}
+
+test "CSV preserves final empty records and reads incomplete quoted edits" {
+    let options = CsvParseOptions { has_header: false }
+    let table = CsvTable.parse_with("value", options)
+    assert table.set_cell(0u64, 0u64, "")
+    assert table.to_csv() == "\"\""
+    assert CsvTable.parse_with(table.to_csv(), options).row_count() == 1u64
+
+    assert table.set_cell(0u64, 0u64, "\u{feff}text")
+    assert CsvTable.parse_with(table.to_csv(), options).get_cell(0u64, 0u64) == .Some("\u{feff}text")
+
+    let partial = CsvTable.parse_with("\"ends with \"\"", options)
+    assert partial.get_cell(0u64, 0u64) == .Some("ends with \"")
+    assert partial.to_csv() == "\"ends with \"\"\""
+
+    let blank = CsvTable.parse_with("\n\n", options)
+    assert blank.row_count() == 2u64
+    assert blank.to_csv() == "\n\n"
+}
+
+test "preview keeps SVG shapes and local references while removing active markup" {
+    let raw = "<?xml version=\"1.0\"?><!DOCTYPE svg><svg width='100' height='50'><style>path { fill: red }</style><defs><path id='shape' d='M0 0 H10'/></defs><use href='#shape'/><image href='https://example.com/a.png'/><animate attributeName='x' to='30'/><rect style='fill:red' width='8'/></svg>"
+    let p = SvgPreview.inspect(raw)
+    assert p.has_svg_root
+    assert p.stats.path_count == 1u64
+    assert p.sanitized.contains("href='#shape'")
+    assert p.sanitized.contains("width='8'")
+    assert !p.sanitized.contains("example.com")
+    assert !p.sanitized.contains("DOCTYPE")
+    assert !p.sanitized.contains("<style")
+    assert !p.sanitized.contains("<animate")
+    assert !p.sanitized.contains("style=")
+}
+
+test "preview excludes qualified active elements and incomplete documents" {
+    let raw = "<svg xmlns:s='http://www.w3.org/2000/svg'><s:script>text</s:script><s:foreignObject><div>text</div></s:foreignObject><path d='M0 0 H10'/></svg>"
+    let p = SvgPreview.inspect(raw)
+    assert p.has_svg_root
+    assert p.stats.stripped_scripts == 1u64
+    assert p.stats.stripped_foreign_objects == 1u64
+    assert p.stats.path_count == 1u64
+    assert !p.sanitized.contains("s:script")
+    assert !p.sanitized.contains("s:foreignObject")
+    assert sanitize_svg_text("<svg><path d='M0 0 H10'/>").is_empty()
+    assert sanitize_svg_text("<svg><g></svg>").is_empty()
+}

@@ -1,0 +1,4 @@
+/// `aorta.smartnav`: Linked Tag Editing, Smart Expand/Shrink Selection, and Document/Terminal Link Detection.
+Package {
+    name: "aorta.smartnav"
+}

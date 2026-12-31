@@ -1,0 +1,215 @@
+namespace aorta.codelens
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn lens(line: u64, col: u64, title: str) -> CodeLensItem {
+    CodeLensItem { line, start_col: col, end_col: col, title: title.clone(), command_id: "run", resolved: true }
+}
+
+test "store and rows are storable and empty by default" {
+    needs_storable<CodeLensStore>()
+    needs_storable<LensRow>()
+    let s = CodeLensStore.new()
+    assert s.len() == 0u64 && s.item(0) is .None
+    assert s.layout(0, 100, 8.0, 14.0).is_empty()
+    assert s.pending_resolve_in_viewport(0, 100).is_empty()
+}
+
+test "lenses group by line and sort by range then provider order" {
+    let s = CodeLensStore.new()
+    assert s.accept(1, [lens(9, 2, "z"), lens(2, 6, "c"), lens(2, 1, "a"), lens(2, 1, "b")])
+    let rows = s.layout(0, 10, 8.0, 14.0)
+    assert rows.len() == 2u64
+    assert rows[0].line == 2u64 && rows[0].text == "a | b | c"
+    assert rows[1].line == 9u64 && rows[1].text == "z"
+    assert rows[0].spans[0].lens_index == 2u64 && rows[0].spans[2].lens_index == 1u64
+}
+
+test "edit protects shifted anchors against stale refresh and resolve" {
+    let s = CodeLensStore.new()
+    let sent = CodeLensItem { line: 2 }
+    assert s.accept(4, [sent.clone()])
+    s.apply_line_edit(2, 0, 1)
+    assert s.rev() == 5u64
+    assert !s.accept(4, [])
+    assert !s.accept_resolve(4, 0, sent, lens(2, 0, "run"))
+    assert s.item(0) is .Some(item) && item.line == 3u64
+    assert s.accept(5, []) && s.len() == 0u64
+}
+
+test "requests encode URI and unresolved range with opaque data" {
+    let body = code_lens_request(12, "file:///a\"b")
+    assert body == "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\\\"b\"}}}"
+    let raw = resolve_request(13, CodeLensItem { line: 1, start_col: 2, end_col: 4, data_json: "{\"key\":[true,1]}" })
+    assert raw == "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"codeLens/resolve\",\"params\":{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":4}},\"data\":{\"key\":[true,1]}}}"
+}
+
+test "JSON-RPC list and resolve carry command arguments and data" {
+    let obj = "{\"range\":{\"start\":{\"line\":7,\"character\":2},\"end\":{\"line\":7,\"character\":4}},\"command\":{\"title\":\"Run\",\"command\":\"tests.run\",\"arguments\":[1,{\"a\":false}]},\"data\":null}"
+    let items = parse_code_lens_response("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[${obj}]}") ?? []
+    assert items.len() == 1u64
+    assert items[0].resolved && items[0].title == "Run" && items[0].command_id == "tests.run"
+    assert items[0].args_json == "[1,{\"a\":false}]" && items[0].data_json == "null"
+    assert parse_resolve_response(obj) is .Some(item) && item == items[0]
+}
+
+test "sparse viewport lower bound includes both ends and finds gaps near the tail" {
+    let s = CodeLensStore.new()
+    let input: Vec<CodeLensItem> = []
+    for i in 0u64..4096u64 { input.push(lens(i * 10u64, 0, "x")) }
+    assert s.accept(1, input)
+    let rows = s.layout(40930, 40950, 7.0, 12.0)
+    assert rows.len() == 3u64 && rows[0].line == 40930u64 && rows[2].line == 40950u64
+    assert s.layout(40931, 40939, 7.0, 12.0).is_empty()
+    assert s.layout(40951, 50000, 7.0, 12.0).is_empty()
+    assert s.layout(10, 9, 7.0, 12.0).is_empty()
+    assert s.layout(0, 0, 7.0, 12.0).len() == 1u64
+}
+
+test "height is reserved once per anchored line including blank placeholders" {
+    let s = CodeLensStore.new()
+    assert s.accept(0, [CodeLensItem { line: 8 }, CodeLensItem { line: 8 }])
+    let rows = s.layout(8, 8, 6.0, 13.0)
+    assert rows.len() == 1u64 && rows[0].height == 13.0
+    assert rows[0].text.is_empty() && rows[0].spans.is_empty()
+    assert s.height_at(8, 13.0) == 13.0 && s.height_at(7, 13.0) == 0.0
+    assert s.height_at(9, 13.0) == 0.0 && s.height_at(8, -1.0) == 0.0
+    assert s.layout(8, 8, 0.0, 13.0).is_empty()
+}
+
+test "hit tests use half-open display widths and exclude separators" {
+    let s = CodeLensStore.new()
+    assert s.accept(1, [lens(2, 4, "Go"), lens(2, 1, "\u{754c}")])
+    let rows = s.layout(2, 2, 8.0, 13.0)
+    assert rows[0].spans[0].w == 16.0 && rows[0].spans[1].x == 40.0
+    assert rows[0].hit(-0.1) is .None
+    assert rows[0].hit(0.0) is .Some(a) && a == 1u64
+    assert rows[0].hit(15.9) is .Some(b) && b == 1u64
+    assert rows[0].hit(16.0) is .None && rows[0].hit(39.9) is .None
+    assert rows[0].hit(40.0) is .Some(c) && c == 0u64
+    assert rows[0].hit(56.0) is .None
+}
+
+test "labels stay single line and noncommands do not receive hits" {
+    let s = CodeLensStore.new()
+    assert s.accept(0, [CodeLensItem {}, CodeLensItem { title: "no\r\ncmd", resolved: true }, lens(0, 3, "A\tB")])
+    let rows = s.layout(0, 0, 1.0, 10.0)
+    assert rows[0].text == "no cmd | A B" && rows[0].spans.len() == 1u64
+    assert rows[0].hit(0.0) is .None && rows[0].spans[0].x == 9.0
+}
+
+test "insertions move the anchor at the splice and leave earlier lines unchanged" {
+    let s = CodeLensStore.new()
+    assert s.accept(5, [lens(1, 0, "a"), lens(2, 1, "b"), lens(8, 0, "c")])
+    s.apply_line_edit(2, 0, 3)
+    let rows = s.layout(0, 20, 1.0, 1.0)
+    assert rows[0].line == 1u64 && rows[1].line == 5u64 && rows[2].line == 11u64
+    assert s.item(1) is .Some(b) && b.start_col == 1u64 && b.title == "b"
+}
+
+test "deletion pins displaced lenses and merges them with the shifted next line" {
+    let s = CodeLensStore.new()
+    assert s.accept(1, [lens(5, 8, "c"), lens(6, 2, "b"), lens(7, 0, "a"), lens(10, 0, "d")])
+    s.apply_line_edit(5, 2, 0)
+    let rows = s.layout(0, 10, 1.0, 1.0)
+    assert rows.len() == 2u64 && s.len() == 4u64
+    assert rows[0].line == 5u64 && rows[0].text == "a | b | c"
+    assert rows[0].spans[0].lens_index == 2u64 && rows[1].line == 8u64
+}
+
+test "replacement clamps to the last inserted line and typing advances rev" {
+    let s = CodeLensStore.new()
+    assert s.accept(2, [lens(0, 0, "a"), lens(1, 0, "b"), lens(3, 0, "c"), lens(4, 0, "d")])
+    s.apply_line_edit(0, 4, 2)
+    s.apply_line_edit(1, 0, 0)
+    let rows = s.layout(0, 2, 6.0, 10.0)
+    assert s.rev() == 4u64 && rows.len() == 3u64
+    assert rows[0].text == "a" && rows[1].text == "b | c" && rows[2].text == "d"
+}
+
+test "pending indices follow visible line and column order after edits" {
+    let s = CodeLensStore.new()
+    assert s.accept(9, [CodeLensItem { line: 8 }, CodeLensItem { line: 1 }, lens(4, 0, "ready"),
+        CodeLensItem { line: 4, start_col: 2, end_col: 2 }, CodeLensItem { line: 4 }])
+    assert s.pending_resolve_in_viewport(4, 8) == [4u64, 3u64, 0u64]
+    assert s.pending_resolve_in_viewport(5, 7).is_empty()
+    assert s.pending_resolve_in_viewport(8, 4).is_empty()
+    s.apply_line_edit(2, 0, 2)
+    assert s.pending_resolve_in_viewport(4, 8) == [4u64, 3u64]
+}
+
+test "resolve fills an existing row and preserves opaque data without a new index" {
+    let s = CodeLensStore.new()
+    let sent = CodeLensItem { line: 2, data_json: "42" }
+    assert s.accept(7, [sent.clone()])
+    assert s.accept_resolve(7, 0, sent, lens(2, 0, "Run"))
+    assert !s.accept_resolve(7, 0, sent, lens(2, 0, "duplicate"))
+    assert s.pending_resolve_in_viewport(2, 2).is_empty()
+    assert s.item(0) is .Some(item) && item.data_json == "42" && item.title == "Run"
+    let rows = s.layout(2, 2, 7.0, 10.0)
+    assert rows[0].hit(0.0) is .Some(i) && i == 0u64
+}
+
+test "same revision refresh cannot resolve a reused index with old data" {
+    let s = CodeLensStore.new()
+    let sent = CodeLensItem { line: 2, data_json: "1" }
+    assert s.accept(8, [sent.clone()])
+    assert !s.accept_resolve(8, 0, sent, lens(3, 0, "wrong line"))
+    assert s.accept(8, [CodeLensItem { line: 2, data_json: "2" }])
+    assert !s.accept_resolve(8, 0, sent, lens(2, 0, "old"))
+    assert !s.accept_resolve(8, 1, sent, lens(2, 0, "missing"))
+    assert s.pending_resolve_in_viewport(2, 2) == [0u64]
+}
+
+test "null and empty results clear lenses while errors leave them intact" {
+    for text in ["null", "[]", "{\"result\":null}", "{\"result\":[]}"] {
+        assert parse_code_lens_response(text) is .Some(items) && items.is_empty()
+        assert parse_resolve_response(text) is .None
+    }
+    for bad in ["", " ", "{", "[,", "{\"result\":1}", "{\"error\":{\"code\":-32601},\"result\":[]}"] {
+        assert parse_code_lens_response(bad) is .None
+        assert parse_resolve_response(bad) is .None
+    }
+}
+
+test "mixed arrays skip invalid ranges and retain unresolved data" {
+    let ok = "{\"range\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":2}},\"data\":[\"x\",7]}"
+    let multi = "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":2,\"character\":1}}}"
+    let backwards = "{\"range\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":1}}}"
+    let items = parse_code_lens_response("[null,{},${multi},${ok},${backwards},false]") ?? []
+    assert items.len() == 1u64 && !items[0].resolved
+    assert items[0].data_json == "[\"x\",7]" && items[0].start_col == 2u64
+    assert parse_resolve_response(ok) is .None
+}
+
+test "LSP uinteger positions and command argument arrays are validated" {
+    for n in ["-1", "1.5", "2147483648", "\"0\"", "true"] {
+        let raw = "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":${n}}}}]"
+        assert parse_code_lens_response(raw) is .Some(items) && items.is_empty()
+    }
+    let bad = "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":0}},\"command\":{\"command\":\"go\",\"title\":\"Go\",\"arguments\":{}}}"
+    assert parse_resolve_response(bad) is .None
+}
+
+test "resolve reply round trips escaped command strings and nested arguments" {
+    let range = "{\"start\":{\"line\":2,\"character\":1},\"end\":{\"line\":2,\"character\":2}}"
+    let command = "{\"title\":\"a\\\"b\",\"command\":\"open\",\"arguments\":[null,[3]]}"
+    let raw = "{\"result\":{\"range\":${range},\"command\":${command},\"data\":false}}"
+    let item = parse_resolve_response(raw) ?? CodeLensItem {}
+    assert item.resolved && item.title == "a\"b"
+    assert resolve_request(9, item) == "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"codeLens/resolve\",\"params\":{\"range\":${range},\"data\":false,\"command\":${command}}}"
+}
+
+test "invalid opaque fragments cannot inject request fields" {
+    let item = CodeLensItem { data_json: "1},\"id\":42" }
+    assert resolve_request(4, item) == resolve_request(4, CodeLensItem {})
+}
+
+test "range end breaks ties at the same start column" {
+    let s = CodeLensStore.new()
+    let wide = lens(2, 0, "wide")
+    wide.end_col = 9
+    assert s.accept(1, [wide, lens(2, 0, "point")])
+    let rows = s.layout(2, 2, 1.0, 1.0)
+    assert rows[0].text == "point | wide"
+}

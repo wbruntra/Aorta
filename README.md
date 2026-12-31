@@ -17,13 +17,14 @@
 
 ![Aorta editing Blood source on Windows with Explorer, breadcrumbs and minimap](docs/screenshots/aorta-editor-hero.png)
 
-| Metric (Windows x64, median) | Aorta | VS Code | RS Code |
-| --- | ---: | ---: | ---: |
-| **Binary / install size** | **13.4 MiB** exe (5.5 MiB ZIP) | 970.9 MiB | 530.1 MiB |
-| **Cold launch (CPU-quiet)** | **328 ms** | 4,704 ms | 1,880 ms |
-| **Idle RAM (working set / private)** | **113 / 153 MiB** | 1,578 / 1,300 MiB | 280 / 443 MiB |
+| Metric (Apple M5, 5-run median, 513 MB `vscode` repo) | **Aorta `0.1.7`** | Aorta `0.1.0` | RS Code `1.151` | VSCodium `1.143` | VS Code `1.151` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **App bundle size (arm64)** | **15 MiB** (13.4 MiB bin) | 14 MiB | 388 MiB | 583 MiB | 940 MiB |
+| **Window visible** | **200 ms** | 180 ms | 390 ms | 330 ms | 260 ms |
+| **Ready (CPU quiet) / CPU used** | **1.85 s / 0.41 s** | 1.87 s / 0.44 s | 2.00 s / 1.38 s | 6.81 s / 4.18 s | 11.29 s / 5.79 s |
+| **Peak / idle RAM (`phys_footprint`)** | **133 / 57 MiB** | 165 / 82 MiB | 269 / 184 MiB | 852 / 411 MiB | 1,253 / 700 MiB |
 
-<sub>Measured on Windows x64 (`0.1.2-byte` preview build vs VS Code 1.151.1 vs RS Code 1.151.0.5, 3-run median; fresh profiles with the OS file cache retained). Methodology, caveats and Apple-silicon macOS numbers in [Benchmarks](#benchmarks) ([Windows](bench/RESULTS.md) · [macOS](bench/RESULTS-MAC.md)).</sub>
+<sub>Measured on Apple M5 with RSCode's own `port/tools/perf/bench` (`RUNS=5`, `IDLE_FROM=60`, `IDLE_SECONDS=30`, opening the 513 MB `microsoft/vscode` 1.151.0 checkout). On Windows x64 (`v0.1.7`), Aorta ships as a **14.88 MiB** native exe (**6.07 MiB** portable ZIP; **328 ms** cold launch, **113 / 153 MiB** idle RAM vs VS Code's 4,704 ms / 1,578 MiB). Full methodology & raw samples in [Benchmarks](#benchmarks) ([macOS](bench/RESULTS-MAC.md) · [Windows](bench/RESULTS.md)).</sub>
 
 ---
 
@@ -31,9 +32,9 @@
 
 [See the native Mac diff view](docs/screenshots/aorta-diff-mac.png) · [Try the browser sample](https://aarush.tech/Aorta/#playground)
 
-**Windows 10+ · x64** — **[Installer (6.16 MiB, recommended)](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/Aorta-Setup-0.1.3.5-x64.exe)** · [Portable ZIP (5.64 MiB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/Aorta-0.1.3.5-windows-x64.zip) · [Release notes & checksums](https://github.com/aarushvan/Aorta/releases/tag/v0.1.3.5)
+**Windows 10+ · x64** — **[Installer (6.46 MiB, recommended)](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/Aorta-Setup-0.1.7-x64.exe)** · [Portable ZIP (6.07 MiB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/Aorta-0.1.7-windows-x64.zip) · [Release notes & checksums](https://github.com/aarushvan/Aorta/releases/tag/v0.1.7)
 
-If you trust the verified download and SmartScreen warns, click **More info → Run anyway**. The Windows preview is **unsigned**, so SmartScreen may warn; compare its SHA-256 with [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/SHA256SUMS.txt) ([verification details](SECURITY.md)). The installer is per-user and needs no administrator prompt. For the portable ZIP, unzip and run `Aorta\Aorta.cmd` (it keeps data in `data\` beside the app). Windows 10+ x64 only; Windows on ARM64 is not supported.
+If you trust the verified download and SmartScreen warns, click **More info → Run anyway**. The Windows preview is **unsigned**, so SmartScreen may warn; compare its SHA-256 with [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/SHA256SUMS.txt) ([verification details](SECURITY.md)). The installer is per-user and needs no administrator prompt. For the portable ZIP, unzip and run `Aorta\Aorta.cmd` (it keeps data in `data\` beside the app). Windows 10+ x64 only; Windows on ARM64 is not supported.
 
 PowerShell one-liner (downloads the installer, verifies its SHA-256, then runs it):
 
@@ -50,13 +51,13 @@ scoop install aorta/aorta
 
 The [PowerShell installer](install.ps1) supports `-Uninstall` and `-Force`. For portable installs, include `-Portable` when updating or removing Aorta.
 
-**macOS 15+ · Apple silicon** — **[DMG download (6.87 MiB, unsigned preview)](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/Aorta-0.1.3.5-macos-arm64-unsigned.dmg)**
+**macOS 15+ · Apple silicon** — **[DMG download (7.3 MiB, unsigned preview)](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/Aorta-0.1.7-macos-arm64-unsigned.dmg)**
 
 1. Open the DMG, drag **Aorta.app** to **Applications**, then eject the disk image.
 2. Try opening Aorta. On macOS 15 Sequoia and later, Control-click → **Open** no longer reliably bypasses Gatekeeper: go to **System Settings → Privacy & Security** and click **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/Aorta.app`.
 3. Open Aorta from Applications, then choose **File → Open Folder**. To open the current folder from Terminal, run `/Applications/Aorta.app/Contents/MacOS/aorta .`.
 
-> **Unsigned preview:** the 0.1.3.5 Mac DMG is **ad-hoc signed, not notarized**, and labeled `-unsigned`. Gatekeeper will warn on first launch; Developer ID signing and notarization are still pending. Verify it with `shasum -a 256 Aorta-0.1.3.5-macos-arm64-unsigned.dmg` against [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/SHA256SUMS.txt) ([verification details](SECURITY.md)).
+> **Unsigned preview:** the 0.1.7 Mac DMG is **ad-hoc signed, not notarized**, and labeled `-unsigned`. Gatekeeper will warn on first launch; Developer ID signing and notarization are still pending. Verify it with `shasum -a 256 Aorta-0.1.7-macos-arm64-unsigned.dmg` against [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/SHA256SUMS.txt) ([verification details](SECURITY.md)).
 
 To install with Homebrew, review the [cask](https://github.com/aarushvan/homebrew-tap/blob/main/Casks/aorta.rb) first. If Homebrew asks for explicit trust, run `brew trust --cask aarushvan/tap/aorta` after tapping.
 
@@ -72,13 +73,13 @@ Apple silicon only (no Intel or Universal build), macOS 15+ only. To update, qui
 <details>
 <summary><b>Fallback: build from source</b></summary>
 
-[Download the source ZIP](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/Aorta-0.1.3.5-source.zip), extract it, install Xcode Command Line Tools 16.3 or newer (`xcode-select --install`), then run `bash mac/setup.sh` in the extracted folder. [Setup](mac/setup.sh) finds Blood 0.0.23 or downloads and verifies a temporary compiler (130 MB), builds Aorta locally, checks the ad-hoc signature and installs **Aorta.app** in Applications or your user Applications folder.
+[Download the source ZIP](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/Aorta-0.1.7-source.zip), extract it, install Xcode Command Line Tools 16.3 or newer (`xcode-select --install`), then run `bash mac/setup.sh` in the extracted folder. [Setup](mac/setup.sh) finds Blood 0.0.23 or downloads and verifies a temporary compiler (130 MB), builds Aorta locally, checks the ad-hoc signature and installs **Aorta.app** in Applications or your user Applications folder.
 
 </details>
 
-**Linux · x86_64 (preview)** — **[AppImage (6.85 MiB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/Aorta-0.1.3.5-x86_64.AppImage)** · [Debian/Ubuntu `.deb` (4.87 MiB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/aorta_0.1.3.5_amd64.deb) · [Portable `.tar.gz` (6.12 MiB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/Aorta-0.1.3.5-linux-x86_64.tar.gz)
+**Linux · x86_64 (preview)** — **[AppImage](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/Aorta-0.1.7-x86_64.AppImage)** · [Debian/Ubuntu `.deb`](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/aorta_0.1.7_amd64.deb) · [Portable `.tar.gz`](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/Aorta-0.1.7-linux-x86_64.tar.gz)
 
-Built and smoke-tested on Ubuntu 24.04 (Wayland/X11 + Vulkan). Verify against [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/SHA256SUMS.txt). Preview caveats: window minimize/toggle-maximize currently use stubs and Trash uses `$HOME/.Trash` — see [`docs/LINUX-READINESS.md`](docs/LINUX-READINESS.md). [Browse all releases](https://github.com/aarushvan/Aorta/releases) · [Release verification](SECURITY.md) · [Windows packaging](windows/README.md) · [Mac packaging](mac/PACKAGING.md)
+Built and smoke-tested on Ubuntu 24.04 (Wayland/X11 + Vulkan). Verify against [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/SHA256SUMS.txt). Preview caveats: window minimize/toggle-maximize currently use stubs and Trash uses `$HOME/.Trash` — see [`docs/LINUX-READINESS.md`](docs/LINUX-READINESS.md). [Browse all releases](https://github.com/aarushvan/Aorta/releases) · [Release verification](SECURITY.md) · [Windows packaging](windows/README.md) · [Mac packaging](mac/PACKAGING.md)
 
 
 ---
@@ -145,10 +146,12 @@ The ledger measures **mapped code coverage**, not feature-for-feature identity w
 
 ## Benchmarks
 
-On Windows, Aorta `0.1.2-byte` (an internal preview build) reached CPU quiet in **328 ms** on empty cold launch and **113 / 153 MiB** idle RAM (median of 3 runs, OS file cache retained). Note: `file-open-20mb` title+responsive stayed fast (**412 ms**), while background CPU settle rose to **9.3 s** — tracked for follow-up. On Apple silicon, the preview `--release` build measured **15.39 MiB** (16,139,181 bytes). The separate macOS GUI benchmark measured a median of **180 ms** to a visible Aorta window and **1.87 s** to CPU quiet. See the raw data and methodology.
+![Aorta v0.1.7 Apple M5 benchmarks vs Aorta v0.1.0, RSCode, VSCodium and VS Code](bench/aorta-v0.1.7-mac-chart.png)
 
+On Apple M5 (`v0.1.7`, 5-run median opening the 513 MB `microsoft/vscode` 1.151.0 checkout with RSCode's `port/tools/perf/bench`), Aorta opens a visible window in **200 ms**, reaches CPU quiet in **1.85 s** using **0.41 s CPU**, peaks at **133 MiB** `phys_footprint`, and settles to **57 MiB** idle RAM at 90 s (**-30%** vs Aorta `0.1.0`'s 82 MiB, **3.2x** less than RSCode's 184 MiB, **7.2x** less than VSCodium's 411 MiB, and **12.3x** less than VS Code's 700 MiB) inside a **15 MiB** `.app` bundle (`13.42 MiB` arm64 binary). On Windows x64, Aorta `v0.1.7` builds to a **14.88 MiB** native exe (**6.07 MiB** portable ZIP), and the Windows x64 benchmark reached CPU quiet in **328 ms** on empty cold launch with **113 / 153 MiB** idle RAM (vs VS Code's 4,704 ms / 1,578 MiB).
+
+- **[`bench/RESULTS-MAC.md`](bench/RESULTS-MAC.md)** — Apple M5 (`port/tools/perf/bench`): Aorta `0.1.7` vs **Aorta `0.1.0`** vs **RS Code** vs **VSCodium** vs **VS Code** ([raw TSV](bench/mac-rscode-bench.tsv))
 - **[`bench/RESULTS.md`](bench/RESULTS.md)** — Windows x64 (`bench/bench.ps1`): Aorta vs **VS Code** vs **RS Code**
-- **[`bench/RESULTS-MAC.md`](bench/RESULTS-MAC.md)** — Apple-silicon macOS using RS Code's `port/tools/perf/bench` ([raw TSV](bench/mac-rscode-bench.tsv))
 
 ---
 

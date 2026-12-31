@@ -33,13 +33,13 @@ pub fn App.workspace_trusted(s: App) -> bool { s.trust.is_trusted() }
 /// upstream defaults; other themes map their palette onto the trust surfaces and controls.
 pub fn trust_look(pal: aorta.themes.Palette) -> aorta.trust.TrustLook {
     if pal.name == "Dark 2026" { return aorta.trust.TrustLook {} }
-    let ink_on_accent = if pal.dark { ui.Color.from_rgb(0xFFFFFF, 1.0) } else { ui.Color.from_rgb(0xFFFFFF, 1.0) }
+    let ink_on_accent = ui.Color.from_rgb(0xFFFFFF, 1.0)
     aorta.trust.TrustLook {
         background: col(pal.bg)
         foreground: col(pal.text)
         description: col(pal.muted)
         button: col(pal.accent)
-        button_hover: col(pal.accent)
+        button_hover: col(pal.accent).with_alpha(0.88)
         button_foreground: ink_on_accent
         plain_button: col(pal.raised)
         focus_border: col(pal.accent).with_alpha(0.70)
@@ -67,6 +67,28 @@ pub fn App.trust_badge(s: App) -> aorta.trust.TrustBadge {
 /// The parent-folder summary offered by the startup prompt, when there is a parent to trust.
 pub fn App.trust_parent_summary(s: App) -> Option<aorta.trust.ParentFolderTrustSummary> {
     aorta.trust.parent_folder_trust_summary(s.trust)
+}
+
+/// Ordered button descriptors (mnemonic-free labels and emphasis) for the open trust dialog.
+pub fn App.trust_dialog_actions(s: App) -> Vec<aorta.trust.TrustActionDescriptor> {
+    match s.trust_dialog {
+        .Some(dialog) => aorta.trust.trust_dialog_actions(dialog)
+        .None => []
+    }
+}
+
+/// Emphasis for the active Workspace Trust page's action button.
+pub fn App.trust_page_action_emphasis(s: App) -> aorta.trust.TrustActionEmphasis {
+    match s.trust_page {
+        .Some(page) => aorta.trust.page_action_emphasis(page.action)
+        .None => .Secondary
+    }
+}
+
+/// Concise Restricted Mode explanation bullets for the current window, folding in the live count
+/// of enabled extensions that require code execution.
+pub fn App.trust_restricted_bullets(s: App) -> Vec<aorta.trust.RestrictedFeatureBullet> {
+    aorta.trust.restricted_feature_bullets(s.trust, 0u64, s.trust_limited_extensions())
 }
 
 /// Enabled extensions that need code to run and do not support untrusted workspaces.
@@ -489,4 +511,108 @@ pub fn App.draw_trust_page(s: App, mut v: ui.View<Msg>) {
 pub fn App.draw_trust_dialog(s: App, mut v: ui.View<Msg>) {
     let dialog = match s.trust_dialog { .Some(d) => d, .None => return }
     aorta.trust.trust_dialog_view(mut v, "trust-dialog", dialog, s.trust_checkbox, s.w, s.h, trust_look(s.pal), |act| .TrustDialog { act })
+}
+
+test "trust_look keeps Dark 2026 defaults and maps dark and light palettes with hover feedback" {
+    let d = trust_look(aorta.themes.dark_2026())
+    assert d == aorta.trust.TrustLook {}
+    let light = trust_look(aorta.themes.light_2026())
+    assert light.background == col(aorta.themes.light_2026().bg)
+    assert light.button == col(aorta.themes.light_2026().accent)
+    assert light.button_hover != light.button
+    assert light.cross == col(aorta.themes.light_2026().error)
+    let dark_mod = trust_look(aorta.themes.dark_modern())
+    assert dark_mod.button == col(aorta.themes.dark_modern().accent)
+    assert dark_mod.button_hover != dark_mod.button
+    assert dark_mod.check != light.check
+}
+
+test "trust presentation helpers expose badge, emphasis, parent summary and restricted bullets" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let empty = App {}
+        let eb = empty.trust_badge()
+        assert eb.kind is .Trusted && eb.label == "Trusted" && !eb.prominent
+        assert empty.trust_parent_summary().is_none()
+        assert empty.trust_dialog_actions().is_empty()
+        assert empty.trust_page_action_emphasis() is .Secondary
+        let empty_bullets = empty.trust_restricted_bullets()
+        assert empty_bullets.len() == 3u64
+        for b in empty_bullets { assert b.title != "Workspace settings" }
+
+        let dir = std.r#test.TempDir.with_prefix("aorta-app-trust-polish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let work = std.path.join(dir.path(), "sample-repo")
+        std.sys.Fs.make_dir_all(work.clone())?
+        std.sys.write_text(std.path.join(work.clone(), "a.txt"), "hi\n")?
+
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.open_folder(work)
+        let rb = s.trust_badge()
+        assert rb.kind is .Restricted && rb.label == "Restricted Mode" && rb.prominent
+
+        let .Some(summary) = s.trust_parent_summary() else { assert false; return }
+        assert !summary.parent_name.is_empty() && summary.folder_name == "sample-repo"
+        assert summary.summary.contains("sample-repo")
+
+        // Startup prompt checkbox matches parent summary and exposes primary/secondary emphasis.
+        s.trust_open_startup_prompt()
+        assert s.trust_dialog is .Some(d) && d.checkbox == .Some(summary.checkbox_label.clone())
+        let startup_acts = s.trust_dialog_actions()
+        assert startup_acts.len() == 2u64
+        assert startup_acts[0].emphasis is .Primary && !startup_acts[0].label.contains("&&")
+        assert startup_acts[1].emphasis is .Secondary && !startup_acts[1].label.contains("&&")
+        s.trust_cancel_dialog()
+
+        // Request dialog emphasis distinguishes primary trust action from Manage and Cancel.
+        assert s.trust_ask(.Debug, .None)
+        let req_acts = s.trust_dialog_actions()
+        assert req_acts.len() == 3u64
+        assert req_acts[0].emphasis is .Primary
+        assert req_acts[1].emphasis is .Secondary && req_acts[2].emphasis is .Secondary
+
+        // Page action emphasis flips from Primary (Trust) to Secondary (Don't Trust).
+        s.open_trust_page()
+        assert s.trust_page_action_emphasis() is .Primary
+
+        // Restricted bullets include Workspace settings and count only enabled unsupported extensions.
+        s.extview.entries.push(aorta.extview.Entry {
+            id: "acme.code", folder: "acme.code", name: "code", display_name: "Code"
+            version: "1.0.0", publisher: "acme", description: "Needs code"
+            enabled: true, support: .NotSupported, support_note: "", icon_letter: "C"
+        })
+        s.extview.entries.push(aorta.extview.Entry {
+            id: "acme.off", folder: "acme.off", name: "off", display_name: "Off"
+            version: "1.0.0", publisher: "acme", description: "Disabled code"
+            enabled: false, support: .NotSupported, support_note: "", icon_letter: "O"
+        })
+        s.extview.entries.push(aorta.extview.Entry {
+            id: "acme.theme", folder: "acme.theme", name: "theme", display_name: "Theme"
+            version: "1.0.0", publisher: "acme", description: "Data only"
+            enabled: true, support: .Works, support_note: "", icon_letter: "T"
+        })
+        let bullets = s.trust_restricted_bullets()
+        assert bullets.len() == 4u64
+        assert bullets[2].title == "Workspace settings"
+        assert bullets[3].title == "Extensions" && bullets[3].detail == "1 extension is disabled or limited."
+
+        // Headless draw succeeds for both the trust page and modal dialog.
+        s.w = 1200.0
+        s.h = 800.0
+        let vp = ui.View.empty<Msg>(s.w, s.h)
+        vp.begin()
+        s.draw_trust_page(mut vp)
+        vp.finish_build()
+        assert vp.node_count() > 0u64
+
+        let vd = ui.View.empty<Msg>(s.w, s.h)
+        vd.begin()
+        s.draw_trust_dialog(mut vd)
+        vd.finish_build()
+        assert vd.node_count() > 0u64
+
+        s.trust_page_act(.Trust, mut cmds)
+        assert s.trust_badge().kind is .Trusted
+        assert s.trust_page_action_emphasis() is .Secondary
+    }
 }

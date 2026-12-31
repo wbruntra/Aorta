@@ -1,0 +1,2 @@
+/// Native Jupyter notebook model and output presentation helpers.
+Package { name: "aorta.notebook" }

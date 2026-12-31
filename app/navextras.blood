@@ -4,6 +4,9 @@ namespace aorta.app
 /// Maximum pinned sticky-scroll rows shown above the viewport (further clamped to visible rows).
 pub const STICKY_MAX_LINES: u64 = 5
 
+/// Skip building sticky scope indices above this line count so very large files never stall.
+pub const STICKY_MAX_FILE_LINES: u64 = 50_000u64
+
 /// Character budget for the breadcrumb path before leading segments collapse into `…`.
 pub const CRUMB_MAX_CHARS: u64 = 64
 
@@ -110,47 +113,71 @@ pub fn App.toggle_sticky(mut s: App) {
     s.say(if s.sticky_on { "Sticky scroll on" } else { "Sticky scroll off" }, false)
 }
 
-/// Rebuild the cached sticky scope list when the active buffer or its revision changes.
+/// Compute the 0-based top row from a buffer's scroll offset without risking negative/zero math.
+priv fn sticky_top_row(b: Buffer, row_h: f32) -> u64 {
+    if b.top > 0.0 && row_h > 0.0 { (b.top / row_h).to_u64() } else { 0u64 }
+}
+
+/// Cap a sticky scope list to `min(limit, STICKY_MAX_LINES)` outermost scopes.
+priv fn sticky_cap(move scopes: Vec<aorta.sticky.Scope>, limit: u64) -> Vec<aorta.sticky.Scope> {
+    let max = if limit < STICKY_MAX_LINES { limit } else { STICKY_MAX_LINES }
+    if scopes.len() > max { scopes.truncate(max) }
+    scopes
+}
+
+/// Only collect row text on a cache miss. Reset the index for oversized documents so
+/// neither scrolling nor painting retains scopes from the previous buffer.
+priv fn rebuild_sticky_index(mut idx: aorta.sticky.StickyIndex, b: Buffer) {
+    if b.rows() > STICKY_MAX_FILE_LINES {
+        idx = aorta.sticky.StickyIndex.new()
+        return
+    }
+    let rows: Vec<str> = Vec.with_capacity(b.rows())
+    for r in 0..b.rows() {
+        let (lo, hi) = b.row_span(r)
+        rows.push(b.slice(lo, hi))
+    }
+    idx.rebuild(rows)
+    idx.revision = b.rev()
+}
+
+pub fn sticky_index_for_buffer(b: Buffer) -> aorta.sticky.StickyIndex {
+    let idx = aorta.sticky.StickyIndex.new()
+    rebuild_sticky_index(mut idx, b)
+    idx
+}
+
+/// Query a cached `StickyIndex` in O(log n + depth), capped at `min(height, STICKY_MAX_LINES)`.
+pub fn sticky_for_index(idx: aorta.sticky.StickyIndex, top: u64, height: u64) -> Vec<aorta.sticky.Scope> {
+    let found = idx.compute(top, height)
+    sticky_cap(move found, height)
+}
+
+/// Cache by document identity as well as revision: two open buffers can have the same revision.
 pub fn App.sync_sticky(mut s: App) {
     if !s.sticky_on || !s.has_file() { return }
     let b = s.bufs[s.active]
     let rev = b.rev()
-    let rebuilt = !(s.sticky_ready && s.sticky_buf == b.id && s.sticky_rev == rev)
-    if rebuilt {
-        let rows: Vec<str> = []
-        for r in 0..b.rows() {
-            let (lo, hi) = b.row_span(r)
-            rows.push(b.slice(lo, hi))
-        }
-        s.sticky_scopes = aorta.sticky.scopes(rows)
-        s.sticky_buf = b.id
-        s.sticky_rev = rev
+    let top = sticky_top_row(b, s.row_h())
+    if !s.sticky_ready || s.sticky_index_buf != b.id || s.sticky_index_rev != rev {
+        rebuild_sticky_index(mut s.sticky_index, b)
+        s.sticky_index_buf = b.id
+        s.sticky_index_rev = rev
         s.sticky_ready = true
-        s.sticky_view_valid = false
+    } else if s.sticky_view_valid && s.sticky_view_top == top {
+        return
     }
-    let top = if b.top > 0.0 { (b.top / s.row_h()).to_u64() } else { 0 }
-    if !s.sticky_view_valid || s.sticky_view_top != top {
-        s.sticky_view.clear()
-        for sc in s.sticky_scopes {
-            if sc.header >= top { break }
-            if top <= sc.end {
-                if s.sticky_view.len() >= STICKY_MAX_LINES { break }
-                s.sticky_view.push(sc)
-            }
-        }
-        s.sticky_view_top = top
-        s.sticky_view_valid = true
-    }
+    s.sticky_view = sticky_for_index(s.sticky_index, top, STICKY_MAX_LINES)
+    s.sticky_view_top = top
+    s.sticky_view_valid = true
 }
 
 /// Pure sticky scope computation for tests and callers with only text.
 pub fn sticky_for_text(text: str, top: u64, height: u64) -> Vec<aorta.sticky.Scope> {
-    let scopes = aorta.sticky.compute_text(text, top, height)
-    let out: Vec<aorta.sticky.Scope> = []
-    let limit = if height < STICKY_MAX_LINES { height } else { STICKY_MAX_LINES }
-    let n = if scopes.len() < limit { scopes.len() } else { limit }
-    for i in 0..n { out.push(scopes[i]) }
-    out
+    let lines = std.text.lines(text)
+    let idx = aorta.sticky.StickyIndex.new()
+    idx.rebuild(lines)
+    sticky_for_index(idx, top, height)
 }
 
 /// Draw the pinned scope headers over the top of the code viewport.
@@ -176,24 +203,17 @@ priv fn draw_sticky_rows(s: App, b: Buffer, mut v: ui.View<Msg>, scopes: [aorta.
 
 pub fn draw_nav_sticky(s: App, b: Buffer, mut v: ui.View<Msg>, gut: f32, width: f32, height: f32, cell: f32, mono: ui.Font) {
     let row_h = s.row_h()
-    let top = (b.top / row_h).to_u64()
-    let visible = (height / row_h).to_u64()
-    if visible == 0 || top >= b.rows() { return }
+    let top = sticky_top_row(b, row_h)
+    let visible = if row_h > 0.0 { (height / row_h).to_u64() } else { 0u64 }
+    if visible == 0 || top >= b.rows() || b.rows() > STICKY_MAX_FILE_LINES { return }
     let limit = if visible < STICKY_MAX_LINES { visible } else { STICKY_MAX_LINES }
     if limit == 0 { return }
-    if s.sticky_ready && s.sticky_buf == b.id && s.sticky_rev == b.rev() && s.sticky_view_valid && s.sticky_view_top == top {
-        if !s.sticky_view.is_empty() {
-            draw_sticky_rows(s, b, mut v, s.sticky_view, limit, gut, width, cell, mono, row_h)
-        }
-        return
-    }
-    let rows: Vec<str> = []
-    for r in 0..b.rows() {
-        let (lo, hi) = b.row_span(r)
-        rows.push(b.slice(lo, hi))
-    }
-    let scopes = aorta.sticky.compute(rows, top, visible)
-    if !scopes.is_empty() {
+    // Only settle builds the active document's index. Never scan a pane during paint.
+    if !s.sticky_ready || s.sticky_index_buf != b.id || s.sticky_index_rev != b.rev() { return }
+    if s.sticky_view_valid && s.sticky_view_top == top {
+        draw_sticky_rows(s, b, mut v, s.sticky_view, limit, gut, width, cell, mono, row_h)
+    } else {
+        let scopes = sticky_for_index(s.sticky_index, top, limit)
         draw_sticky_rows(s, b, mut v, scopes, limit, gut, width, cell, mono, row_h)
     }
 }
@@ -336,14 +356,14 @@ test "sticky scope cache refreshes when the active text revision changes" {
     s.new_file()
     s.bufs[0].insert("fn outer() {\n    if x {\n        y\n    }\n}\n")
     s.toggle_sticky()
-    assert s.sticky_ready && s.sticky_scopes.len() >= 2
-    assert s.sticky_buf == s.bufs[0].id && s.sticky_rev == s.bufs[0].rev()
+    assert s.sticky_ready && s.sticky_index.scope_count() >= 2
+    assert s.sticky_index_buf == s.bufs[0].id && s.sticky_index_rev == s.bufs[0].rev()
     let rev = s.bufs[0].rev()
     s.sync_sticky()
-    assert s.sticky_rev == rev
+    assert s.sticky_index_rev == rev
     s.bufs[0].insert("// edit\n")
     s.sync_sticky()
-    assert s.sticky_rev == s.bufs[0].rev() && s.sticky_rev != rev
+    assert s.sticky_index_rev == s.bufs[0].rev() && s.sticky_index_rev != rev
     let top2 = s.row_h() * 2.0
     s.bufs[0].top = top2
     s.sync_sticky()
@@ -403,4 +423,106 @@ test "breadcrumbs keep UTF-8 intact and collapse long paths from the left" {
     assert !shown.contains("alpha")
     let short = relative_crumb(root, "/another/file.blood", "file.blood")
     assert short == "file.blood"
+}
+
+test "sticky index reuses one build across scroll frames and matches uncached scope lookup" {
+    let lines: Vec<str> = ["fn outer() {"]
+    for i in 0..40u64 {
+        lines.push("    if cond {")
+        lines.push("        work()")
+        lines.push("    }")
+    }
+    lines.push("}")
+    let idx = aorta.sticky.StickyIndex.new()
+    assert idx.ensure(lines, 1u64)
+    assert idx.builds == 1u64
+    for top in 0..lines.len() {
+        let fast = sticky_for_index(idx, top, 20u64)
+        let cached = sticky_cap(aorta.sticky.compute(lines, top, 20u64), 20u64)
+        assert fast.len() == cached.len() && fast.len() <= STICKY_MAX_LINES
+        for k in 0..fast.len() {
+            assert fast[k].header == cached[k].header && fast[k].end == cached[k].end
+        }
+        assert !idx.ensure(lines, 1u64)
+    }
+    assert idx.builds == 1u64
+    // Revision change triggers exactly one rebuild.
+    assert idx.ensure(lines, 2u64)
+    assert idx.builds == 2u64
+}
+
+test "sticky buffer index and draw fallback match without changing revision" {
+    let s = App {}
+    s.new_file()
+    s.bufs[0].insert("fn a() {\n  fn b() {\n    fn c() {\n      fn d() {\n        fn e() {\n          fn f() {\n            let x = 1\n          }\n        }\n      }\n    }\n  }\n}\n")
+    let idx = sticky_index_for_buffer(s.bufs[0])
+    assert idx.builds == 1u64
+    let at6 = sticky_for_index(idx, 6u64, 20u64)
+    assert at6.len() == STICKY_MAX_LINES
+    for i in 0..STICKY_MAX_LINES { assert at6[i].header == i }
+    s.toggle_sticky()
+    let rev = s.bufs[0].rev()
+    s.bufs[0].top = s.row_h() * 6.0
+    s.sync_sticky()
+    assert s.sticky_index_rev == rev && s.sticky_view_valid && s.sticky_view_top == 6u64
+    assert s.sticky_view.len() == STICKY_MAX_LINES
+    for i in 0..STICKY_MAX_LINES { assert s.sticky_view[i].header == i }
+    // Negative scroll offsets clamp safely to top row 0.
+    s.bufs[0].top = -10.0
+    s.sync_sticky()
+    assert s.sticky_view_top == 0u64 && s.sticky_view.is_empty()
+}
+
+test "sticky index persists across scroll frames, tracks buffer id and rev, and skips large files" {
+    let s = App {}
+    s.new_file()
+    let body = "fn outer() {\n    if x {\n        let a = 1\n    }\n    if y {\n        let b = 2\n    }\n}\n"
+    s.bufs[0].insert(body)
+    s.toggle_sticky()
+    let id0 = s.bufs[0].id
+    let rev0 = s.bufs[0].rev()
+    assert s.sticky_index.builds == 1u64
+    assert s.sticky_index_buf == id0 && s.sticky_index_rev == rev0
+
+    // Scrolling through every row reuses the persisted StickyIndex without rebuilding.
+    for row in 0..s.bufs[0].rows() {
+        s.bufs[0].top = row.to_f32() * s.row_h()
+        s.sync_sticky()
+        assert s.sticky_index.builds == 1u64
+        let expected = sticky_for_index(s.sticky_index, row, STICKY_MAX_LINES)
+        assert s.sticky_view.len() == expected.len()
+        for k in 0..expected.len() {
+            assert s.sticky_view[k].header == expected[k].header && s.sticky_view[k].end == expected[k].end
+        }
+    }
+
+    // Editing the buffer triggers exactly one rebuild.
+    s.bufs[0].insert("// change\n")
+    s.sync_sticky()
+    assert s.sticky_index.builds == 2u64
+    assert s.sticky_index_rev == s.bufs[0].rev()
+
+    // Switching to another buffer with scopes triggers one rebuild keyed to the new id.
+    s.new_file()
+    let builds = s.sticky_index.builds
+    s.bufs[s.active].insert("fn other() {\n  work()\n}\n")
+    let id1 = s.bufs[s.active].id
+    s.sync_sticky()
+    assert id1 != id0
+    assert s.sticky_index_buf == id1 && s.sticky_index.builds == builds + 1u64
+
+    // Large files above STICKY_MAX_FILE_LINES skip building entirely.
+    let big = "\n".repeat(STICKY_MAX_FILE_LINES + 5u64)
+    let large_id = s.next_id
+    s.next_id += 1u64
+    s.bufs.push(Buffer.new(large_id, .None, "big.txt", big))
+    s.active = s.bufs.len() - 1u64
+    assert s.bufs[s.active].rows() > STICKY_MAX_FILE_LINES
+    s.sync_sticky()
+    assert s.sticky_index.builds == 0u64
+    assert s.sticky_index_buf == large_id && s.sticky_view.is_empty()
+    s.bufs[s.active].top = 100.0 * s.row_h()
+    s.sync_sticky()
+    assert s.sticky_index.builds == 0u64 && s.sticky_view.is_empty()
+    assert sticky_index_for_buffer(s.bufs[s.active]).builds == 0u64
 }

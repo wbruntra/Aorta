@@ -1,0 +1,4 @@
+/// VS Code Render Whitespace, Invisible/Bidi Unicode Highlighter, and LSP Folding Ranges Merger.
+Package {
+    name: "aorta.editorpro"
+}

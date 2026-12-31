@@ -653,24 +653,43 @@ pub fn App.debug_hover_update(mut s: App, row: u64, col: u64) {
     }
 }
 
-priv struct HoverLine { label: str, reference: u64, expandable: bool, expanded: bool, depth: u64 }
+priv struct HoverLine {
+    name: str
+    value: str
+    type_name: str
+    reference: u64
+    expandable: bool
+    expanded: bool
+    depth: u64
+}
 
-priv fn hover_lines(vars: Vec<aorta.dap.VariableSet>, reference: u64, expanded: Vec<u64>, depth: u64, mut out: Vec<HoverLine>) {
+priv fn hover_lines(vars: [aorta.dap.VariableSet], reference: u64, expanded: [u64], depth: u64, mut out: Vec<HoverLine>) {
     if depth > 4u64 || out.len() >= 48u64 { return }
-    for set in vars {
-        if set.reference != reference { continue }
-        for v in set.variables {
+    for si in 0..vars.len() {
+        if vars[si].reference != reference { continue }
+        for vi in 0..vars[si].variables.len() {
             if out.len() >= 48u64 { break }
+            let v: view aorta.dap.Variable = vars[si].variables[vi]
             let has = v.reference > 0u64
             let open = false
-            if has { for r in expanded { if r == v.reference { open = true; break } } }
-            out.push(HoverLine { label: "${v.name} = ${v.value}", reference: v.reference, expandable: has, expanded: open, depth })
-            if has && open { hover_lines(vars.clone(), v.reference, expanded.clone(), depth + 1u64, mut out) }
+            if has {
+                for ri in 0..expanded.len() {
+                    if expanded[ri] == v.reference { open = true; break }
+                }
+            }
+            out.push(HoverLine { name: v.name.clone(), value: v.value.clone(), type_name: v.type_name.clone(), reference: v.reference, expandable: has, expanded: open, depth })
+            if has && open { hover_lines(vars, v.reference, expanded, depth + 1u64, mut out) }
         }
     }
 }
 
-/// Debug hover tooltip with the DAP evaluate result and its expandable variable tree.
+priv fn debug_hover_x(raw_x: f32, view_w: f32) -> f32 {
+    let max_x = if view_w < 332.0 { 8.0 } else { view_w - 324.0 }
+    let x = if raw_x > max_x { max_x } else { raw_x }
+    if x < 8.0 { 8.0 } else { x }
+}
+
+/// Debug hover tooltip with the DAP evaluate result, variable column hierarchy, and expandable tree.
 pub fn App.draw_debug_hover(s: App, mut v: ui.View<Msg>) {
     if s.debug_hover_word.is_empty() || !(s.debug_hover_ok || s.debug_hover_pending) { return }
     let stopped = match s.debug.state { .Stopped { .. } => true, _ => false }
@@ -681,48 +700,118 @@ pub fn App.draw_debug_hover(s: App, mut v: ui.View<Msg>) {
         TITLE_H + TAB_H + CRUMB_H + (hr + 1u64).to_f32() * s.row_h() - b.top + 2.0
     } else { TITLE_H + TAB_H + CRUMB_H + 30.0 }
     let hc = match s.debug_hover_col { .Some(c) => c, .None => 0u64 }
-    let x_base = if s.has_file() { ACT_W + s.side_w() + 56.0 + hc.to_f32() * s.cell } else { ACT_W + s.side_w() + 80.0 }
+    let raw_x = if s.has_file() { ACT_W + s.side_w() + 56.0 + hc.to_f32() * s.cell } else { ACT_W + s.side_w() + 80.0 }
+    let x_base = debug_hover_x(raw_x, s.w)
     let mut_y = if y_base > s.h - 160.0 { s.h - 160.0 } else { y_base }
     if mut_y < 80.0 { mut_y = 80.0 }
+    let look = debug_look(s.pal)
     let slot = v.style(ui.Style { overlay: true, pad: ui.Insets { left: x_base, top: mut_y, right: 0.0, bottom: 0.0 } })
     let card_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x202122, 1.0)), border: .Some(col(s.pal.edge)), border_w: 1.0, radius: 4.0
+        bg: .Some(look.raised), border: .Some(look.edge), border_w: 1.0, radius: 6.0
+        shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.24
         pad: ui.Insets.all(6.0)
     })
     let g = v.open_col("debug-hover-slot", ui.Box { w: .Hug, h: .Hug, style: slot })
     let card = v.open_col("debug-hover", ui.Box { w: .Fixed(316.0), h: .Hug, style: card_st })
-    let head_st = v.style(ui.Style { color: .Some(col(s.pal.text)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
-    let value_text = if s.debug_hover_pending { "${s.debug_hover_word} = ..." } else if !s.debug_hover_ok { "${s.debug_hover_word} = <unavailable>" } else if s.debug_hover_type.is_empty() { "${s.debug_hover_word} = ${s.debug_hover_value}" } else { "${s.debug_hover_word} = ${s.debug_hover_value} (${s.debug_hover_type})" }
-    v.text_box("hover-head", value_text, .Fill, .Fixed(20.0), head_st)
+    let name_head_st = v.style(ui.Style { color: .Some(look.name), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let eq_st = v.style(ui.Style { color: .Some(look.faint), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let type_st = v.style(ui.Style { color: .Some(look.type_name), font: ui.Font.sized(10.5, ui.FACE_REGULAR), text_align: .Some(.Right) })
+    v.row("hover-head", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.text_box("hover-name", s.debug_hover_word, .Hug, .Fixed(20.0), name_head_st)
+        v.text_box("hover-eq", "=", .Hug, .Fixed(20.0), eq_st)
+        if s.debug_hover_pending {
+            let pend_st = v.style(ui.Style { color: .Some(look.muted), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+            v.text_box("hover-val", "...", .Fill, .Fixed(20.0), pend_st)
+        } else if !s.debug_hover_ok {
+            let err_st = v.style(ui.Style { color: .Some(look.error), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+            v.text_box("hover-val", "<unavailable>", .Fill, .Fixed(20.0), err_st)
+        } else {
+            let val_st = v.style(ui.Style { color: .Some(look.value), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+            v.text_box("hover-val", s.debug_hover_value, .Fill, .Fixed(20.0), val_st)
+            if !s.debug_hover_type.is_empty() {
+                v.text_box("hover-type", s.debug_hover_type, .Hug, .Fixed(20.0), type_st)
+            }
+        }
+    }
     if s.debug_hover_ok && s.debug_hover_ref > 0u64 {
         let snap = s.debug_client.snapshot()
         let lines: Vec<HoverLine> = []
-        hover_lines(snap.variables.clone(), s.debug_hover_ref, s.debug_hover_expanded.clone(), 0u64, mut lines)
+        hover_lines(snap.variables, s.debug_hover_ref, s.debug_hover_expanded, 0u64, mut lines)
         if lines.is_empty() {
-            let quiet = v.style(ui.Style { color: .Some(col(s.pal.muted)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+            let quiet = v.style(ui.Style { color: .Some(look.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(4.0, 0.0) })
             v.text_box("hover-empty", "{ ... }", .Fill, .Fixed(20.0), quiet)
         } else {
+            let child_name_st = v.style(ui.Style { color: .Some(look.name), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+            let child_val_st = v.style(ui.Style { color: .Some(look.value), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+            let chev_st = v.style(ui.Style { color: .Some(look.muted), font: ui.Font.sized(11.0, ui.FACE_MONO) })
             for i in 0..lines.len() {
                 let ln = lines[i]
-                let prefix = if ln.expandable { if ln.expanded { "v ".clone() } else { "> ".clone() } } else { "  ".clone() }
-                let text = "${prefix}${ln.label}"
                 let ind = ln.depth.to_f32() * 12.0
-                let st = v.style(ui.Style {
-                    color: .Some(if ln.expandable { col(s.pal.text) } else { col(s.pal.muted) }), hover_color: .Some(col(s.pal.text))
-                    bg: .Some(ui.Color.clear()), hover_bg: .Some(col(s.pal.hover))
-                    font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Left), radius: 3.0
-                    pad: ui.Insets { left: 4.0 + ind, top: 0.0, right: 4.0, bottom: 0.0 }
+                let row_pad = ui.Insets { left: 4.0 + ind, top: 0.0, right: 4.0, bottom: 0.0 }
+                let prefix = if ln.expandable { if ln.expanded { "v" } else { ">" } } else { " " }
+                v.stack("hover-row-${i}", ui.Box { w: .Fill, h: .Fixed(22.0) }, |mut v| {
+                    if ln.expandable {
+                        let spoken = if ln.type_name.is_empty() { "${ln.name} = ${ln.value}" } else { "${ln.name} = ${ln.value} (${ln.type_name})" }
+                        let hit_st = v.style(ui.Style {
+                            font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 3.0
+                            bg: .Some(ui.Color.clear()), hover_bg: .Some(look.hover)
+                        })
+                        v.button_box("action", spoken, .Fill, .Fill, hit_st, .Debug { act: .ToggleHoverVariable { reference: ln.reference } })
+                    }
+                    v.row("paint", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0, pad: row_pad }) { mut v =>
+                        v.text_box("chev", prefix, .Fixed(10.0), .Fixed(20.0), chev_st)
+                        v.text_box("name", ln.name.clone(), .Hug, .Fixed(20.0), child_name_st)
+                        v.text_box("eq", "=", .Hug, .Fixed(20.0), eq_st)
+                        v.text_box("val", ln.value.clone(), .Fill, .Fixed(20.0), child_val_st)
+                        if !ln.type_name.is_empty() {
+                            v.text_box("type", ln.type_name.clone(), .Hug, .Fixed(20.0), type_st)
+                        }
+                    }
+                    if ln.expandable { v.decorative() }
                 })
-                if ln.expandable {
-                    v.button_box("hover-row-${i}", text, .Fill, .Fixed(20.0), st, .Debug { act: .ToggleHoverVariable { reference: ln.reference } })
-                } else {
-                    v.text_box("hover-row-${i}", text, .Fill, .Fixed(20.0), st)
-                }
             }
         }
     }
     v.end(move card)
     v.end(move g)
+}
+
+/// Adapter-reported verification flag for `(file, line)`, defaulting to true when no live
+/// session has reported status for it yet.
+pub fn App.debug_bp_verified(s: App, file: u64, line: u64) -> bool {
+    for bp in s.debug.breakpoints {
+        if bp.file == file && bp.line == line { return bp.verified }
+    }
+    true
+}
+
+/// Polished row view model for the breakpoint at `(file, line)`: uses the real adapter
+/// verification flag from `s.debug.breakpoints` and a 1-based line number for the `:line` pill
+/// so it matches the editor gutter and debugview labels.
+pub fn App.debug_bp_row(s: App, file: u64, line: u64) -> aorta.breakpoints.BreakpointRow {
+    let stored = match aorta.breakpoints.breakpoint_at(s.debug_bps, file, line) {
+        .Some(bp) => bp
+        .None => aorta.breakpoints.Breakpoint { line, enabled: true }
+    }
+    let display_bp = aorta.breakpoints.Breakpoint {
+        line: stored.line.saturating_add(1u64)
+        enabled: stored.enabled
+        condition: stored.condition.clone()
+        hit_condition: stored.hit_condition.clone()
+        log_message: stored.log_message.clone()
+    }
+    aorta.breakpoints.row_of(display_bp, s.debug_path_of(file), s.debug_bp_verified(file, line))
+}
+
+/// All stored breakpoints formatted as polished `BreakpointRow` view models (by file then line).
+pub fn App.debug_bp_rows(s: App) -> Vec<aorta.breakpoints.BreakpointRow> {
+    let out: Vec<aorta.breakpoints.BreakpointRow> = []
+    for file in aorta.breakpoints.files(s.debug_bps) {
+        for bp in aorta.breakpoints.list(s.debug_bps, file) {
+            out.push(s.debug_bp_row(file, bp.line))
+        }
+    }
+    out
 }
 
 pub fn App.debug_bp_edit_save(mut s: App) {
@@ -753,6 +842,7 @@ pub fn App.draw_debug_bp_editor(s: App, mut v: ui.View<Msg>) {
     let look = debug_look(s.pal)
     let card_st = v.style(ui.Style {
         bg: .Some(look.raised), border: .Some(look.edge), border_w: 1.0, radius: 6.0
+        shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.24
         pad: ui.Insets.all(8.0)
     })
     let g = v.open_col("bp-editor-slot", ui.Box { w: .Hug, h: .Hug, style: slot })
@@ -762,19 +852,16 @@ pub fn App.draw_debug_bp_editor(s: App, mut v: ui.View<Msg>) {
         bg: .Some(look.bg), color: .Some(look.text), border: .Some(look.edge), border_w: 1.0, radius: 4.0
         font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(6.0, 0.0)
     })
-    // Breakpoint row presentation (badge glyph/label + right-aligned line pill) from the store.
-    let edit_bp = match aorta.breakpoints.breakpoint_at(s.debug_bps, s.bp_edit_file, s.bp_edit_line) {
-        .Some(bp) => bp
-        .None => aorta.breakpoints.Breakpoint { line: s.bp_edit_line, enabled: true }
-    }
-    let bp_row = aorta.breakpoints.row_of(edit_bp, s.debug_path_of(s.bp_edit_file), true)
+    // Breakpoint row presentation (state badge, filename/directory, subtitle and 1-based :line pill).
+    let bp_row = s.debug_bp_row(s.bp_edit_file, s.bp_edit_line)
     let badge = bp_row.badge
+    let pill_w = aorta.breakpoints.line_pill_width(bp_row.line_pill)
     v.row("bp-head", ui.Box { h: .Fixed(20.0), align: .Center, gap: 6.0 }) { mut v =>
         let badge_st = v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(badge.color, 1.0)), bg: .Some(ui.Color.mix_srgb(look.side, look.muted, 0.16).with_alpha(1.0)), border_w: 1.0, border: .Some(look.edge)
-            font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center), radius: 7.0, pad: ui.Insets.xy(5.0, 0.0)
+            font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center), radius: 7.0, pad: ui.Insets.zero()
         })
-        v.text_box("bp-badge", badge.glyph, .Hug, .Fixed(14.0), badge_st)
+        v.text_box("bp-badge", badge.glyph, .Fixed(aorta.breakpoints.BADGE_W), .Fixed(aorta.breakpoints.BADGE_H), badge_st)
         v.text_box("bp-title", "Edit Breakpoint", .Fill, .Fixed(18.0), label)
         let state_st = v.style(ui.Style { color: .Some(look.muted), font: ui.Font.sized(10.5, ui.FACE_REGULAR), text_align: .Some(.Right) })
         v.text_box("bp-state", badge.label, .Hug, .Fixed(18.0), state_st)
@@ -782,7 +869,22 @@ pub fn App.draw_debug_bp_editor(s: App, mut v: ui.View<Msg>) {
             color: .Some(look.muted), bg: .Some(look.bg), border_w: 1.0, border: .Some(look.edge)
             font: ui.Font.aligned(10.5, ui.FACE_MONO, .Center), radius: 9.0, pad: ui.Insets.xy(6.0, 0.0)
         })
-        v.text_box("bp-line", bp_row.line_pill, .Hug, .Fixed(18.0), line_st)
+        v.text_box("bp-line", bp_row.line_pill, .Fixed(pill_w), .Fixed(aorta.breakpoints.LINE_PILL_H), line_st)
+    }
+    if !bp_row.filename.is_empty() || !bp_row.subtitle.is_empty() {
+        let file_st = v.style(ui.Style { color: .Some(look.muted), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
+        let dir_st = v.style(ui.Style { color: .Some(look.faint), font: ui.Font.sized(10.5, ui.FACE_REGULAR) })
+        if !bp_row.filename.is_empty() {
+            v.row("bp-meta", ui.Box { h: .Fixed(aorta.breakpoints.SUBTITLE_H), align: .Center, gap: 6.0 }) { mut v =>
+                v.text_box("bp-file", bp_row.filename, .Hug, .Fixed(aorta.breakpoints.SUBTITLE_H), file_st)
+                if !bp_row.directory.is_empty() {
+                    v.text_box("bp-dir", bp_row.directory, .Fill, .Fixed(aorta.breakpoints.SUBTITLE_H), dir_st)
+                }
+            }
+        }
+        if !bp_row.subtitle.is_empty() {
+            v.text_box("bp-subtitle", bp_row.subtitle, .Fill, .Fixed(aorta.breakpoints.SUBTITLE_H), dir_st)
+        }
     }
     v.row("bp-cond-row", ui.Box { h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
         v.text_box("lbl-cond", "Condition", .Fixed(80.0), .Fixed(20.0), label)
@@ -1139,5 +1241,144 @@ test "debug breakpoint locations open their zero-based buffer row" {
         assert s.bufs[s.active].row_of(s.bufs[s.active].caret) == 2u64
         s.debug_act(.OpenLocation { path: path.clone(), line: 0u64 }, mut cmds)
         assert s.bufs[s.active].row_of(s.bufs[s.active].caret) == 0u64
+    }
+}
+
+test "debug look maps palette surfaces, syntax inks and floating toolbar chrome" {
+    let s = App {}
+    let look = debug_look(s.pal)
+    assert look.bg == col(s.pal.bg)
+    assert look.side == col(s.pal.side)
+    assert look.raised == col(s.pal.raised)
+    assert look.toolbar_bg == col(s.pal.raised)
+    assert look.accent == col(s.pal.accent)
+    assert look.button_bg == col(s.pal.accent)
+    assert look.button_fg == col(s.pal.bg)
+    assert look.name == col(s.pal.tone(.Type))
+    assert look.value == col(s.pal.tone(.StringLit))
+    assert look.type_name == col(s.pal.tone(.Comment))
+    assert look.green == col(s.pal.tone(.Addition))
+    assert look.link == col(s.pal.tone(.Type))
+    assert look.placeholder == col(s.pal.faint)
+}
+
+test "debug breakpoint rows expose state badges, 1-based line pills, metadata and live verification" {
+    let s = App {}
+    let file = debug_file_id("src/core/main.blood")
+    s.debug_note_file(file, "src/core/main.blood")
+    assert aorta.breakpoints.add(mut s.debug_bps, file, 0u64)
+    assert aorta.breakpoints.add(mut s.debug_bps, file, 4u64)
+    assert aorta.breakpoints.set_condition(mut s.debug_bps, file, 4u64, .Some("x > 2"))
+    assert aorta.breakpoints.set_hit_condition(mut s.debug_bps, file, 4u64, .Some("3"))
+    assert aorta.breakpoints.add(mut s.debug_bps, file, 9u64)
+    assert aorta.breakpoints.set_enabled(mut s.debug_bps, file, 9u64, false)
+
+    // Without live adapter entries, plain breakpoints default to Verified with 1-based pills.
+    let r0 = s.debug_bp_row(file, 0u64)
+    assert r0.filename == "main.blood" && r0.directory == "src/core"
+    assert r0.line == 1u64 && r0.line_pill == ":1"
+    assert r0.state == .Verified && r0.badge.label == "Verified"
+    assert aorta.breakpoints.line_pill_width(r0.line_pill) >= aorta.breakpoints.LINE_PILL_MIN_W
+
+    // Live adapter status marking line 0 unverified is reflected immediately.
+    s.debug.breakpoints.push(aorta.debugview.Breakpoint { file, path: "src/core/main.blood", line: 0u64, enabled: true, verified: false })
+    let r0_unv = s.debug_bp_row(file, 0u64)
+    assert r0_unv.state == .Unverified && r0_unv.badge.label == "Unverified"
+
+    // Hit-count + condition keeps HitCount badge priority and joins subtitle.
+    let r4 = s.debug_bp_row(file, 4u64)
+    assert r4.line == 5u64 && r4.line_pill == ":5"
+    assert r4.state == .HitCount && r4.badge.label == "Hit count"
+    assert r4.subtitle == "if x > 2 · hits 3"
+
+    // Disabled always wins over other states.
+    let r9 = s.debug_bp_row(file, 9u64)
+    assert r9.line == 10u64 && r9.line_pill == ":10"
+    assert r9.state == .Disabled && !r9.enabled
+
+    let all = s.debug_bp_rows()
+    assert all.len() == 3u64
+    assert all[0].line_pill == ":1" && all[1].line_pill == ":5" && all[2].line_pill == ":10"
+}
+
+test "debug hover lines preserve variable column fields, depth and expansion" {
+    let vars: Vec<aorta.dap.VariableSet> = [
+        aorta.dap.VariableSet {
+            reference: 1u64
+            variables: [
+                aorta.dap.Variable { name: "point", value: "{...}", type_name: "Point", reference: 2u64 }
+            ]
+        },
+        aorta.dap.VariableSet {
+            reference: 2u64
+            variables: [
+                aorta.dap.Variable { name: "x", value: "42", type_name: "i32", reference: 0u64 }
+            ]
+        }
+    ]
+    let folded: Vec<HoverLine> = []
+    hover_lines(vars, 1u64, [], 0u64, mut folded)
+    assert folded.len() == 1u64
+    assert folded[0].name == "point" && folded[0].value == "{...}" && folded[0].type_name == "Point"
+    assert folded[0].expandable && !folded[0].expanded && folded[0].depth == 0u64
+
+    let open: Vec<HoverLine> = []
+    hover_lines(vars, 1u64, [2u64], 0u64, mut open)
+    assert open.len() == 2u64
+    assert open[0].expanded
+    assert open[1].name == "x" && open[1].value == "42" && open[1].type_name == "i32" && open[1].depth == 1u64
+}
+
+test "debug hover clamps horizontally to the viewport right edge and narrow guard" {
+    assert (debug_hover_x(1100.0, 1000.0) - 676.0).abs() < 0.01
+    assert (debug_hover_x(-20.0, 1000.0) - 8.0).abs() < 0.01
+    assert (debug_hover_x(200.0, 300.0) - 8.0).abs() < 0.01
+
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.w = 800.0
+        s.h = 600.0
+        s.new_file()
+        s.bufs[0].insert("let long_line = 123\n")
+        s.debug.state = .Stopped { reason: "breakpoint" }
+        s.debug_hover_word = "long_line"
+        s.debug_hover_ok = true
+        s.debug_hover_value = "123"
+        s.debug_hover_row = .Some(0u64)
+        s.debug_hover_col = .Some(180u64)
+
+        let w = ui.Scene.open<Msg>(256u64, s.w, s.h)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| {
+            v.stack("root", ui.Box.fill()) { mut v => st.draw_debug_hover(mut v) }
+        })
+        let card_id = ui.key("root").child("debug-hover-slot").child("debug-hover")
+        let .Some(rect) = w.rect_of(card_id) else { assert false; return }
+        assert (rect.w - 316.0).abs() < 0.01
+        assert rect.x >= 8.0 - 0.01
+        assert rect.x + rect.w <= s.w - 8.0 + 0.01
+
+        // Narrow viewport (< 332pt) clamps cleanly to x = 8.0 instead of negative coordinates.
+        s.w = 280.0
+        let wn = ui.Scene.open<Msg>(256u64, s.w, 600.0)
+        let _ = wn.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| {
+            v.stack("root", ui.Box.fill()) { mut v => st.draw_debug_hover(mut v) }
+        })
+        let .Some(nrect) = wn.rect_of(card_id) else { assert false; return }
+        assert (nrect.x - 8.0).abs() < 0.01
+    }
+}
+
+test "debug toolbar move and section toggles update panel state" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.debug_act(.MoveToolbar { x: 180, y: 64 }, mut cmds)
+        assert s.debug_panel.toolbar_x == 180.0 && s.debug_panel.toolbar_y == 64.0
+        assert !aorta.debugview.is_collapsed(s.debug_panel, .Variables)
+        s.debug_act(.ToggleSection { section: .Variables }, mut cmds)
+        assert aorta.debugview.is_collapsed(s.debug_panel, .Variables)
+        s.debug_act(.ToggleSection { section: .Breakpoints }, mut cmds)
+        assert aorta.debugview.is_collapsed(s.debug_panel, .Breakpoints)
     }
 }

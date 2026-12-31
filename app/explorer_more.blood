@@ -1624,14 +1624,14 @@ test "scrolled Explorer routes real hover, selection and drag in full tree coord
         assert skip == 26u64
         let side = explorer_sidebar_window(s, skip, 18)
         assert side.sections[0].rows.len() == 18 && side.sections[0].rows[0].label == "dir-126"
-        let a = std.path.join(root, "file-100.txt")
-        let dest = std.path.join(root, "dir-127")
+        let a = aorta.explorer.join_path(root, "file-100.txt")
+        let dest = aorta.explorer.join_path(root, "dir-127")
         let w = ui.Scene.open<Msg>(512u64, s.w, s.h)
         let sh = ui.Window.headless(.Dark)
         let text = ui.OutlineText {}
         let _ = w.step_with(s, mut sh, text, draw)
         let body = w.rect_of(explorer_view_id(s)) ?? ui.Rect.zero()
-        assert body.h == explorer_tree_h(s) && body.w > 100.0
+        assert body.h == explorer_tree_h(s) - aorta.explorer.TREE_GUIDE_W && body.w > 100.0
         // The first whole row is dir-127. file-100 is three rows below it.
         let x = body.x + 100.0
         let y = body.y + 77.0
@@ -1657,7 +1657,7 @@ test "scrolled Explorer routes real hover, selection and drag in full tree coord
         assert s.explorer.tree.drag.y == 633.0 && s.explorer.tree.is_drop_row(dest)
         let _ = w.step_with(s, mut sh, text, draw)
         w.input_with(mut s, .Move { x, y: body.y + 33.0 }, draw, explorer_test_on)
-        assert s.explorer.tree.drag.drop_dir == std.path.join(root, "dir-128")
+        assert s.explorer.tree.drag.drop_dir == aorta.explorer.join_path(root, "dir-128")
         w.input_with(mut s, .Up { x, y: body.y + 11.0 }, draw, explorer_test_on)
         assert s.explorer.dialog is .Move { sources, dest: to, .. } && sources == [a.clone()] && to == dest
         assert !s.has_file() && test_has(a)
@@ -1674,7 +1674,7 @@ test "scrolled Explorer keeps inline rename focused through scroll and submits t
         s.w = 1040.0
         s.h = 457.0
         s.open_folder(root)
-        s.open_path(std.path.join(root, "file-100.txt"))
+        s.open_path(aorta.explorer.join_path(root, "file-100.txt"))
         let cmds = ui.Cmds.new<Msg>()
         s.update(.Nothing, mut cmds)
         s.explorer_wheel(32.0 * 22.0)
@@ -1689,7 +1689,7 @@ test "scrolled Explorer keeps inline rename focused through scroll and submits t
         // Open Editors + editor + folder header = 78pt. First full row is file-129.
         let x = body.x + 100.0
         let y = body.y + 99.0
-        let original = std.path.join(root, "file-133.txt")
+        let original = aorta.explorer.join_path(root, "file-133.txt")
         w.input_with(mut s, .Down { x, y }, draw, explorer_test_on)
         assert s.explorer.tree.focus == .Some(original.clone()) && s.bufs.len() == 1
         let _ = w.step_with(s, mut sh, text, draw)
@@ -1713,7 +1713,7 @@ test "scrolled Explorer keeps inline rename focused through scroll and submits t
         let _ = w.step_with(s, mut sh, text, draw)
         assert s.explorer.edit.value == "renamed.txt"
         w.input_with(mut s, .Key { key: .Enter }, draw, explorer_test_on)
-        let renamed = std.path.join(root, "renamed.txt")
+        let renamed = aorta.explorer.join_path(root, "renamed.txt")
         assert !test_has(original) && std.sys.Fs.read_text(renamed)? == "body-133"
         assert s.bufs[s.active].path == .Some(renamed.clone()) && s.explorer.tree.edit.kind is .None
         assert std.sys.Fs.read_text(std.path.join(root, "file-134.txt"))? == "body-134"

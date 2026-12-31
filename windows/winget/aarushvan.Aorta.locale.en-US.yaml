@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
 PackageIdentifier: aarushvan.Aorta
-PackageVersion: 0.1.2
+PackageVersion: 0.1.7
 PackageLocale: en-US
 Publisher: Aorta
 PublisherUrl: https://github.com/aarushvan/Aorta

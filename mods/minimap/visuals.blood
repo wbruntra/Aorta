@@ -93,6 +93,22 @@ pub fn slider_style(state: SliderState) -> SliderStyle {
     }
 }
 
+/// Slider styling over a light editor background.
+pub fn slider_style_for_theme(state: SliderState, dark: bool) -> SliderStyle {
+    let style = slider_style(state)
+    if dark { return style }
+    let (fill_alpha, outline_alpha) = match state {
+        .Resting => (54u8, 42u8)
+        .Hover => (94u8, 77u8)
+        .Dragging => (138u8, 112u8)
+    }
+    SliderStyle {
+        fill: Rgba { r: 0x64u8, g: 0x64u8, b: 0x64u8, a: fill_alpha }
+        outline: Rgba { a: outline_alpha }
+        ..style
+    }
+}
+
 /// Slider rectangle spanning the minimap panel width over the viewport band `ov`.
 /// Returns an empty rect when there is no band or the panel has no size.
 pub fn slider_rect(ov: Overlay, panel_width: f32, state: SliderState) -> Rect {
@@ -130,6 +146,18 @@ pub fn decoration_color(kind: DecorationKind) -> Rgba {
         .GitAdded => Rgba { r: 0x73u8, g: 0xC9u8, b: 0x91u8, a: 0xFFu8 }
         .GitModified => Rgba { r: 0x6Au8, g: 0xB8u8, b: 0x90u8, a: 0xFFu8 }
         .GitDeleted => Rgba { r: 0xF4u8, g: 0x87u8, b: 0x71u8, a: 0xFFu8 }
+    }
+}
+
+/// Contrast-safe marker colors for light editor backgrounds.
+pub fn decoration_color_for_theme(kind: DecorationKind, dark: bool) -> Rgba {
+    if dark { return decoration_color(kind) }
+    match kind {
+        .Error | .GitDeleted => Rgba { r: 0xB3u8, g: 0x26u8, b: 0x1Eu8, a: 0xFFu8 }
+        .Warning => Rgba { r: 0x80u8, g: 0x55u8, b: 0x00u8, a: 0xFFu8 }
+        .SearchHit => Rgba { r: 0x00u8, g: 0x5Du8, b: 0xA8u8, a: 0xCCu8 }
+        .GitAdded => Rgba { r: 0x11u8, g: 0x63u8, b: 0x29u8, a: 0xFFu8 }
+        .GitModified => Rgba { r: 0x00u8, g: 0x66u8, b: 0x60u8, a: 0xFFu8 }
     }
 }
 
@@ -206,4 +234,21 @@ pub fn section_header_rect(section_line: u64, doc_rows: u64, map_rows: u64, widt
     let y = clamp_f32((row.to_f32() * (height / m.to_f32())).floor(), 0.0, if height > SECTION_RULE_HEIGHT { height - SECTION_RULE_HEIGHT } else { 0.0 })
     let h = if height < SECTION_RULE_HEIGHT { height } else { SECTION_RULE_HEIGHT }
     Rect { x: LEFT_BORDER_WIDTH, y, w: width - LEFT_BORDER_WIDTH, h }
+}
+
+test "visuals: light-theme slider resting alpha is translucent and decoration colors adapt" {
+    let lr = slider_style_for_theme(.Resting, false)
+    let lh = slider_style_for_theme(.Hover, false)
+    let ld = slider_style_for_theme(.Dragging, false)
+    let rest_alpha = lr.fill.a.to_f32() / 255.0
+    assert rest_alpha >= 0.18 && rest_alpha <= 0.24
+    assert lr.fill.a < lh.fill.a && lh.fill.a < ld.fill.a
+    assert lr.outline.a < lh.outline.a && lh.outline.a < ld.outline.a
+    assert slider_style_for_theme(.Resting, true) == slider_style(.Resting)
+    assert decoration_color_for_theme(.Error, true) == decoration_color(.Error)
+    assert decoration_color_for_theme(.Error, false) != decoration_color(.Error)
+    assert decoration_color_for_theme(.Warning, false) != decoration_color(.Warning)
+    assert decoration_color_for_theme(.GitAdded, false) != decoration_color(.GitAdded)
+    assert decoration_color_for_theme(.GitModified, false) != decoration_color(.GitModified)
+    assert decoration_color_for_theme(.SearchHit, false) != decoration_color(.SearchHit)
 }

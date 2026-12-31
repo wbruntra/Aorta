@@ -1,0 +1,554 @@
+namespace aorta.smartnav
+
+priv fn needs_storable<T: std.Storable>() {}
+
+test "public state types satisfy std.Storable" {
+    needs_storable<ByteSpan>()
+    needs_storable<LinkedTagPair>()
+    needs_storable<LinkedTagSession>()
+    needs_storable<SelectionChain>()
+    needs_storable<DetectedLink>()
+    needs_storable<LspSelectionChain>()
+}
+
+test "linked_tag_ranges matches html open and close tag names with quoted attributes" {
+    let doc = "<div class=\"a > b\" data-x='</div>'>hello</div>"
+    // Cursor at 'd' (1), 'i' (2), and end of "div" (4) on opening tag.
+    for pos in [1u64, 2u64, 3u64, 4u64] {
+        let .Some(p) = linked_tag_ranges(doc, pos, .Html) else {
+            assert false
+            return
+        }
+        assert p.paired && !p.is_self_closing && !p.is_void && !p.is_fragment
+        assert p.open_name.slice(doc) == "div"
+        assert p.close_name.slice(doc) == "div"
+        assert p.open_name == ByteSpan { lo: 1u64, hi: 4u64 }
+        assert p.close_name == ByteSpan { lo: 42u64, hi: 45u64 }
+    }
+    // Cursor on closing tag name.
+    let .Some(pc) = linked_tag_ranges(doc, 43u64, .Html) else {
+        assert false
+        return
+    }
+    assert pc.paired && pc.open_name == ByteSpan { lo: 1u64, hi: 4u64 }
+    assert pc.close_name == ByteSpan { lo: 42u64, hi: 45u64 }
+    // Cursor on `<`, attributes, or inner text returns .None.
+    assert linked_tag_ranges(doc, 0u64, .Html).is_none()
+    assert linked_tag_ranges(doc, 6u64, .Html).is_none()
+    assert linked_tag_ranges(doc, 37u64, .Html).is_none()
+}
+
+test "linked_tag_ranges pairs nested same-name tags and handles html vs xml case" {
+    let doc = "<DIV><div id=\"inner\"><span>ok</span></div></div >"
+    // Outer <DIV> (1..4) pairs with outer </div > (44..47).
+    let .Some(outer) = linked_tag_ranges(doc, 2u64, .Html) else {
+        assert false
+        return
+    }
+    assert outer.open_name == ByteSpan { lo: 1u64, hi: 4u64 }
+    assert outer.close_name == ByteSpan { lo: 44u64, hi: 47u64 }
+    // Inner <div> (6..9) pairs with inner </div> (38..41).
+    let .Some(inner) = linked_tag_ranges(doc, 7u64, .Html) else {
+        assert false
+        return
+    }
+    assert inner.open_name == ByteSpan { lo: 6u64, hi: 9u64 }
+    assert inner.close_name == ByteSpan { lo: 38u64, hi: 41u64 }
+    // Reverse lookup from inner </div>.
+    let .Some(inner_rev) = linked_tag_ranges(doc, 39u64, .Html) else {
+        assert false
+        return
+    }
+    assert inner_rev == inner
+    // In XML mode, <DIV> is case-sensitive so it does not match </div>.
+    assert linked_tag_ranges(doc, 2u64, .Xml).is_none()
+    // Inner <div> still matches </div> in XML.
+    assert linked_tag_ranges(doc, 7u64, .Xml).is_some()
+}
+
+test "linked_tag_ranges handles self-closing, html void elements, and jsx expressions" {
+    let html = "<div><img src=\"x.png\"><br><input type='text' /><svg:path d='M0' /></div>"
+    // HTML void element <img> without />.
+    let .Some(img) = linked_tag_ranges(html, 7u64, .Html) else {
+        assert false
+        return
+    }
+    assert !img.paired && img.is_void && !img.is_self_closing
+    assert img.open_name.slice(html) == "img"
+    // HTML void element <br>.
+    let .Some(br) = linked_tag_ranges(html, 24u64, .Html) else {
+        assert false
+        return
+    }
+    assert !br.paired && br.is_void
+    assert br.open_name.slice(html) == "br"
+    // Self-closing <input ... />.
+    let .Some(inp) = linked_tag_ranges(html, 28u64, .Html) else {
+        assert false
+        return
+    }
+    assert !inp.paired && inp.is_self_closing
+    assert inp.open_name.slice(html) == "input"
+    // Outer <div> still pairs with </div> past void/self-closing elements.
+    let .Some(div_p) = linked_tag_ranges(html, 2u64, .Html) else {
+        assert false
+        return
+    }
+    assert div_p.paired && div_p.close_name.slice(html) == "div"
+
+    // JSX expression attribute containing `>` does not prematurely close `<Button ...>`.
+    let jsx = "<Button onClick={() => a > 1} label=\">\"><span>Go</span></Button>"
+    let .Some(btn) = linked_tag_ranges(jsx, 3u64, .Jsx) else {
+        assert false
+        return
+    }
+    assert btn.paired && btn.open_name.slice(jsx) == "Button" && btn.close_name.slice(jsx) == "Button"
+    let .Some(sp) = linked_tag_ranges(jsx, 42u64, .Jsx) else {
+        assert false
+        return
+    }
+    assert sp.paired && sp.open_name.slice(jsx) == "span"
+}
+
+test "linked_tag_ranges supports jsx fragments and nested fragments" {
+    let jsx = "<><main><>inner</></main></>"
+    // Outer fragment `<>` at 0..2, cursor at byte 1; `</>` at 25..28, cursor at byte 27.
+    let .Some(frag) = linked_tag_ranges(jsx, 1u64, .Jsx) else {
+        assert false
+        return
+    }
+    assert frag.paired && frag.is_fragment
+    assert frag.open_name == ByteSpan { lo: 1u64, hi: 1u64 }
+    assert frag.close_name == ByteSpan { lo: 27u64, hi: 27u64 }
+
+    // From closing `</>` of outer fragment.
+    let .Some(frag_close) = linked_tag_ranges(jsx, 27u64, .Jsx) else {
+        assert false
+        return
+    }
+    assert frag_close == frag
+
+    // Inner fragment `<>` at 8..10, `</>` at 15..18.
+    let .Some(inner) = linked_tag_ranges(jsx, 9u64, .Jsx) else {
+        assert false
+        return
+    }
+    assert inner.paired && inner.is_fragment
+    assert inner.open_name == ByteSpan { lo: 9u64, hi: 9u64 }
+    assert inner.close_name == ByteSpan { lo: 17u64, hi: 17u64 }
+}
+
+test "linked_tag_sync_edit and LinkedTagSession keep both tag names synchronized" {
+    let doc = "<div id=\"app\"><span>hi</span></div>"
+    let sess = LinkedTagSession.begin(doc, 2u64, .Html)
+    assert sess.active && sess.pair.paired
+    let cur = doc
+    let steps: Vec<str> = ["s", "se", "sec", "section"]
+    for step in steps {
+        let .Some(next) = sess.apply_edit(cur, step) else {
+            assert false
+            return
+        }
+        cur = next
+        assert sess.pair.open_name.slice(cur) == step
+        assert sess.pair.close_name.slice(cur) == step
+    }
+    assert cur == "<section id=\"app\"><span>hi</span></section>"
+
+    // Also test fragment `<>...</>` -> `<div>...</div>` -> `<>...</>`.
+    let fdoc = "<>hello</>"
+    let fsess = LinkedTagSession.begin(fdoc, 1u64, .Jsx)
+    assert fsess.active && fsess.pair.is_fragment
+    let .Some(f1) = fsess.apply_edit(fdoc, "div") else {
+        assert false
+        return
+    }
+    assert f1 == "<div>hello</div>"
+    let .Some(f2) = fsess.apply_edit(f1, "") else {
+        assert false
+        return
+    }
+    assert f2 == "<>hello</>"
+    // Invalid replacement name is rejected cleanly.
+    assert fsess.apply_edit(f2, "bad>tag").is_none()
+    fsess.cancel()
+    assert !fsess.active
+}
+
+test "linked_tag_ranges skips comments, cdata, pi, and jsx block comments" {
+    let html = "<!-- <div> --> <![CDATA[<div>]]> <?pi <div>?> <div>ok</div>"
+    let .Some(p) = linked_tag_ranges(html, 48u64, .Html) else {
+        assert false
+        return
+    }
+    assert p.open_name == ByteSpan { lo: 47u64, hi: 50u64 }
+    assert p.close_name == ByteSpan { lo: 55u64, hi: 58u64 }
+    assert linked_tag_ranges(html, 7u64, .Html).is_none()
+
+    let jsx = "<div>{/* <div> */}<span>x</span></div>"
+    let .Some(jp) = linked_tag_ranges(jsx, 2u64, .Jsx) else {
+        assert false
+        return
+    }
+    assert jp.close_name == ByteSpan { lo: 34u64, hi: 37u64 }
+}
+
+test "linked tag editing skips HTML raw text and reads Unicode XML names" {
+    let html = "<main><script>let a = '<main>'; let b = '</main>';</SCRIPT></main>"
+    let .Some(pair) = linked_tag_ranges(html, 2u64, .Html) else {
+        assert false
+        return
+    }
+    assert pair.close_tag.hi == html.len()
+    assert linked_tag_ranges(html, 23u64, .Html).is_none()
+    let .Some(script) = linked_tag_ranges(html, 8u64, .Html) else {
+        assert false
+        return
+    }
+    assert script.close_name.slice(html) == "SCRIPT"
+
+    let xml = "<caf\u{e9}>text</caf\u{e9}>"
+    let .Some(element) = linked_tag_ranges(xml, 4u64, .Xml) else {
+        assert false
+        return
+    }
+    assert element.open_name.slice(xml) == "caf\u{e9}"
+    assert element.close_name.slice(xml) == "caf\u{e9}"
+}
+
+test "linked tag editing skips JSX child strings and sees nested JSX expressions" {
+    let jsx = "<Box>{ \"<Box>\" }{show && <Box>ok</Box>}</Box>"
+    let .Some(outer) = linked_tag_ranges(jsx, 2u64, .Jsx) else {
+        assert false
+        return
+    }
+    assert outer.close_tag.hi == jsx.len()
+    assert linked_tag_ranges(jsx, 10u64, .Jsx).is_none()
+    let .Some(inner) = linked_tag_ranges(jsx, 26u64, .Jsx) else {
+        assert false
+        return
+    }
+    assert inner.open_name.slice(jsx) == "Box"
+    assert inner.close_tag.hi < outer.close_tag.lo
+}
+
+test "lsp textDocument/linkedEditingRange json codec round trips with utf-16 positions" {
+    let doc = "  \u{1f600}<div>hi</div>"
+    // `<div>` name starts at byte 7 (` ` + ` ` + 4-byte emoji + `<`), UTF-16 char 5..8.
+    let params_json = encode_linked_editing_params("file:///test.html", doc, 8u64, .Utf16)
+    let .Some(params) = decode_linked_editing_params(params_json) else {
+        assert false
+        return
+    }
+    assert params.textDocument.uri == "file:///test.html"
+    assert params.position == LspPosition { line: 0u64, character: 6u64 }
+
+    let pair = linked_tag_ranges(doc, 8u64, .Html)
+    let resp_json = encode_linked_editing_ranges(doc, pair, .Some("[a-zA-Z]+"), .Utf16)
+    let .Some(resp) = decode_linked_editing_ranges(resp_json) else {
+        assert false
+        return
+    }
+    assert resp.ranges.len() == 2u64
+    assert resp.wordPattern == .Some("[a-zA-Z]+")
+    assert resp.ranges[0] == LspRange {
+        start: LspPosition { line: 0u64, character: 5u64 },
+        end: LspPosition { line: 0u64, character: 8u64 },
+    }
+    assert resp.ranges[1] == LspRange {
+        start: LspPosition { line: 0u64, character: 13u64 },
+        end: LspPosition { line: 0u64, character: 16u64 },
+    }
+    let byte_spans = linked_editing_ranges_to_bytes(doc, resp, .Utf16)
+    assert byte_spans.len() == 2u64
+    assert byte_spans[0].slice(doc) == "div"
+    assert byte_spans[1].slice(doc) == "div"
+    assert decode_linked_editing_ranges("null").is_none()
+    assert encode_linked_editing_ranges(doc, .None, .None, .Utf16) == "null"
+}
+
+test "SelectionChain expands through full hierarchy and shrinks via exact undo stack" {
+    let doc = "fn main() {\n    let v = obj.calc(alpha, beta);\n}"
+    // Caret on `alpha` (at byte 34).
+    let chain = SelectionChain.new(34u64)
+    assert chain.current() == ByteSpan { lo: 34u64, hi: 34u64 }
+    assert !chain.can_shrink()
+
+    let expected: Vec<str> = [
+        "alpha",
+        "alpha, beta",
+        "(alpha, beta)",
+        "calc(alpha, beta)",
+        "obj.calc(alpha, beta)",
+        "let v = obj.calc(alpha, beta);",
+        "    let v = obj.calc(alpha, beta);",
+        "{\n    let v = obj.calc(alpha, beta);\n}",
+        doc.clone(),
+    ]
+    for want in expected {
+        let got = chain.expand(doc)
+        assert got.slice(doc) == want
+    }
+    // Expanding past whole doc is a no-op and pushes nothing extra.
+    let depth_at_root = chain.depth()
+    assert depth_at_root == expected.len()
+    assert chain.expand(doc).slice(doc) == doc
+    assert chain.depth() == depth_at_root
+
+    // Exact shrink stack round-trip in reverse order.
+    let idx = expected.len()
+    while idx > 1u64 {
+        idx -= 1u64
+        let s = chain.shrink()
+        assert s.slice(doc) == expected[idx - 1u64]
+    }
+    let back_to_caret = chain.shrink()
+    assert back_to_caret == ByteSpan { lo: 34u64, hi: 34u64 }
+    assert !chain.can_shrink()
+    assert chain.shrink() == back_to_caret
+}
+
+test "SelectionChain handles member chains, strings, brackets, and nested blocks" {
+    let doc = "let r = items[idx].name;"
+    // Caret inside `idx` (at 15).
+    let h = selection_hierarchy(doc, 15u64)
+    assert h.len() >= 5u64
+    assert h[0].slice(doc) == "idx"
+    assert h[1].slice(doc) == "[idx]"
+    assert h[2].slice(doc) == "items[idx]"
+    assert h[3].slice(doc) == "items[idx].name"
+    assert h[4].slice(doc) == doc
+
+    // Caret inside a string literal `"hello world"`.
+    let sdoc = "log(\"hello world\")"
+    let sh = selection_hierarchy(sdoc, 7u64)
+    assert sh[0].slice(sdoc) == "hello"
+    assert sh[1].slice(sdoc) == "hello world"
+    assert sh[2].slice(sdoc) == "\"hello world\""
+    assert sh[3].slice(sdoc) == "(\"hello world\")"
+    assert sh[4].slice(sdoc) == sdoc
+}
+
+test "SelectionChain respects strings and comments without mispairing inner brackets" {
+    let doc = "fn f() {\n    // ignored ) bracket\n    let s = \"fake ( brace }\";\n    return (1 + 2);\n}"
+    // Caret on `2` inside `(1 + 2)`.
+    let pos = 80u64
+    assert doc[pos..pos + 1u64] == "2"
+    let c = SelectionChain.new(pos)
+    assert c.expand(doc).slice(doc) == "2"
+    assert c.expand(doc).slice(doc) == "1 + 2"
+    assert c.expand(doc).slice(doc) == "(1 + 2)"
+    assert c.expand(doc).slice(doc) == "return (1 + 2);"
+    assert c.expand(doc).slice(doc) == "    return (1 + 2);"
+    let inner_block = c.expand(doc)
+    assert inner_block.slice(doc).starts_with("// ignored")
+    assert c.expand(doc).slice(doc).starts_with("{\n")
+    assert c.expand(doc) == ByteSpan { lo: 0u64, hi: doc.len() }
+
+    // Caret on `ignored` inside `// ignored ) bracket`.
+    let cc = SelectionChain.new(18u64)
+    assert cc.expand(doc).slice(doc) == "ignored"
+    assert cc.expand(doc).slice(doc) == "ignored ) bracket"
+    assert cc.expand(doc).slice(doc) == "// ignored ) bracket"
+}
+
+test "SelectionChain handles multi-byte utf-8 and crlf boundaries" {
+    let doc = "let msg = \"caf\u{e9} \u{1f600}\";\r\n"
+    let c = SelectionChain.new(14u64)
+    let s1 = c.expand(doc)
+    assert s1.slice(doc) == "caf\u{e9}"
+    let s2 = c.expand(doc)
+    assert s2.slice(doc) == "caf\u{e9} \u{1f600}"
+    let s3 = c.expand(doc)
+    assert s3.slice(doc) == "\"caf\u{e9} \u{1f600}\""
+    let s4 = c.expand(doc)
+    assert s4.slice(doc) == "let msg = \"caf\u{e9} \u{1f600}\";"
+    assert c.shrink() == s3
+    assert c.shrink() == s2
+    assert c.shrink() == s1
+}
+
+test "lsp textDocument/selectionRange json parser and encoder round trip" {
+    let doc = "foo(bar)"
+    let json = "[{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":7}},\"parent\":{\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":8}},\"parent\":{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":8}}}}}]"
+    let .Some(chains) = decode_selection_ranges(json) else {
+        assert false
+        return
+    }
+    assert chains.len() == 1u64
+    assert chains[0].ranges.len() == 3u64
+    let spans = selection_chain_to_bytes(doc, chains[0], .Utf16)
+    assert spans.len() == 3u64
+    assert spans[0].slice(doc) == "bar"
+    assert spans[1].slice(doc) == "(bar)"
+    assert spans[2].slice(doc) == "foo(bar)"
+
+    // Encode back and re-decode.
+    let re_json = encode_selection_ranges(chains)
+    let .Some(chains2) = decode_selection_ranges(re_json) else {
+        assert false
+        return
+    }
+    assert chains2 == chains
+    assert decode_selection_ranges("null").is_none()
+    assert lsp_selection_bytes_at(doc, json, 0u64, .Utf16) == .Some(spans)
+}
+
+test "selectionRange rejects invalid chains without changing cursor indices" {
+    let range = "{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":2}}"
+    let wrong_parent = "{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":4}}"
+    let entry = "{\"range\":${range}}"
+    assert decode_selection_ranges("[{},${entry}]").is_none()
+    assert decode_selection_ranges("[{\"range\":${range},\"parent\":{}}]").is_none()
+    assert decode_selection_ranges("[{\"range\":${range},\"parent\":{\"range\":${wrong_parent}}}]").is_none()
+    let .Some(second) = lsp_selection_bytes_at("abc", "[${entry},${entry}]", 1u64, .Utf16) else {
+        assert false
+        return
+    }
+    assert second == [ByteSpan { lo: 1u64, hi: 2u64 }]
+}
+
+test "detect_links extracts http and https urls and strips trailing punctuation cleanly" {
+    let line = "See (https://example.com/docs/v1?q=a), http://localhost:8080/api! and https://en.wikipedia.org/wiki/Blood_(language)."
+    let links = detect_links(line)
+    assert links.len() == 3u64
+
+    assert links[0].kind == .Https
+    assert links[0].target == "https://example.com/docs/v1?q=a"
+    assert line[links[0].byte_start..links[0].byte_end] == links[0].target
+
+    assert links[1].kind == .Http
+    assert links[1].target == "http://localhost:8080/api"
+    assert line[links[1].byte_start..links[1].byte_end] == links[1].target
+
+    assert links[2].kind == .Https
+    assert links[2].target == "https://en.wikipedia.org/wiki/Blood_(language)"
+    assert line[links[2].byte_start..links[2].byte_end] == links[2].target
+}
+
+test "detect_links decodes file:// uris with fragments and line:col suffixes" {
+    let text = "Open file:///C:/Users/dev/My%20App/main.blood#L42C7 or file:///home/alice/lib.rs:19:4."
+    let links = detect_links(text)
+    assert links.len() == 2u64
+
+    assert links[0].kind == .FileUri
+    assert links[0].target == "C:\\Users\\dev\\My App\\main.blood"
+    assert links[0].line == .Some(42u64)
+    assert links[0].col == .Some(7u64)
+    assert text[links[0].byte_start..links[0].byte_end] == "file:///C:/Users/dev/My%20App/main.blood#L42C7"
+
+    assert links[1].kind == .FileUri
+    assert links[1].target == "/home/alice/lib.rs"
+    assert links[1].line == .Some(19u64)
+    assert links[1].col == .Some(4u64)
+    assert text[links[1].byte_start..links[1].byte_end] == "file:///home/alice/lib.rs:19:4"
+}
+
+test "detect_links extracts windows and posix compiler file:line:col and path(line,col) links" {
+    let log = "C:\\Users\\playz\\repo\\src\\main.blood:42:7: error: bad type\n/home/ci/proj/lib.c:10: error\n./mods/smartnav/smartnav.blood:125\nC:\\src\\app.cpp(120,5): error C2065\nsrc/widget.ts(15, 8) warning\nSee mods/smartnav/README.md for details."
+    let links = detect_links(log)
+    assert links.len() == 6u64
+
+    assert links[0].kind == .Path && links[0].target == "C:\\Users\\playz\\repo\\src\\main.blood"
+    assert links[0].line == .Some(42u64) && links[0].col == .Some(7u64)
+    assert log[links[0].byte_start..links[0].byte_end] == "C:\\Users\\playz\\repo\\src\\main.blood:42:7"
+
+    assert links[1].kind == .Path && links[1].target == "/home/ci/proj/lib.c"
+    assert links[1].line == .Some(10u64) && links[1].col.is_none()
+
+    assert links[2].kind == .Path && links[2].target == "./mods/smartnav/smartnav.blood"
+    assert links[2].line == .Some(125u64) && links[2].col.is_none()
+
+    assert links[3].kind == .Path && links[3].target == "C:\\src\\app.cpp"
+    assert links[3].line == .Some(120u64) && links[3].col == .Some(5u64)
+    assert log[links[3].byte_start..links[3].byte_end] == "C:\\src\\app.cpp(120,5)"
+
+    assert links[4].kind == .Path && links[4].target == "src/widget.ts"
+    assert links[4].line == .Some(15u64) && links[4].col == .Some(8u64)
+    assert log[links[4].byte_start..links[4].byte_end] == "src/widget.ts(15, 8)"
+
+    assert links[5].kind == .Path && links[5].target == "mods/smartnav/README.md"
+    assert links[5].line.is_none() && links[5].col.is_none()
+}
+
+test "detect_links ignores non-links and link_at resolves cursor hit testing" {
+    let text = "time 12:34:56 addr 127.0.0.1:8080 host localhost:3000 ratio yes/no path C:/dev/app.blood:8:3"
+    let links = detect_links(text)
+    assert links.len() == 1u64
+    assert links[0].target == "C:/dev/app.blood"
+    assert links[0].line == .Some(8u64)
+    assert links[0].col == .Some(3u64)
+    assert link_at(text, links[0].byte_start) == .Some(links[0].clone())
+    assert link_at(text, 0u64).is_none()
+    assert link_at(text, 25u64).is_none()
+}
+
+test "detect_links handles assignment prefixes and validates location numbers" {
+    let text = "url=https://example.com?q=one source=./build/run:4 C:\\src\\a.cpp:0 file://LOCALHOST/tmp/src.c:8"
+    let links = detect_links(text)
+    assert links.len() == 3u64
+    assert links[0].target == "https://example.com?q=one"
+    assert links[1].target == "./build/run"
+    assert links[1].line == .Some(4u64)
+    assert links[2].target == "/tmp/src.c"
+    assert links[2].line == .Some(8u64)
+}
+
+test "perf: large-buffer scan stays fast across linked tags, selection expand, and link detection" {
+    provide { std.sys.Clock.Live } {
+        // Build a >120 KB HTML buffer.
+        let html = ""
+        std.text.reserve(mut html, 240_000u64)
+        html.push("<section id=\"root\">")
+        let i: u64 = 0u64
+        while i < 1700u64 {
+            html.push("<div class=\"row\" data-meta=\"</a>\"><span>item</span><img src=\"x.png\"></div>\n")
+            i += 1u64
+        }
+        html.push("</section>")
+        assert html.len() > 120_000u64
+
+        // Build a terminal log with 3,600 links.
+        let logs = ""
+        std.text.reserve(mut logs, 240_000u64)
+        let k: u64 = 0u64
+        while k < 1800u64 {
+            logs.push("INFO ok 127.0.0.1:8080 https://example.com/build/123, C:\\repo\\src\\mod.blood:14:2: note\n")
+            k += 1u64
+        }
+
+        // Build a large code buffer for repeated selection expansion.
+        let code = ""
+        std.text.reserve(mut code, 180_000u64)
+        code.push("fn big() {\n")
+        let m: u64 = 0u64
+        while m < 1500u64 {
+            code.push("    let acc = obj.step(alpha, \"val (ignored)\"); // note )\n")
+            m += 1u64
+        }
+        code.push("}\n")
+
+        let t0 = std.time.Timer.start()
+        let .Some(root_pair) = linked_tag_ranges(html, 3u64, .Html) else {
+            assert false
+            return
+        }
+        assert root_pair.paired
+        assert root_pair.open_name.slice(html) == "section"
+        assert root_pair.close_name.slice(html) == "section"
+
+        let detected = detect_links(logs)
+        assert detected.len() == 3600u64
+
+        let chain = SelectionChain.new(34u64)
+        assert chain.expand(code).slice(code) == "alpha"
+        assert chain.expand(code).slice(code) == "alpha, \"val (ignored)\""
+        assert chain.expand(code).slice(code) == "(alpha, \"val (ignored)\")"
+        assert chain.expand(code).slice(code) == "step(alpha, \"val (ignored)\")"
+        assert chain.expand(code).slice(code) == "obj.step(alpha, \"val (ignored)\")"
+        assert chain.shrink().slice(code) == "step(alpha, \"val (ignored)\")"
+
+        let elapsed_ms = t0.elapsed_ms()
+        assert elapsed_ms < 2_000u64
+    }
+}

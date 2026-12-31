@@ -1,0 +1,1426 @@
+/// Test coverage model for Aorta: single-pass LCOV (`lcov.info`) parser with duplicate `SF:`
+/// merging, Windows/POSIX path normalization, per-file gutter marks with O(log n) viewport queries,
+/// and a bottom-up directory/file coverage summary tree with compact badges and color tiers.
+/// All persisted state is plain owned data (`std.Storable`).
+namespace aorta.coverage
+
+// ---------------------------------------------------------------------------------------------
+// Public types
+
+/// Per-line gutter coverage state.
+/// - `Covered(hits)`: executable line hit at least once (and all branches on it taken, if any).
+/// - `Uncovered`: executable line with 0 hits (and 0 branches taken).
+/// - `PartialBranch(taken, total)`: line with branches where not all branches were taken.
+@derive(Copy, Eq)
+pub enum LineCoverage {
+    Covered(u64)
+    Uncovered
+    PartialBranch(u64, u64)
+}
+
+/// One gutter indicator entry for a 1-based source line.
+@derive(Copy, Eq)
+pub struct GutterMark {
+    pub line: u64
+    pub state: LineCoverage
+}
+
+/// Line, branch, and function coverage totals for a file, folder, or workspace.
+@derive(Copy, Eq)
+pub struct CoverageStats {
+    pub lines_found: u64 = 0
+    pub lines_hit: u64 = 0
+    pub branches_found: u64 = 0
+    pub branches_hit: u64 = 0
+    pub functions_found: u64 = 0
+    pub functions_hit: u64 = 0
+}
+
+/// Color/severity tier for coverage percentage badges.
+/// - `High`: >= 80.0%
+/// - `Medium`: >= 50.0% and < 80.0%
+/// - `Low`: < 50.0%
+@derive(Copy, Eq)
+pub enum CoverageTier {
+    High
+    Medium
+    Low
+}
+
+/// Formatted badge text, semantic tier, and packed sRGB color (`0xRRGGBB`).
+@derive(Eq)
+pub struct CoverageBadge {
+    pub text: str
+    pub tier: CoverageTier
+    pub color: u32
+}
+
+/// Function coverage entry merged across `FN:` and `FNDA:` records.
+@derive(Eq)
+pub struct FunctionCoverage {
+    pub name: str
+    pub line: u64 = 0
+    pub hits: u64 = 0
+}
+
+/// Branch coverage entry merged across `BRDA:` records.
+@derive(Copy, Eq)
+pub struct BranchCoverage {
+    pub line: u64
+    pub block: u64
+    pub branch: u64
+    pub hits: u64 = 0
+}
+
+/// Per-line hit entry stored internally for accurate duplicate `SF:` merging.
+@derive(Copy, Eq)
+struct LineHit {
+    line: u64
+    hits: u64
+}
+
+/// Coverage data for a single normalized source file.
+@derive(Eq)
+pub struct FileCoverage {
+    pub path: str
+    pub marks: Vec<GutterMark> = []
+    pub stats: CoverageStats = CoverageStats {}
+    lines: Vec<LineHit> = []
+    branches: Vec<BranchCoverage> = []
+    functions: Vec<FunctionCoverage> = []
+    summary_lf: u64 = 0
+    summary_lh: u64 = 0
+    summary_fnf: u64 = 0
+    summary_fnh: u64 = 0
+    summary_brf: u64 = 0
+    summary_brh: u64 = 0
+    has_da: bool = false
+    has_fn: bool = false
+    has_br: bool = false
+}
+
+/// Summary metrics returned by `merge_lcov` / `parse_lcov_with_report`.
+@derive(Copy, Eq)
+pub struct ParseReport {
+    pub records: u64 = 0
+    pub merged_duplicates: u64 = 0
+    pub da_records: u64 = 0
+    pub brda_records: u64 = 0
+    pub fn_records: u64 = 0
+    pub fnda_records: u64 = 0
+    pub malformed_lines: u64 = 0
+}
+
+/// Workspace-wide coverage store kept sorted by normalized file path.
+/// Plain owned data (`Vec` of numbers, bools, and strings), satisfying `std.Storable`.
+@derive(Eq)
+pub struct CoverageStore {
+    files: Vec<FileCoverage> = []
+    pub malformed_lines: u64 = 0
+    pub records_parsed: u64 = 0
+}
+
+/// Sort order for sibling entries in `CoverageTree`.
+@derive(Copy, Eq)
+pub enum SortBy {
+    NameAsc
+    NameDesc
+    CoverageAsc
+    CoverageDesc
+}
+
+/// Options controlling `build_tree`.
+@derive(Copy, Eq)
+pub struct TreeOptions {
+    pub sort_by: SortBy = .NameAsc
+    pub uncovered_only: bool = false
+}
+
+/// Kind of node inside a `CoverageTree`.
+@derive(Copy, Eq)
+pub enum TreeNodeKind {
+    Folder
+    File
+}
+
+/// One row of a pre-order flattened coverage summary tree.
+@derive(Eq)
+pub struct CoverageTreeNode {
+    pub path: str
+    pub name: str
+    pub depth: u64
+    pub kind: TreeNodeKind
+    pub stats: CoverageStats
+    pub file_count: u64
+    pub badge: str
+    pub tier: CoverageTier
+    pub parent: Option<u64> = .None
+}
+
+/// Aggregated workspace coverage totals and pre-order flattened folder/file tree.
+@derive(Eq)
+pub struct CoverageTree {
+    pub total: CoverageStats
+    pub total_badge: str
+    pub total_tier: CoverageTier
+    pub file_count: u64
+    pub nodes: Vec<CoverageTreeNode> = []
+}
+
+// ---------------------------------------------------------------------------------------------
+// Badge colors and formatting
+
+pub const COLOR_HIGH: u32 = 0x3FB950u32
+pub const COLOR_MEDIUM: u32 = 0xD29922u32
+pub const COLOR_LOW: u32 = 0xF85149u32
+
+/// Compute percentage `hit / found * 100.0`, returning `0.0` when `found == 0`.
+pub fn ratio_percent(hit: u64, found: u64) -> f64 {
+    if found == 0u64 { return 0.0 }
+    let clamped = if hit > found { found } else { hit }
+    (clamped.to_f64() * 100.0) / found.to_f64()
+}
+
+/// Optional percentage; returns `.None` when `found == 0`.
+pub fn ratio_percent_opt(hit: u64, found: u64) -> Option<f64> {
+    if found == 0u64 { .None } else { .Some(ratio_percent(hit, found)) }
+}
+
+/// Line coverage percentage in `[0.0, 100.0]`.
+pub fn CoverageStats.line_percent(s: CoverageStats) -> f64 {
+    ratio_percent(s.lines_hit, s.lines_found)
+}
+
+/// Branch coverage percentage in `[0.0, 100.0]`.
+pub fn CoverageStats.branch_percent(s: CoverageStats) -> f64 {
+    ratio_percent(s.branches_hit, s.branches_found)
+}
+
+/// Function coverage percentage in `[0.0, 100.0]`.
+pub fn CoverageStats.function_percent(s: CoverageStats) -> f64 {
+    ratio_percent(s.functions_hit, s.functions_found)
+}
+
+/// Add another `CoverageStats` into `s` using saturating arithmetic.
+pub fn CoverageStats.merge(mut s: CoverageStats, other: CoverageStats) {
+    s.lines_found = s.lines_found.saturating_add(other.lines_found)
+    s.lines_hit = s.lines_hit.saturating_add(other.lines_hit)
+    s.branches_found = s.branches_found.saturating_add(other.branches_found)
+    s.branches_hit = s.branches_hit.saturating_add(other.branches_hit)
+    s.functions_found = s.functions_found.saturating_add(other.functions_found)
+    s.functions_hit = s.functions_hit.saturating_add(other.functions_hit)
+}
+
+/// Classify a coverage percentage into `.High (>= 80)`, `.Medium (>= 50)`, or `.Low (< 50)`.
+pub fn tier_for(percent: f64) -> CoverageTier {
+    if percent >= 80.0 {
+        .High
+    } else if percent >= 50.0 {
+        .Medium
+    } else {
+        .Low
+    }
+}
+
+/// Packed sRGB accent color (`0xRRGGBB`) for a coverage tier.
+pub fn tier_color(tier: CoverageTier) -> u32 {
+    match tier {
+        .High => COLOR_HIGH
+        .Medium => COLOR_MEDIUM
+        .Low => COLOR_LOW
+    }
+}
+
+/// Format tenths of a percent (`0..=1000`) as e.g. `"94.2%"`, `"100.0%"`, `"0.0%"`.
+priv fn format_tenths(tenths: u64) -> str {
+    let t = if tenths > 1000u64 { 1000u64 } else { tenths }
+    let whole = t / 10u64
+    let frac = t % 10u64
+    "${whole}.${frac}%"
+}
+
+/// Exact integer-rounded tenths of a percent for `(hit, found)`.
+priv fn ratio_tenths(hit: u64, found: u64) -> u64 {
+    if found == 0u64 { return 0u64 }
+    let clamped = if hit > found { found } else { hit }
+    if clamped <= u64.MAX / 1000u64 {
+        let half = found / 2u64
+        let num = clamped.saturating_mul(1000u64).saturating_add(half)
+        let q = num / found
+        if q > 1000u64 { 1000u64 } else { q }
+    } else {
+        let pct = (clamped.to_f64() * 100.0) / found.to_f64()
+        let v = (pct * 10.0 + 0.5).to_u64()
+        if v > 1000u64 { 1000u64 } else { v }
+    }
+}
+
+/// Format a floating-point coverage percentage as a compact badge like `"94.2%"`.
+pub fn format_percent(percent: f64) -> str {
+    let p = if percent < 0.0 { 0.0 } else if percent > 100.0 { 100.0 } else { percent }
+    let tenths = (p * 10.0 + 0.5).to_u64()
+    format_tenths(tenths)
+}
+
+/// Format a `(hit, found)` ratio as a compact badge like `"94.2%"` (or `"0.0%"` when `found == 0`).
+pub fn format_ratio(hit: u64, found: u64) -> str {
+    format_tenths(ratio_tenths(hit, found))
+}
+
+/// Build a full badge (`text`, `tier`, `color`) from a coverage percentage.
+pub fn badge_for_percent(percent: f64) -> CoverageBadge {
+    let tier = tier_for(percent)
+    CoverageBadge {
+        text: format_percent(percent)
+        tier
+        color: tier_color(tier)
+    }
+}
+
+/// Build a full badge (`text`, `tier`, `color`) from exact `(hit, found)` counts.
+pub fn badge_for_ratio(hit: u64, found: u64) -> CoverageBadge {
+    let pct = ratio_percent(hit, found)
+    let tier = tier_for(pct)
+    CoverageBadge {
+        text: format_ratio(hit, found)
+        tier
+        color: tier_color(tier)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows / POSIX path normalization
+
+priv fn is_ascii_upper(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+priv fn is_ascii_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+priv fn is_sep(b: u8) -> bool { b == 47u8 || b == 92u8 }
+
+/// Fast check for whether a path is already normalized (avoids allocation on the hot path).
+priv fn is_path_normalized(p: str) -> bool {
+    let n = p.len()
+    if n == 0u64 { return true }
+    // Uppercase Windows drive letter `C:`
+    if n >= 2u64 && is_ascii_upper(p.byte(0u64)) && p.byte(1u64) == 58u8 { return false }
+    // Bare Windows drive root `c:/` is already normalized
+    if n == 3u64 && is_ascii_alpha(p.byte(0u64)) && p.byte(1u64) == 58u8 && p.byte(2u64) == 47u8 { return true }
+    // Trailing slash (except lone "/")
+    if n > 1u64 && p.byte(n - 1u64) == 47u8 { return false }
+    // Leading "./"
+    if n >= 2u64 && p.byte(0u64) == 46u8 && p.byte(1u64) == 47u8 { return false }
+    if n == 1u64 && p.byte(0u64) == 46u8 { return false }
+    let i: u64 = 0u64
+    let prev: u8 = 0u8
+    while i < n {
+        let b = p.byte(i)
+        if b == 92u8 { return false }
+        if b == 47u8 && prev == 47u8 { return false }
+        if b == 46u8 && (i == 0u64 || prev == 47u8) {
+            // Check "." or ".." segment
+            if i + 1u64 == n || p.byte(i + 1u64) == 47u8 { return false }
+            if i + 1u64 < n && p.byte(i + 1u64) == 46u8 {
+                if i + 2u64 == n || p.byte(i + 2u64) == 47u8 { return false }
+            }
+        }
+        prev = b
+        i += 1u64
+    }
+    true
+}
+
+/// Normalize a Windows or POSIX path:
+/// - Converts `\` to `/`
+/// - Lowercases Windows drive letter (`C:\foo` -> `c:/foo`)
+/// - Collapses repeated `/`
+/// - Resolves `.` and `..` segments cleanly (preserving leading `..` on relative paths)
+/// - Strips trailing `/` (except for bare `/` or drive root `c:/`)
+/// - Strips leading `./`
+pub fn normalize_path(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    if is_path_normalized(path) { return path.clone() }
+
+    // Detect Windows drive prefix `X:`
+    let prefix = ""
+    let is_abs = false
+    let pos: u64 = 0u64
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == 58u8 {
+        let dl = path.byte(0u64)
+        let lower = if is_ascii_upper(dl) { dl + 32u8 } else { dl }
+        let buf = std.bytes.Bytes.with_capacity(2u64)
+        buf.push_byte(lower)
+        buf.push_byte(58u8)
+        prefix = try { buf.to_str()? } catch { _ => "" }
+        pos = 2u64
+        if pos < n && is_sep(path.byte(pos)) {
+            is_abs = true
+            while pos < n && is_sep(path.byte(pos)) { pos += 1u64 }
+        }
+    } else if is_sep(path.byte(0u64)) {
+        is_abs = true
+        while pos < n && is_sep(path.byte(pos)) { pos += 1u64 }
+    }
+
+    let segs: Vec<str> = []
+    while pos < n {
+        while pos < n && is_sep(path.byte(pos)) { pos += 1u64 }
+        if pos >= n { break }
+        let start = pos
+        while pos < n && !is_sep(path.byte(pos)) { pos += 1u64 }
+        let slen = pos - start
+        if slen == 1u64 && path.byte(start) == 46u8 {
+            // Skip "."
+            continue
+        }
+        if slen == 2u64 && path.byte(start) == 46u8 && path.byte(start + 1u64) == 46u8 {
+            // Pop previous segment if possible
+            if segs.len() > 0u64 && segs[segs.len() - 1u64] != ".." {
+                let _ = segs.try_pop()
+            } else if !is_abs {
+                segs.push("..")
+            }
+            continue
+        }
+        segs.push(path[start..pos].clone())
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    if !prefix.is_empty() {
+        out.push_str(prefix)
+    }
+    if is_abs {
+        out.push_byte(47u8)
+    }
+    let i: u64 = 0u64
+    while i < segs.len() {
+        if i > 0u64 { out.push_byte(47u8) }
+        out.push_str(segs[i])
+        i += 1u64
+    }
+    try { out.to_str()? } catch { _ => path.clone() }
+}
+
+/// Normalize `path` and strip a leading workspace `root` prefix when present.
+pub fn relative_path(path: str, root: str) -> str {
+    let np = normalize_path(path)
+    let nr = normalize_path(root)
+    if nr.is_empty() || nr == "/" { return np }
+    if np == nr { return "" }
+    if np.starts_with(nr) {
+        let rlen = nr.len()
+        if rlen > 0u64 && nr.byte(rlen - 1u64) == 47u8 {
+            return np[rlen..np.len()].clone()
+        }
+        if np.len() > rlen && np.byte(rlen) == 47u8 {
+            return np[(rlen + 1u64)..np.len()].clone()
+        }
+    }
+    np
+}
+
+/// Extract the basename (last segment after `/`) from a normalized path.
+priv fn basename_of(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    let i = n
+    while i > 0u64 && path.byte(i - 1u64) != 47u8 { i -= 1u64 }
+    path[i..n].clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Internal low-level parsing helpers (single-pass, zero-allocation)
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Trim trailing `\r` and leading/trailing ASCII spaces/tabs inside byte range `[lo, hi)`.
+priv fn trim_range(s: str, lo: u64, hi: u64) -> (u64, u64) {
+    let l = lo
+    let h = hi
+    while h > l {
+        let b = s.byte(h - 1u64)
+        if b == 13u8 || b == 32u8 || b == 9u8 { h -= 1u64 } else { break }
+    }
+    while l < h {
+        let b = s.byte(l)
+        if b == 32u8 || b == 9u8 { l += 1u64 } else { break }
+    }
+    (l, h)
+}
+
+/// Parse an unsigned base-10 integer starting at `lo` up to `hi`, saturating on overflow.
+/// Returns `(value, next_pos, ok)`.
+priv fn parse_u64_range(s: str, start: u64, hi: u64) -> (u64, u64, bool) {
+    let i = start
+    while i < hi && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+    let digits_start = i
+    let val: u64 = 0u64
+    let max_div10 = u64.MAX / 10u64
+    let max_rem = u64.MAX % 10u64
+    let sat = false
+    while i < hi {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { break }
+        let d = (b - 48u8).to_u64()
+        if sat || val > max_div10 || (val == max_div10 && d > max_rem) {
+            val = u64.MAX
+            sat = true
+        } else {
+            val = val * 10u64 + d
+        }
+        i += 1u64
+    }
+    if i == digits_start {
+        (0u64, i, false)
+    } else {
+        (val, i, true)
+    }
+}
+
+/// Find byte `needle` inside `s[lo..hi]`, returning its index or `hi` if absent.
+priv fn find_byte(s: str, lo: u64, hi: u64, needle: u8) -> u64 {
+    let i = lo
+    while i < hi {
+        if s.byte(i) == needle { return i }
+        i += 1u64
+    }
+    hi
+}
+
+/// True when `s[lo..hi]` starts with ASCII literal `prefix`.
+priv fn slice_starts_with(s: str, lo: u64, hi: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if hi - lo < plen { return false }
+    let i: u64 = 0u64
+    while i < plen {
+        if s.byte(lo + i) != prefix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// True when `s[lo..hi]` equals ASCII literal `lit`.
+priv fn slice_eq(s: str, lo: u64, hi: u64, lit: str) -> bool {
+    if hi - lo != lit.len() { return false }
+    slice_starts_with(s, lo, hi, lit)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Internal sorting / merging helpers for per-file records
+
+priv fn sort_and_merge_lines(mut lines: Vec<LineHit>) {
+    let n = lines.len()
+    if n <= 1u64 { return }
+    let sorted = true
+    let has_dup = false
+    let i: u64 = 1u64
+    while i < n {
+        if lines[i].line < lines[i - 1u64].line {
+            sorted = false
+            break
+        }
+        if lines[i].line == lines[i - 1u64].line {
+            has_dup = true
+        }
+        i += 1u64
+    }
+    if !sorted {
+        lines.sort_by(|a: LineHit, b: LineHit| -> std.Ordering { a.line.cmp(b.line) })
+        has_dup = true
+    }
+    if !has_dup { return }
+    let out: Vec<LineHit> = Vec.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let cur = lines[j]
+        if out.len() > 0u64 && out[out.len() - 1u64].line == cur.line {
+            let last = out.len() - 1u64
+            out[last].hits = out[last].hits.saturating_add(cur.hits)
+        } else {
+            out.push(cur)
+        }
+        j += 1u64
+    }
+    lines = move out
+}
+
+priv fn branch_cmp(a: BranchCoverage, b: BranchCoverage) -> std.Ordering {
+    if a.line != b.line { return a.line.cmp(b.line) }
+    if a.block != b.block { return a.block.cmp(b.block) }
+    a.branch.cmp(b.branch)
+}
+
+priv fn sort_and_merge_branches(mut branches: Vec<BranchCoverage>) {
+    let n = branches.len()
+    if n <= 1u64 { return }
+    let sorted = true
+    let has_dup = false
+    let i: u64 = 1u64
+    while i < n {
+        let o = branch_cmp(branches[i - 1u64], branches[i])
+        if o is .Greater {
+            sorted = false
+            break
+        }
+        if o is .Equal {
+            has_dup = true
+        }
+        i += 1u64
+    }
+    if !sorted {
+        branches.sort_by(|a: BranchCoverage, b: BranchCoverage| -> std.Ordering { branch_cmp(a, b) })
+        has_dup = true
+    }
+    if !has_dup { return }
+    let out: Vec<BranchCoverage> = Vec.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let cur = branches[j]
+        if out.len() > 0u64 {
+            let last = out.len() - 1u64
+            let prev = out[last]
+            if prev.line == cur.line && prev.block == cur.block && prev.branch == cur.branch {
+                out[last].hits = prev.hits.saturating_add(cur.hits)
+                j += 1u64
+                continue
+            }
+        }
+        out.push(cur)
+        j += 1u64
+    }
+    branches = move out
+}
+
+priv fn sort_and_merge_functions(mut fns: Vec<FunctionCoverage>) {
+    let n = fns.len()
+    if n <= 1u64 { return }
+    // Merge by function name using a local map while preserving first non-zero line.
+    let idx_map = Map.new<str, u64>()
+    let out: Vec<FunctionCoverage> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let f = fns[i]
+        if idx_map.lookup_str(f.name) is .Some(pos) {
+            out[pos].hits = out[pos].hits.saturating_add(f.hits)
+            if out[pos].line == 0u64 && f.line > 0u64 {
+                out[pos].line = f.line
+            }
+        } else {
+            idx_map.insert(f.name.clone(), out.len())
+            out.push(FunctionCoverage { name: f.name.clone(), line: f.line, hits: f.hits })
+        }
+        i += 1u64
+    }
+    fns = move out
+}
+
+/// Rebuild `marks` (sorted strictly ascending by line) and `stats` from raw merged tables.
+priv fn finalize_file(mut fc: FileCoverage) {
+    sort_and_merge_lines(mut fc.lines)
+    sort_and_merge_branches(mut fc.branches)
+    sort_and_merge_functions(mut fc.functions)
+
+    let marks: Vec<GutterMark> = Vec.with_capacity(fc.lines.len())
+    let li: u64 = 0u64
+    let bi: u64 = 0u64
+    let lcount = fc.lines.len()
+    let bcount = fc.branches.len()
+    let lines_hit: u64 = 0u64
+    let br_hit: u64 = 0u64
+
+    // Two-pointer merge over sorted `lines` and sorted `branches` in O(L + B).
+    while li < lcount || bi < bcount {
+        let cur_line: u64 = if li < lcount && bi < bcount {
+            if fc.lines[li].line <= fc.branches[bi].line { fc.lines[li].line } else { fc.branches[bi].line }
+        } else if li < lcount {
+            fc.lines[li].line
+        } else {
+            fc.branches[bi].line
+        }
+
+        let has_line = false
+        let line_hits: u64 = 0u64
+        if li < lcount && fc.lines[li].line == cur_line {
+            has_line = true
+            line_hits = fc.lines[li].hits
+            if line_hits > 0u64 { lines_hit += 1u64 }
+            li += 1u64
+        }
+
+        let br_total: u64 = 0u64
+        let br_taken: u64 = 0u64
+        let br_max_hits: u64 = 0u64
+        while bi < bcount && fc.branches[bi].line == cur_line {
+            let bh = fc.branches[bi].hits
+            br_total += 1u64
+            if bh > 0u64 {
+                br_taken += 1u64
+                br_hit += 1u64
+                if bh > br_max_hits { br_max_hits = bh }
+            }
+            bi += 1u64
+        }
+
+        let state: LineCoverage = if br_total > 0u64 {
+            if br_taken == br_total {
+                let effective = if line_hits > 0u64 { line_hits } else if br_max_hits > 0u64 { br_max_hits } else { 1u64 }
+                .Covered(effective)
+            } else if br_taken > 0u64 || line_hits > 0u64 {
+                .PartialBranch(br_taken, br_total)
+            } else {
+                .Uncovered
+            }
+        } else if has_line && line_hits > 0u64 {
+            .Covered(line_hits)
+        } else {
+            .Uncovered
+        }
+
+        marks.push(GutterMark { line: cur_line, state })
+    }
+
+    let fn_found = fc.functions.len()
+    let fn_hit: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < fn_found {
+        if fc.functions[fi].hits > 0u64 { fn_hit += 1u64 }
+        fi += 1u64
+    }
+
+    let final_lf = if fc.has_da { lcount } else { fc.summary_lf }
+    let final_lh = if fc.has_da {
+        lines_hit
+    } else if fc.summary_lh > fc.summary_lf {
+        fc.summary_lf
+    } else {
+        fc.summary_lh
+    }
+    let final_brf = if fc.has_br { bcount } else { fc.summary_brf }
+    let final_brh = if fc.has_br {
+        br_hit
+    } else if fc.summary_brh > fc.summary_brf {
+        fc.summary_brf
+    } else {
+        fc.summary_brh
+    }
+    let final_fnf = if fc.has_fn { fn_found } else { fc.summary_fnf }
+    let final_fnh = if fc.has_fn {
+        fn_hit
+    } else if fc.summary_fnh > fc.summary_fnf {
+        fc.summary_fnf
+    } else {
+        fc.summary_fnh
+    }
+
+    fc.marks = move marks
+    fc.stats = CoverageStats {
+        lines_found: final_lf
+        lines_hit: final_lh
+        branches_found: final_brf
+        branches_hit: final_brh
+        functions_found: final_fnf
+        functions_hit: final_fnh
+    }
+}
+
+/// Merge summary-only `LF`/`LH`/`FNF`/`FNH`/`BRF`/`BRH` values from one `SF:` record.
+priv fn commit_summary(
+    mut fc: FileCoverage,
+    saw_lf: bool, lf: u64,
+    saw_lh: bool, lh: u64,
+    saw_fnf: bool, fnf: u64,
+    saw_fnh: bool, fnh: u64,
+    saw_brf: bool, brf: u64,
+    saw_brh: bool, brh: u64
+) {
+    if saw_lf && lf > fc.summary_lf { fc.summary_lf = lf }
+    if saw_lh { fc.summary_lh = fc.summary_lh.saturating_add(lh) }
+    if saw_fnf && fnf > fc.summary_fnf { fc.summary_fnf = fnf }
+    if saw_fnh { fc.summary_fnh = fc.summary_fnh.saturating_add(fnh) }
+    if saw_brf && brf > fc.summary_brf { fc.summary_brf = brf }
+    if saw_brh { fc.summary_brh = fc.summary_brh.saturating_add(brh) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CoverageStore construction, LCOV parser, and O(log n) queries
+
+/// Create an empty coverage store.
+pub fn CoverageStore.new() -> CoverageStore {
+    CoverageStore {}
+}
+
+/// Number of distinct normalized source files in `store`.
+pub fn CoverageStore.file_count(store: CoverageStore) -> u64 {
+    store.files.len()
+}
+
+/// Remove all coverage data from `store`.
+pub fn CoverageStore.clear(mut store: CoverageStore) {
+    store.files.clear()
+    store.malformed_lines = 0u64
+    store.records_parsed = 0u64
+}
+
+/// Binary search index of normalized `path` in `store.files`.
+priv fn file_lower_bound(store: CoverageStore, path: str) -> u64 {
+    let lo: u64 = 0u64
+    let hi = store.files.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if store.files[mid].path < path { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Find file index by path (normalizes only when needed).
+priv fn find_file_index(store: CoverageStore, path: str) -> Option<u64> {
+    if is_path_normalized(path) {
+        let idx = file_lower_bound(store, path)
+        if idx < store.files.len() && store.files[idx].path == path {
+            .Some(idx)
+        } else {
+            .None
+        }
+    } else {
+        let norm = normalize_path(path)
+        let idx = file_lower_bound(store, norm)
+        if idx < store.files.len() && store.files[idx].path == norm {
+            .Some(idx)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Binary search index of the first `GutterMark` with `mark.line >= target_line`.
+priv fn mark_lower_bound(marks: [GutterMark], target_line: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = marks.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if marks[mid].line < target_line { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// O(log F + log n + k) viewport query returning all gutter marks for `path` with
+/// `first_line <= mark.line <= last_line` (1-based inclusive).
+pub fn gutter_marks_in_range(
+    store: CoverageStore,
+    path: str,
+    first_line: u64,
+    last_line: u64
+) -> Vec<GutterMark> {
+    let out: Vec<GutterMark> = []
+    if first_line > last_line { return out }
+    let fidx = find_file_index(store, path)
+    if fidx is .Some(fi) {
+        let marks: [GutterMark] = store.files[fi].marks.view_of()
+        let i = mark_lower_bound(marks, first_line)
+        while i < marks.len && marks[i].line <= last_line {
+            out.push(marks[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// O(log F + log n) lookup for a single line's coverage state (1-based line number).
+pub fn line_coverage(store: CoverageStore, path: str, line: u64) -> Option<LineCoverage> {
+    let fidx = find_file_index(store, path)
+    if fidx is .Some(fi) {
+        let marks: [GutterMark] = store.files[fi].marks.view_of()
+        let i = mark_lower_bound(marks, line)
+        if i < marks.len && marks[i].line == line {
+            return .Some(marks[i].state)
+        }
+    }
+    .None
+}
+
+/// Summary stats for one file (path normalized automatically).
+pub fn file_stats(store: CoverageStore, path: str) -> Option<CoverageStats> {
+    let fidx = find_file_index(store, path)
+    if fidx is .Some(fi) { .Some(store.files[fi].stats) } else { .None }
+}
+
+/// All gutter marks for one file, ascending by 1-based line number.
+pub fn file_marks(store: CoverageStore, path: str) -> Vec<GutterMark> {
+    let out: Vec<GutterMark> = []
+    let fidx = find_file_index(store, path)
+    if fidx is .Some(fi) {
+        for m in store.files[fi].marks { out.push(m) }
+    }
+    out
+}
+
+/// All normalized file paths stored in `store`, ascending.
+pub fn file_paths(store: CoverageStore) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(store.files.len())
+    for fc in store.files { out.push(fc.path.clone()) }
+    out
+}
+
+/// Function coverage records for one file (path normalized automatically).
+pub fn file_functions(store: CoverageStore, path: str) -> Vec<FunctionCoverage> {
+    let out: Vec<FunctionCoverage> = []
+    let fidx = find_file_index(store, path)
+    if fidx is .Some(fi) {
+        for f in store.files[fi].functions {
+            out.push(FunctionCoverage { name: f.name.clone(), line: f.line, hits: f.hits })
+        }
+    }
+    out
+}
+
+/// Branch coverage records for one file (path normalized automatically).
+pub fn file_branches(store: CoverageStore, path: str) -> Vec<BranchCoverage> {
+    let out: Vec<BranchCoverage> = []
+    let fidx = find_file_index(store, path)
+    if fidx is .Some(fi) {
+        for b in store.files[fi].branches { out.push(b) }
+    }
+    out
+}
+
+/// Aggregated coverage totals across every file in `store`.
+pub fn workspace_stats(store: CoverageStore) -> CoverageStats {
+    let total = CoverageStats {}
+    for fc in store.files {
+        total.merge(fc.stats)
+    }
+    total
+}
+
+/// Remove one file from `store`. Returns true if it was present.
+pub fn remove_file(mut store: CoverageStore, path: str) -> bool {
+    let fidx = find_file_index(store, path)
+    if fidx is .Some(target) {
+        let next: Vec<FileCoverage> = Vec.with_capacity(store.files.len() - 1u64)
+        let old = std.mem.take(mut store.files)
+        let i: u64 = 0u64
+        for fc in move old {
+            if i != target { next.push(move fc) }
+            i += 1u64
+        }
+        store.files = move next
+        true
+    } else {
+        false
+    }
+}
+
+/// Parse an LCOV (`lcov.info`) payload and merge it into `store`.
+/// Handles CRLF/LF, duplicate `SF:` records (summing hit counts), Windows/POSIX path
+/// normalization, summary-only records, and malformed/truncated lines safely.
+pub fn merge_lcov(mut store: CoverageStore, text: str) -> ParseReport {
+    let report = ParseReport {}
+    let n = text.len()
+    if n == 0u64 { return report }
+
+    // Index existing files by normalized path for O(1) lookup while merging.
+    let path_idx = Map.new<str, u64>()
+    let dirty: Vec<bool> = Vec.filled(store.files.len(), false)
+    let ei: u64 = 0u64
+    while ei < store.files.len() {
+        path_idx.insert(store.files[ei].path.clone(), ei)
+        ei += 1u64
+    }
+
+    let in_record = false
+    let cur_idx: u64 = 0u64
+    let saw_lf = false; let cur_lf: u64 = 0u64
+    let saw_lh = false; let cur_lh: u64 = 0u64
+    let saw_fnf = false; let cur_fnf: u64 = 0u64
+    let saw_fnh = false; let cur_fnh: u64 = 0u64
+    let saw_brf = false; let cur_brf: u64 = 0u64
+    let saw_brh = false; let cur_brh: u64 = 0u64
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_start = pos
+        let line_end = find_byte(text, pos, n, 10u8)
+        pos = if line_end < n { line_end + 1u64 } else { n }
+
+        let (lo, hi) = trim_range(text, line_start, line_end)
+        if lo == hi { continue }
+
+        let first = text.byte(lo)
+        // `end_of_record`
+        if first == 101u8 && slice_eq(text, lo, hi, "end_of_record") {
+            if in_record {
+                commit_summary(
+                    mut store.files[cur_idx],
+                    saw_lf, cur_lf, saw_lh, cur_lh,
+                    saw_fnf, cur_fnf, saw_fnh, cur_fnh,
+                    saw_brf, cur_brf, saw_brh, cur_brh
+                )
+                in_record = false
+            }
+            saw_lf = false; cur_lf = 0u64
+            saw_lh = false; cur_lh = 0u64
+            saw_fnf = false; cur_fnf = 0u64
+            saw_fnh = false; cur_fnh = 0u64
+            saw_brf = false; cur_brf = 0u64
+            saw_brh = false; cur_brh = 0u64
+            continue
+        }
+
+        let colon = find_byte(text, lo, hi, 58u8)
+        if colon >= hi {
+            report.malformed_lines += 1u64
+            continue
+        }
+        let val_lo = colon + 1u64
+        let tag_len = colon - lo
+
+        // Fast dispatch on first byte + tag length
+        if tag_len == 2u64 && first == 83u8 && text.byte(lo + 1u64) == 70u8 {
+            // SF:<path>
+            if in_record {
+                // Previous record lacked `end_of_record`; flush summary safely.
+                commit_summary(
+                    mut store.files[cur_idx],
+                    saw_lf, cur_lf, saw_lh, cur_lh,
+                    saw_fnf, cur_fnf, saw_fnh, cur_fnh,
+                    saw_brf, cur_brf, saw_brh, cur_brh
+                )
+            }
+            saw_lf = false; cur_lf = 0u64
+            saw_lh = false; cur_lh = 0u64
+            saw_fnf = false; cur_fnf = 0u64
+            saw_fnh = false; cur_fnh = 0u64
+            saw_brf = false; cur_brf = 0u64
+            saw_brh = false; cur_brh = 0u64
+
+            let (p_lo, p_hi) = trim_range(text, val_lo, hi)
+            if p_lo == p_hi {
+                in_record = false
+                report.malformed_lines += 1u64
+                continue
+            }
+            let raw_path = text[p_lo..p_hi].clone()
+            let norm = normalize_path(raw_path)
+            if norm.is_empty() {
+                in_record = false
+                report.malformed_lines += 1u64
+                continue
+            }
+            report.records += 1u64
+            if path_idx.lookup_str(norm) is .Some(existing) {
+                cur_idx = existing
+                dirty[cur_idx] = true
+                report.merged_duplicates += 1u64
+            } else {
+                cur_idx = store.files.len()
+                path_idx.insert(norm.clone(), cur_idx)
+                store.files.push(FileCoverage { path: norm })
+                dirty.push(true)
+            }
+            in_record = true
+            continue
+        }
+
+        if !in_record {
+            // Ignore orphan records outside an SF: block (count TN: test name as valid metadata)
+            if tag_len == 2u64 && first == 84u8 && text.byte(lo + 1u64) == 78u8 {
+                continue
+            }
+            report.malformed_lines += 1u64
+            continue
+        }
+
+        if tag_len == 2u64 && first == 68u8 && text.byte(lo + 1u64) == 65u8 {
+            // DA:<line>,<hits>[,<checksum>]
+            let c1 = find_byte(text, val_lo, hi, 44u8)
+            if c1 >= hi { report.malformed_lines += 1u64; continue }
+            let (line_no, _, ok1) = parse_u64_range(text, val_lo, c1)
+            let c2 = find_byte(text, c1 + 1u64, hi, 44u8)
+            let (hits, _, ok2) = parse_u64_range(text, c1 + 1u64, c2)
+            if !ok1 || !ok2 || line_no == 0u64 {
+                report.malformed_lines += 1u64
+                continue
+            }
+            store.files[cur_idx].lines.push(LineHit { line: line_no, hits })
+            store.files[cur_idx].has_da = true
+            report.da_records += 1u64
+        } else if tag_len == 4u64 && first == 66u8 && slice_eq(text, lo, colon, "BRDA") {
+            // BRDA:<line>,<block>,<branch>,<taken|->
+            let c1 = find_byte(text, val_lo, hi, 44u8)
+            if c1 >= hi { report.malformed_lines += 1u64; continue }
+            let c2 = find_byte(text, c1 + 1u64, hi, 44u8)
+            if c2 >= hi { report.malformed_lines += 1u64; continue }
+            let c3 = find_byte(text, c2 + 1u64, hi, 44u8)
+            if c3 >= hi { report.malformed_lines += 1u64; continue }
+            let (line_no, _, ok1) = parse_u64_range(text, val_lo, c1)
+            let (block, _, ok2) = parse_u64_range(text, c1 + 1u64, c2)
+            let (branch, _, ok3) = parse_u64_range(text, c2 + 1u64, c3)
+            let (t_lo, t_hi) = trim_range(text, c3 + 1u64, hi)
+            if !ok1 || !ok2 || !ok3 || line_no == 0u64 || t_lo == t_hi {
+                report.malformed_lines += 1u64
+                continue
+            }
+            let hits: u64 = 0u64
+            let ok4 = true
+            if t_hi - t_lo == 1u64 && text.byte(t_lo) == 45u8 {
+                hits = 0u64
+            } else {
+                let (h, _, h_ok) = parse_u64_range(text, t_lo, t_hi)
+                hits = h
+                ok4 = h_ok
+            }
+            if !ok4 { report.malformed_lines += 1u64; continue }
+            store.files[cur_idx].branches.push(BranchCoverage { line: line_no, block, branch, hits })
+            store.files[cur_idx].has_br = true
+            report.brda_records += 1u64
+        } else if tag_len == 2u64 && first == 70u8 && text.byte(lo + 1u64) == 78u8 {
+            // FN:<line>,<name>
+            let c1 = find_byte(text, val_lo, hi, 44u8)
+            if c1 >= hi { report.malformed_lines += 1u64; continue }
+            let (line_no, _, ok1) = parse_u64_range(text, val_lo, c1)
+            let (n_lo, n_hi) = trim_range(text, c1 + 1u64, hi)
+            if !ok1 || n_lo == n_hi { report.malformed_lines += 1u64; continue }
+            let fname = text[n_lo..n_hi].clone()
+            store.files[cur_idx].functions.push(FunctionCoverage { name: fname, line: line_no, hits: 0u64 })
+            store.files[cur_idx].has_fn = true
+            report.fn_records += 1u64
+        } else if tag_len == 4u64 && first == 70u8 && slice_eq(text, lo, colon, "FNDA") {
+            // FNDA:<hits>,<name>
+            let c1 = find_byte(text, val_lo, hi, 44u8)
+            if c1 >= hi { report.malformed_lines += 1u64; continue }
+            let (hits, _, ok1) = parse_u64_range(text, val_lo, c1)
+            let (n_lo, n_hi) = trim_range(text, c1 + 1u64, hi)
+            if !ok1 || n_lo == n_hi { report.malformed_lines += 1u64; continue }
+            let fname = text[n_lo..n_hi].clone()
+            store.files[cur_idx].functions.push(FunctionCoverage { name: fname, line: 0u64, hits })
+            store.files[cur_idx].has_fn = true
+            report.fnda_records += 1u64
+        } else if tag_len == 2u64 && first == 76u8 && text.byte(lo + 1u64) == 70u8 {
+            let (v, _, ok) = parse_u64_range(text, val_lo, hi)
+            if ok { saw_lf = true; cur_lf = v } else { report.malformed_lines += 1u64 }
+        } else if tag_len == 2u64 && first == 76u8 && text.byte(lo + 1u64) == 72u8 {
+            let (v, _, ok) = parse_u64_range(text, val_lo, hi)
+            if ok { saw_lh = true; cur_lh = v } else { report.malformed_lines += 1u64 }
+        } else if tag_len == 3u64 && first == 70u8 && slice_eq(text, lo, colon, "FNF") {
+            let (v, _, ok) = parse_u64_range(text, val_lo, hi)
+            if ok { saw_fnf = true; cur_fnf = v } else { report.malformed_lines += 1u64 }
+        } else if tag_len == 3u64 && first == 70u8 && slice_eq(text, lo, colon, "FNH") {
+            let (v, _, ok) = parse_u64_range(text, val_lo, hi)
+            if ok { saw_fnh = true; cur_fnh = v } else { report.malformed_lines += 1u64 }
+        } else if tag_len == 3u64 && first == 66u8 && slice_eq(text, lo, colon, "BRF") {
+            let (v, _, ok) = parse_u64_range(text, val_lo, hi)
+            if ok { saw_brf = true; cur_brf = v } else { report.malformed_lines += 1u64 }
+        } else if tag_len == 3u64 && first == 66u8 && slice_eq(text, lo, colon, "BRH") {
+            let (v, _, ok) = parse_u64_range(text, val_lo, hi)
+            if ok { saw_brh = true; cur_brh = v } else { report.malformed_lines += 1u64 }
+        } else if tag_len == 2u64 && first == 84u8 && text.byte(lo + 1u64) == 78u8 {
+            // Optional test name metadata `TN:`
+            continue
+        } else {
+            report.malformed_lines += 1u64
+        }
+    }
+
+    // Handle truncated file missing trailing `end_of_record`.
+    if in_record {
+        commit_summary(
+            mut store.files[cur_idx],
+            saw_lf, cur_lf, saw_lh, cur_lh,
+            saw_fnf, cur_fnf, saw_fnh, cur_fnh,
+            saw_brf, cur_brf, saw_brh, cur_brh
+        )
+    }
+
+    // Finalize every touched file (sort/merge duplicates and compute marks & stats).
+    let fi: u64 = 0u64
+    while fi < store.files.len() {
+        if dirty[fi] { finalize_file(mut store.files[fi]) }
+        fi += 1u64
+    }
+
+    // Keep `store.files` sorted by normalized path for O(log F) lookups.
+    let fcount = store.files.len()
+    let sorted = true
+    let si: u64 = 1u64
+    while si < fcount {
+        if store.files[si].path < store.files[si - 1u64].path {
+            sorted = false
+            break
+        }
+        si += 1u64
+    }
+    if !sorted {
+        store.files.sort_by(|a: FileCoverage, b: FileCoverage| -> std.Ordering { a.path.cmp(b.path) })
+    }
+
+    store.malformed_lines = store.malformed_lines.saturating_add(report.malformed_lines)
+    store.records_parsed = store.records_parsed.saturating_add(report.records)
+    report
+}
+
+/// Convenience parser returning a populated `CoverageStore`.
+pub fn parse_lcov(text: str) -> CoverageStore {
+    let store = CoverageStore.new()
+    let _ = merge_lcov(mut store, text)
+    store
+}
+
+/// Parse an LCOV payload and return both the store and the detailed parse report.
+pub fn parse_lcov_with_report(text: str) -> (CoverageStore, ParseReport) {
+    let store = CoverageStore.new()
+    let report = merge_lcov(mut store, text)
+    (store, report)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Directory & file coverage summary tree
+
+struct BuildFolder {
+    path: str
+    name: str
+    stats: CoverageStats = CoverageStats {}
+    file_count: u64 = 0
+    child_folders: Vec<u64> = []
+    child_files: Vec<u64> = []
+}
+
+struct BuildFile {
+    path: str
+    name: str
+    stats: CoverageStats
+}
+
+struct EmitEntry {
+    is_folder: bool
+    index: u64
+    name: str
+    pct: f64
+}
+
+/// True when a file has any uncovered lines (or uncovered branches/functions when lines == 0).
+pub fn has_uncovered(s: CoverageStats) -> bool {
+    if s.lines_found > 0u64 {
+        s.lines_hit < s.lines_found
+    } else if s.branches_found > 0u64 {
+        s.branches_hit < s.branches_found
+    } else if s.functions_found > 0u64 {
+        s.functions_hit < s.functions_found
+    } else {
+        false
+    }
+}
+
+priv fn sort_emit_entries(mut entries: Vec<EmitEntry>, sort_by: SortBy) {
+    match sort_by {
+        .NameAsc => {
+            entries.sort_by(|a: EmitEntry, b: EmitEntry| -> std.Ordering {
+                if a.is_folder != b.is_folder {
+                    return if a.is_folder { .Less } else { .Greater }
+                }
+                a.name.cmp(b.name)
+            })
+        }
+        .NameDesc => {
+            entries.sort_by(|a: EmitEntry, b: EmitEntry| -> std.Ordering {
+                if a.is_folder != b.is_folder {
+                    return if a.is_folder { .Less } else { .Greater }
+                }
+                b.name.cmp(a.name)
+            })
+        }
+        .CoverageAsc => {
+            entries.sort_by(|a: EmitEntry, b: EmitEntry| -> std.Ordering {
+                if a.pct < b.pct { return .Less }
+                if a.pct > b.pct { return .Greater }
+                if a.is_folder != b.is_folder {
+                    return if a.is_folder { .Less } else { .Greater }
+                }
+                a.name.cmp(b.name)
+            })
+        }
+        .CoverageDesc => {
+            entries.sort_by(|a: EmitEntry, b: EmitEntry| -> std.Ordering {
+                if a.pct > b.pct { return .Less }
+                if a.pct < b.pct { return .Greater }
+                if a.is_folder != b.is_folder {
+                    return if a.is_folder { .Less } else { .Greater }
+                }
+                a.name.cmp(b.name)
+            })
+        }
+    }
+}
+
+/// Bottom-up rollup of `stats` and `file_count` from children into folder `fid`.
+priv fn rollup_folder(mut folders: Vec<BuildFolder>, files: [BuildFile], fid: u64) {
+    let total = CoverageStats {}
+    let fcount: u64 = 0u64
+
+    let cfi: u64 = 0u64
+    let cf_len = folders[fid].child_folders.len()
+    while cfi < cf_len {
+        let child = folders[fid].child_folders[cfi]
+        rollup_folder(mut folders, files, child)
+        total.merge(folders[child].stats)
+        fcount = fcount.saturating_add(folders[child].file_count)
+        cfi += 1u64
+    }
+
+    let cxi: u64 = 0u64
+    let cx_len = folders[fid].child_files.len()
+    while cxi < cx_len {
+        let fidx = folders[fid].child_files[cxi]
+        total.merge(files[fidx].stats)
+        fcount = fcount.saturating_add(1u64)
+        cxi += 1u64
+    }
+
+    folders[fid].stats = total
+    folders[fid].file_count = fcount
+}
+
+/// Pre-order emission of folder `fid`'s children sorted according to `sort_by`.
+priv fn emit_folder_children(
+    folders: [BuildFolder],
+    files: [BuildFile],
+    fid: u64,
+    depth: u64,
+    parent: Option<u64>,
+    sort_by: SortBy,
+    mut out: Vec<CoverageTreeNode>
+) {
+    let entries: Vec<EmitEntry> = []
+    for child in folders[fid].child_folders {
+        let cf = folders[child]
+        entries.push(EmitEntry {
+            is_folder: true
+            index: child
+            name: cf.name.clone()
+            pct: cf.stats.line_percent()
+        })
+    }
+    for fidx in folders[fid].child_files {
+        let bf = files[fidx]
+        entries.push(EmitEntry {
+            is_folder: false
+            index: fidx
+            name: bf.name.clone()
+            pct: bf.stats.line_percent()
+        })
+    }
+    sort_emit_entries(mut entries, sort_by)
+
+    for e in entries {
+        if e.is_folder {
+            let cf = folders[e.index]
+            let pct = cf.stats.line_percent()
+            let row_idx = out.len()
+            out.push(CoverageTreeNode {
+                path: cf.path.clone()
+                name: cf.name.clone()
+                depth
+                kind: .Folder
+                stats: cf.stats
+                file_count: cf.file_count
+                badge: format_ratio(cf.stats.lines_hit, cf.stats.lines_found)
+                tier: tier_for(pct)
+                parent
+            })
+            emit_folder_children(folders, files, e.index, depth + 1u64, .Some(row_idx), sort_by, mut out)
+        } else {
+            let bf = files[e.index]
+            let pct = bf.stats.line_percent()
+            out.push(CoverageTreeNode {
+                path: bf.path.clone()
+                name: bf.name.clone()
+                depth
+                kind: .File
+                stats: bf.stats
+                file_count: 1u64
+                badge: format_ratio(bf.stats.lines_hit, bf.stats.lines_found)
+                tier: tier_for(pct)
+                parent
+            })
+        }
+    }
+}
+
+/// Build a bottom-up aggregated directory/file coverage summary tree from `store`.
+/// Applies `opts.uncovered_only` filtering (pruning empty folders) and `opts.sort_by` ordering.
+pub fn build_tree(store: CoverageStore, opts: TreeOptions) -> CoverageTree {
+    let folders: Vec<BuildFolder> = [BuildFolder { path: "", name: "" }]
+    let folder_map = Map.new<str, u64>()
+    let bfiles: Vec<BuildFile> = []
+
+    for fc in store.files {
+        if opts.uncovered_only && !has_uncovered(fc.stats) {
+            continue
+        }
+        let path = fc.path
+        let n = path.len()
+        let parent_id: u64 = 0u64
+
+        // Create/reuse ancestor folder nodes for every "/" boundary.
+        let seg_start: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            if path.byte(i) == 47u8 {
+                if i > seg_start {
+                    let dir_path = path[0u64..i]
+                    if folder_map.lookup_str(dir_path) is .Some(existing) {
+                        parent_id = existing
+                    } else {
+                        let fid = folders.len()
+                        let seg_name = path[seg_start..i].clone()
+                        folders[parent_id].child_folders.push(fid)
+                        folders.push(BuildFolder { path: dir_path.clone(), name: seg_name })
+                        folder_map.insert(dir_path.clone(), fid)
+                        parent_id = fid
+                    }
+                }
+                seg_start = i + 1u64
+            }
+            i += 1u64
+        }
+
+        let bidx = bfiles.len()
+        bfiles.push(BuildFile {
+            path: path.clone()
+            name: basename_of(path)
+            stats: fc.stats
+        })
+        folders[parent_id].child_files.push(bidx)
+    }
+
+    rollup_folder(mut folders, bfiles.view_of(), 0u64)
+
+    let nodes: Vec<CoverageTreeNode> = []
+    emit_folder_children(
+        folders.view_of(),
+        bfiles.view_of(),
+        0u64,
+        0u64,
+        .None,
+        opts.sort_by,
+        mut nodes
+    )
+
+    let total = folders[0u64].stats
+    let total_pct = total.line_percent()
+    CoverageTree {
+        total
+        total_badge: format_ratio(total.lines_hit, total.lines_found)
+        total_tier: tier_for(total_pct)
+        file_count: folders[0u64].file_count
+        nodes: move nodes
+    }
+}
+
+/// Find a node in `tree` by its normalized path (folder or file).
+pub fn find_tree_node(tree: CoverageTree, path: str) -> Option<u64> {
+    let norm = normalize_path(path)
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].path == norm { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}

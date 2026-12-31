@@ -1,0 +1,435 @@
+namespace aorta.profiles
+
+priv fn needs_storable<T: std.Storable>() {}
+
+test "Profile and ProfileStore satisfy std.Storable and start with immutable default" {
+    needs_storable<Profile>()
+    needs_storable<ProfileStore>()
+    needs_storable<WorkspaceBinding>()
+    needs_storable<SnippetEntry>()
+    needs_storable<ProfileError>()
+
+    let store = ProfileStore.new()
+    assert store.len() == 1
+    assert store.active_id() == DEFAULT_PROFILE_ID
+    let def = store.active_profile()
+    assert def.id == DEFAULT_PROFILE_ID
+    assert def.name == DEFAULT_PROFILE_NAME
+    assert def.is_default
+    assert store.contains_id("default")
+    assert store.contains_name("default")
+    assert store.contains_name("  DEFAULT ")
+}
+
+test "default profile cannot be deleted, renamed, or updated" {
+    let store = ProfileStore.new()
+
+    let del_err: Option<ProfileError> = try { let _ = store.delete_profile("default")?; .None } catch { e => .Some(e) }
+    match del_err {
+        .Some(e) => assert e.kind == .CannotModifyDefault
+        .None => assert false
+    }
+
+    let ren_err: Option<ProfileError> = try { let _ = store.rename_profile("default", "Custom")?; .None } catch { e => .Some(e) }
+    match ren_err {
+        .Some(e) => assert e.kind == .CannotModifyDefault
+        .None => assert false
+    }
+
+    let upd_err: Option<ProfileError> = try {
+        let _ = store.update_profile("default", ProfileUpdate { icon: .Some("flame") })?
+        .None
+    } catch { e => .Some(e) }
+    match upd_err {
+        .Some(e) => assert e.kind == .CannotModifyDefault
+        .None => assert false
+    }
+
+    assert store.len() == 1
+    assert store.default_profile().name == "Default"
+}
+
+test "create, read, list, update, duplicate, and switch profiles" {
+    let store = ProfileStore.new()
+    let work = store.create_profile_with(ProfileSpec {
+        name: "  Work  "
+        icon: .Some("briefcase")
+        settings: "{\"editor.tabSize\":2}"
+        keybindings: "[{\"key\":\"ctrl+k\",\"command\":\"save\"}]"
+        extensions: ["publisher.alpha", "Publisher.Alpha", "publisher.beta"]
+        snippets: [SnippetEntry { name: "blood.json", body: "{}" }]
+    })?
+
+    assert work.id == "work"
+    assert work.name == "Work"
+    assert work.icon == .Some("briefcase")
+    assert !work.is_default
+    assert work.extensions == ["publisher.alpha", "publisher.beta"]
+    assert store.len() == 2
+
+    let found = store.find_by_name("WORK")
+    assert found == .Some(work.clone())
+
+    let switched = store.switch_profile(work.id)?
+    assert switched.id == "work"
+    assert store.active_profile().id == "work"
+
+    let updated = store.update_profile(work.id, ProfileUpdate {
+        clear_icon: true
+        settings: .Some("{\"editor.tabSize\":4}")
+        tasks: .Some("{\"version\":\"2.0.0\"}")
+    })?
+    assert updated.icon is .None
+    assert updated.settings == "{\"editor.tabSize\":4}"
+    assert updated.tasks == .Some("{\"version\":\"2.0.0\"}")
+
+    let copy = store.duplicate_profile("default", "Default Copy")?
+    assert !copy.is_default
+    assert copy.id == "default-copy"
+    assert copy.settings == store.default_profile().settings
+    assert store.len() == 3
+}
+
+test "case-insensitive duplicate guard rejects colliding names across CRUD" {
+    let store = ProfileStore.new()
+    let p1 = store.create_profile("Data Science")?
+    let p2 = store.create_profile("Frontend")?
+
+    // Cannot create anything colliding with "Default" or "Data Science".
+    for bad_name in ["default", "DEFAULT", " data science ", "DATA SCIENCE"] {
+        let res: Option<ProfileError> = try { let _ = store.create_profile(bad_name)?; .None } catch { e => .Some(e) }
+        match res {
+            .Some(e) => assert e.kind == .DuplicateName
+            .None => assert false
+        }
+    }
+
+    // Cannot rename p2 to collide with p1 or Default.
+    let ren_dup: Option<ProfileError> = try { let _ = store.rename_profile(p2.id, "data science")?; .None } catch { e => .Some(e) }
+    match ren_dup {
+        .Some(e) => assert e.kind == .DuplicateName
+        .None => assert false
+    }
+
+    let dup_clone: Option<ProfileError> = try { let _ = store.duplicate_profile(p1.id, "FRONTEND")?; .None } catch { e => .Some(e) }
+    match dup_clone {
+        .Some(e) => assert e.kind == .DuplicateName
+        .None => assert false
+    }
+}
+
+test "same-profile case-only rename succeeds while empty or control names fail" {
+    let store = ProfileStore.new()
+    let p = store.create_profile("rustlab")?
+
+    let renamed = store.rename_profile(p.id, "RustLab")?
+    assert renamed.id == p.id
+    assert renamed.name == "RustLab"
+
+    let empty_err: Option<ProfileError> = try { let _ = store.create_profile("   \t  ")?; .None } catch { e => .Some(e) }
+    match empty_err {
+        .Some(e) => assert e.kind == .EmptyName
+        .None => assert false
+    }
+
+    let ctrl_err: Option<ProfileError> = try { let _ = store.create_profile("Bad\nName")?; .None } catch { e => .Some(e) }
+    match ctrl_err {
+        .Some(e) => assert e.kind == .InvalidFormat
+        .None => assert false
+    }
+}
+
+test "workspace binding normalizes Windows paths (drive case, slashes, dots, UNC)" {
+    assert normalize_workspace_path("c:\\Users\\Dev\\sub\\..\\repo\\") == "C:/Users/Dev/repo"
+    assert normalize_workspace_path("C:\\") == "C:/"
+    assert normalize_workspace_path("\\\\Server\\Share\\dir\\..\\proj\\") == "//Server/Share/proj"
+    assert is_windows_path("c:/work")
+    assert is_windows_path("\\\\host\\share")
+    assert same_workspace_path("C:\\Work\\MyApp\\", "c:/work/./other/../myapp")
+
+    let store = ProfileStore.new()
+    let rust = store.create_profile("Rust")?
+    store.bind_workspace("c:\\Work\\MyApp\\", rust.id)?
+
+    // Different casing, slashes, and dot segments resolve to the same bound profile.
+    assert store.bound_profile_id("C:/work/./sub/../myapp") == .Some(rust.id.clone())
+    assert store.profile_for_workspace("C:\\WORK\\MYAPP\\").id == rust.id
+    assert store.workspaces_for_profile(rust.id) == ["C:/Work/MyApp"]
+
+    // UNC path binding also matches case-insensitively across slash styles.
+    let web = store.create_profile("Web")?
+    store.bind_workspace("\\\\Files\\Team\\Frontend\\", web.id)?
+    assert store.profile_for_workspace("//files/team/frontend").id == web.id
+}
+
+test "workspace binding normalizes POSIX paths while preserving case sensitivity" {
+    assert normalize_workspace_path("/home/alice/dev/../repo/") == "/home/alice/repo"
+    assert normalize_workspace_path("///") == "/"
+    assert !is_windows_path("/home/alice/Repo")
+    assert !same_workspace_path("/home/alice/Repo", "/home/alice/repo")
+
+    let store = ProfileStore.new()
+    let a = store.create_profile("Alpha")?
+    let b = store.create_profile("Beta")?
+
+    store.bind_workspace("/home/alice/Repo/", a.id)?
+    store.bind_workspace("/home/alice/repo", b.id)?
+
+    assert store.profile_for_workspace("/home/alice/./Repo").id == a.id
+    assert store.profile_for_workspace("/home/alice/repo/").id == b.id
+    assert store.profile_for_workspace("/home/alice/unbound").id == DEFAULT_PROFILE_ID
+}
+
+test "workspace binding unwraps file:/// URIs and rejects invalid empty paths" {
+    assert normalize_workspace_path("file:///c:/Users/Dev/App/") == "C:/Users/Dev/App"
+    assert normalize_workspace_path("file:///home/dev/app/") == "/home/dev/app"
+    assert normalize_workspace_path("file://server/share/repo/") == "//server/share/repo"
+
+    let store = ProfileStore.new()
+    let p = store.create_profile("URI")?
+    store.bind_workspace("file:///c:/Users/Dev/App/", p.id)?
+    assert store.profile_for_workspace("C:\\Users\\Dev\\App").id == p.id
+
+    let bad: Option<ProfileError> = try { store.bind_workspace("   ", p.id)?; .None } catch { e => .Some(e) }
+    match bad {
+        .Some(e) => assert e.kind == .InvalidPath
+        .None => assert false
+    }
+}
+
+test "rebinding a workspace replaces its target cleanly without duplicates" {
+    let store = ProfileStore.new()
+    let p1 = store.create_profile("One")?
+    let p2 = store.create_profile("Two")?
+
+    store.bind_workspace("C:\\Projects\\Alpha\\", p1.id)?
+    assert store.workspaces_for_profile(p1.id) == ["C:/Projects/Alpha"]
+
+    store.bind_workspace("c:/projects/alpha", p2.id)?
+    assert store.bindings.len() == 1
+    assert store.workspaces_for_profile(p1.id) == []
+    assert store.workspaces_for_profile(p2.id) == ["C:/projects/alpha"]
+    assert store.profile_for_workspace("C:\\Projects\\Alpha").id == p2.id
+
+    assert store.unbind_workspace("C:/PROJECTS/ALPHA/")
+    assert !store.unbind_workspace("C:/PROJECTS/ALPHA/")
+    assert store.bound_profile_id("C:/Projects/Alpha") is .None
+    assert store.profile_for_workspace("C:/Projects/Alpha").id == DEFAULT_PROFILE_ID
+}
+
+test "deleting a profile rebinds its workspaces to default and resets active profile" {
+    let store = ProfileStore.new()
+    let rust = store.create_profile("Rust")?
+    let web = store.create_profile("Web")?
+
+    store.bind_workspace("C:\\Repos\\Kernel", rust.id)?
+    store.bind_workspace("/srv/www/site", web.id)?
+    let _ = store.switch_profile(rust.id)?
+    assert store.active_id() == rust.id
+
+    let deleted = store.delete_profile(rust.id)?
+    assert deleted.id == rust.id
+    assert !store.contains_id(rust.id)
+    assert store.active_id() == DEFAULT_PROFILE_ID
+    assert store.active_profile().is_default
+
+    // Bound workspace was cleanly rebound to `"default"`; unrelated workspace stayed on `web`.
+    assert store.bound_profile_id("c:/repos/kernel") == .Some(DEFAULT_PROFILE_ID)
+    assert store.profile_for_workspace("c:/repos/kernel").id == DEFAULT_PROFILE_ID
+    assert store.workspaces_for_profile(rust.id) == []
+    assert store.profile_for_workspace("/srv/www/site").id == web.id
+
+    // Can rebind that workspace to another profile later without stale entries.
+    store.bind_workspace("C:/Repos/Kernel", web.id)?
+    assert store.bindings.len() == 2
+    assert store.profile_for_workspace("C:\\Repos\\Kernel").id == web.id
+}
+
+test "portable .code-profile JSON export and import round-trips with UTF-8 BOM support" {
+    let original = Profile {
+        id: "systems"
+        name: "Systems — \"Nightly\""
+        icon: .Some("flame")
+        is_default: false
+        settings: "{\"editor.tabSize\":4,\"editor.formatOnSave\":true}"
+        keybindings: "[{\"key\":\"f5\",\"command\":\"workbench.action.debug.start\"}]"
+        extensions: ["rust-lang.rust-analyzer", "vadimcn.vscode-lldb"]
+        snippets: [
+            SnippetEntry { name: "rust.json", body: "{\"main\":{\"prefix\":\"fnm\",\"body\":[\"fn main() {}\"]}}" }
+        ]
+        tasks: .Some("{\"version\":\"2.0.0\",\"tasks\":[]}")
+        global_state: .Some("{\"storage\":{\"workbench.panel\":\"terminal\"}}")
+    }
+
+    let exported = export_code_profile(original.clone())
+    assert exported.ends_with("\n")
+    assert exported.contains("\"name\": \"Systems — \\\"Nightly\\\"\"")
+    assert exported.contains("\"icon\": \"flame\"")
+    assert exported.contains("\"extensions\":")
+
+    // Parse with an optional UTF-8 BOM prepended.
+    let parsed = parse_code_profile("\u{FEFF}${exported}")?
+    assert parsed.name == original.name
+    assert parsed.icon == original.icon
+    assert parsed.settings == original.settings
+    assert parsed.keybindings == original.keybindings
+    assert parsed.extensions == original.extensions
+    assert parsed.snippets == original.snippets
+    assert parsed.tasks == original.tasks
+    assert parsed.global_state == original.global_state
+}
+
+test "portable .code-profile import handles direct JSON objects and arrays" {
+    let direct = "{
+      \"name\": \"Direct Config\",
+      \"icon\": \"beaker\",
+      \"settings\": { \"editor.fontSize\": 16, \"editor.wordWrap\": \"on\" },
+      \"keybindings\": [{ \"key\": \"ctrl+s\", \"command\": \"workbench.action.files.save\" }],
+      \"extensions\": [\"a.one\", { \"identifier\": { \"id\": \"b.two\" } }, \"A.ONE\"],
+      \"snippets\": { \"python.json\": { \"p\": { \"prefix\": \"p\", \"body\": [\"print($$0)\"] } } }
+    }"
+
+    let store = ProfileStore.new()
+    let imported = store.import_code_profile(direct, .Reject)?
+    assert imported.name == "Direct Config"
+    assert imported.icon == .Some("beaker")
+    assert imported.settings.contains("\"editor.fontSize\":16")
+    assert imported.keybindings.contains("workbench.action.files.save")
+    assert imported.extensions == ["a.one", "b.two"]
+    assert imported.snippets.len() == 1
+    assert imported.snippets[0].name == "python.json"
+}
+
+test "portable .code-profile import enforces Reject, Rename, and Replace policies" {
+    let store = ProfileStore.new()
+    let existing = store.create_profile_with(ProfileSpec {
+        name: "Team"
+        settings: "{\"editor.tabSize\":4}"
+    })?
+    store.bind_workspace("/repos/team", existing.id)?
+
+    let incoming = export_code_profile(Profile {
+        id: "team"
+        name: "TEAM"
+        icon: .Some("rocket")
+        settings: "{\"editor.tabSize\":2}"
+    })
+
+    // 1. Reject fails on case-insensitive name collision.
+    let rej: Option<ProfileError> = try { let _ = store.import_code_profile(incoming, .Reject)?; .None } catch { e => .Some(e) }
+    match rej {
+        .Some(e) => assert e.kind == .DuplicateName
+        .None => assert false
+    }
+
+    // 2. Rename creates "TEAM (2)" while keeping original untouched.
+    let renamed = store.import_code_profile(incoming, .Rename)?
+    assert renamed.name == "TEAM (2)"
+    let .Some(kept) = store.get(existing.id) else { assert false; return }
+    assert kept.settings == "{\"editor.tabSize\":4}"
+
+    // 3. Replace updates the non-default profile in place and preserves workspace binding.
+    let replaced = store.import_code_profile(incoming, .Replace)?
+    assert replaced.id == existing.id
+    assert replaced.name == "TEAM"
+    assert replaced.icon == .Some("rocket")
+    assert replaced.settings == "{\"editor.tabSize\":2}"
+    assert store.profile_for_workspace("/repos/team").id == existing.id
+
+    // 4. Replace still refuses to overwrite immutable "default".
+    let def_payload = "{\"name\":\"default\",\"settings\":{\"editor.tabSize\":8}}"
+    let def_err: Option<ProfileError> = try { let _ = store.import_code_profile(def_payload, .Replace)?; .None } catch { e => .Some(e) }
+    match def_err {
+        .Some(e) => assert e.kind == .CannotModifyDefault
+        .None => assert false
+    }
+}
+
+test "portable .code-profile import rejects malformed JSON, missing name, and snippet traversal" {
+    let malformed: Option<ProfileError> = try { let _ = parse_code_profile("{bad json")?; .None } catch { e => .Some(e) }
+    match malformed {
+        .Some(e) => assert e.kind == .InvalidFormat
+        .None => assert false
+    }
+
+    let no_name: Option<ProfileError> = try { let _ = parse_code_profile("{\"settings\":{}}")?; .None } catch { e => .Some(e) }
+    match no_name {
+        .Some(e) => assert e.kind == .EmptyName
+        .None => assert false
+    }
+
+    let traversal = "{\"name\":\"Evil\",\"snippets\":{\"snippets\":{\"../../escape.json\":\"{}\"}}}"
+    let trav_err: Option<ProfileError> = try { let _ = parse_code_profile(traversal)?; .None } catch { e => .Some(e) }
+    match trav_err {
+        .Some(e) => assert e.kind == .InvalidFormat
+        .None => assert false
+    }
+}
+
+test "starter templates provide Default, Minimal, Rust / Systems, and Web / TypeScript" {
+    let list = builtin_templates()
+    assert list == [.Default, .Minimal, .RustSystems, .WebTypeScript]
+
+    assert TemplateKind.name(.Default) == "Default"
+    assert TemplateKind.name(.Minimal) == "Minimal"
+    assert TemplateKind.name(.RustSystems) == "Rust / Systems"
+    assert TemplateKind.name(.WebTypeScript) == "Web / TypeScript"
+
+    assert find_template_by_name("  rust / systems ") == .Some(.RustSystems)
+    assert find_template_by_name("WEB / TYPESCRIPT") == .Some(.WebTypeScript)
+    assert find_template_by_name("unknown") is .None
+
+    let store = ProfileStore.new()
+    let min_p = store.create_from_template(.Minimal, .None)?
+    let rust_p = store.create_from_template(.RustSystems, .None)?
+    let web_p = store.create_from_template(.WebTypeScript, .None)?
+    let def_copy = store.create_from_template(.Default, .Some("Baseline"))?
+
+    assert min_p.settings.contains("\"editor.minimap.enabled\": false")
+    assert rust_p.extensions.contains("rust-lang.rust-analyzer")
+    assert rust_p.snippets.len() == 1 && rust_p.snippets[0].name == "rust.json"
+    assert web_p.extensions.contains("esbenp.prettier-vscode")
+    assert web_p.settings.contains("\"editor.tabSize\": 2")
+    assert !def_copy.is_default && def_copy.name == "Baseline"
+
+    // Default template without custom_name is blocked by duplicate guard against built-in Default.
+    let dup_def: Option<ProfileError> = try { let _ = store.create_from_template(.Default, .None)?; .None } catch { e => .Some(e) }
+    match dup_def {
+        .Some(e) => assert e.kind == .DuplicateName
+        .None => assert false
+    }
+
+    // Every starter template exports as a valid `.code-profile` and imports cleanly.
+    for kind in list {
+        let json = template_code_profile(kind)
+        let parsed = parse_code_profile(json)?
+        assert parsed.name == TemplateKind.name(kind)
+    }
+}
+
+test "ProfileStore JSON serialization round-trips profiles, bindings, and active state" {
+    let store = ProfileStore.new()
+    let rust = store.create_from_template(.RustSystems, .None)?
+    let web = store.create_from_template(.WebTypeScript, .None)?
+    store.bind_workspace("C:\\src\\aorta\\", rust.id)?
+    store.bind_workspace("/opt/web-app/", web.id)?
+    let _ = store.switch_profile(rust.id)?
+
+    let json = store.to_json()
+    let restored = ProfileStore.from_json(json)?
+
+    assert restored.len() == 3
+    assert restored.active_id() == rust.id
+    assert restored.default_profile().is_default
+    assert restored.profile_for_workspace("c:/src/aorta").id == rust.id
+    assert restored.profile_for_workspace("/opt/web-app").id == web.id
+    assert restored.get(rust.id) == .Some(rust)
+    assert restored.get(web.id) == .Some(web)
+
+    // Store JSON missing `"default"` still restores immutable `"default"` and rebinds dangling IDs.
+    let minimal_json = "{\"version\":1,\"active_id\":\"ghost\",\"next_seq\":5,\"profiles\":[],\"bindings\":[{\"workspace_path\":\"C:\\\\ghost\",\"profile_id\":\"ghost\"}]}"
+    let healed = ProfileStore.from_json(minimal_json)?
+    assert healed.default_profile().is_default
+    assert healed.active_id() == DEFAULT_PROFILE_ID
+    assert healed.profile_for_workspace("c:/ghost").id == DEFAULT_PROFILE_ID
+}

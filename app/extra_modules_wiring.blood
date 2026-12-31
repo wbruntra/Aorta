@@ -1,10 +1,4 @@
-/// App wiring for headless modules present on this branch:
-/// - `aorta.ssh`: OpenSSH config parsing, host listing, and explicit launch request building.
-/// - `aorta.tasks`: `.vscode/tasks.json` loading, variable resolution, and problem-matcher ingestion.
-/// - `aorta.testtree`: Test Explorer state, filtering, tree building, and rerun planning.
-///
-/// Note: `mods/terminal` and `mods/workspaces` do not exist on base `581b50c1` (they live on
-/// `t3/aorta-batch-2026-12-26`), so only the 3 modules present in this worktree are wired here.
+/// App wiring for SSH, tasks, Test Explorer, TODOs, external terminals and workspace helpers.
 namespace aorta.app
 
 // ---- SSH (`aorta.ssh`) -----------------------------------------------------------------------
@@ -251,6 +245,45 @@ pub fn App.test_visible_tree(s: App) -> aorta.testtree.Tree {
     s.test_tree.tree(s.test_filter.clone())
 }
 
+pub struct TestExplorerRow {
+    pub node: aorta.testtree.TreeNode
+    pub badge: Option<aorta.testtree.Badge>
+    pub duration: Option<aorta.testtree.DurationPill>
+}
+
+pub struct TestExplorerView {
+    pub rows: Vec<TestExplorerRow>
+    pub counts: aorta.testtree.Counts
+    pub progress: aorta.testtree.SummaryBarGeometry
+    pub empty: aorta.testtree.EmptyState
+}
+
+/// Build the panel from the active filter. Queued ids are the cases the runner has yet to start.
+pub fn App.test_explorer_view(s: App, row_width: f32, bar_x: f32, bar_y: f32, bar_width: f32, queued: Vec<u64>) -> TestExplorerView {
+    let tree = s.test_visible_tree()
+    let counts = tree.nodes[0].counts
+    let rows: Vec<TestExplorerRow> = []
+    for node in move tree.rows() {
+        let badge: Option<aorta.testtree.Badge> = match node.status {
+            .Some(.Running) if queued.contains(node.case_id) => .Some(aorta.testtree.queued_badge())
+            .Some(status) => .Some(aorta.testtree.badge_for(status))
+            .None => .None
+        }
+        let duration: Option<aorta.testtree.DurationPill> = if node.duration_ms > 0u64 {
+            .Some(aorta.testtree.duration_pill(node.duration_ms, row_width))
+        } else {
+            .None
+        }
+        rows.push(TestExplorerRow { node: move node, badge, duration })
+    }
+    let empty = if counts.total == 0u64 {
+        aorta.testtree.empty_state(s.test_tree, s.test_filter)
+    } else {
+        aorta.testtree.EmptyState {}
+    }
+    TestExplorerView { rows, counts, progress: aorta.testtree.summary_bar(counts, bar_x, bar_y, bar_width), empty }
+}
+
 /// Compute a rerun plan (ignoring the view filter), mark matched cases as Running, and record count.
 pub fn App.test_rerun_plan(mut s: App, mode: aorta.testtree.Rerun) -> aorta.testtree.RerunPlan {
     let plan = s.test_tree.rerun(mode)
@@ -263,10 +296,28 @@ pub fn App.test_rerun_plan(mut s: App, mode: aorta.testtree.Rerun) -> aorta.test
 pub fn App.test_run_all_command(mut s: App) {
     let plan = s.test_rerun_plan(.All)
     if plan.is_empty() {
-        s.say("No tests registered.", false)
+        let empty = aorta.testtree.empty_state(s.test_tree, aorta.testtree.Filter.all())
+        s.say(empty.title, false)
     } else {
         s.say("Queued ${plan.len()} test(s) across ${plan.suites.len()} suite(s).", false)
     }
+}
+
+// ---- TODOs (`aorta.todos`) ---------------------------------------------------------------------
+
+pub struct TodosView {
+    pub pills: Vec<aorta.todos.TagPill>
+    pub groups: Vec<aorta.todos.FileGroup>
+}
+
+/// Refresh the open-buffer index on demand and use the active theme. Pills count all tags matching the query so a hidden
+/// tag still shows what its toggle would reveal. File counts reflect the enabled tags.
+pub fn App.todos_view(mut s: App, max_preview_chars: u64) -> TodosView {
+    s.nav_frame()
+    let available = aorta.todos.Filter { query: s.todos_filter.query.clone() }
+    let pills = aorta.todos.tag_pills(s.todos.counts(available), s.todos_filter, s.pal.dark)
+    let groups = aorta.todos.grouped_rows(s.todos, s.todos_filter, s.root, s.pal.dark, max_preview_chars)
+    TodosView { pills, groups }
 }
 
 // ---- Tests -------------------------------------------------------------------------------------
@@ -329,6 +380,81 @@ test "testtree wiring tracks suites, filters rows, and runs testing.runAll rerun
         assert after_ok.status == .Running
         assert s.notice.contains("Queued 3 test(s)")
     }
+}
+
+test "testtree explorer shows accessible badges, duration placement and filtered progress" {
+    let s = App {}
+    let passed = s.test_record("suite", "passes", .Passed, 1250, "")
+    let _ = s.test_record("suite", "fails", .Failed, 35, "expected token")
+    let _ = s.test_record("suite", "runs", .Running, 0, "")
+    let queued = s.test_record("suite", "waits", .Running, 0, "")
+    let _ = s.test_record("suite", "skips", .Skipped, 0, "")
+    let view = s.test_explorer_view(300.0, 10.0, 2.0, 100.0, [queued, passed])
+    assert view.rows.len() == 6 && view.rows[0].badge is .None
+    let kinds: Vec<aorta.testtree.BadgeKind> = [.Passed, .Failed, .Running, .Queued, .Skipped]
+    for i in 1..view.rows.len() {
+        let .Some(badge) = view.rows[i].badge else { assert false; return }
+        assert badge.kind == kinds[i - 1] && badge.label.len() > 0 && badge.glyph.len() > 0
+        assert aorta.testtree.Badge.contrast(badge) >= 4.5
+    }
+    let .Some(pill) = view.rows[1].duration else { assert false; return }
+    assert pill.text == "1.3 s" && pill.x + pill.w == 300.0 - aorta.testtree.ROW_PAD_X
+    assert view.rows[4].duration is .None
+    assert !view.empty.show && !view.progress.empty && view.counts.total == 5
+    assert view.progress.passed_x == 10.0 && view.progress.passed_w == 20.0
+    assert view.progress.running_x == 70.0 && view.progress.running_w == 40.0
+
+    s.test_set_filter(aorta.testtree.Filter.only(.Failed))
+    let failed = s.test_explorer_view(300.0, 10.0, 2.0, 100.0, [queued])
+    assert failed.rows.len() == 2 && failed.counts.total == 1 && failed.progress.failed_w == 100.0
+}
+
+test "testtree explorer distinguishes an empty registry from an empty filter" {
+    let s = App {}
+    let initial = s.test_explorer_view(300.0, 0.0, 0.0, 100.0, [])
+    assert initial.rows.is_empty() && initial.progress.empty && initial.empty.show
+    assert initial.empty.title == "No tests yet"
+    s.test_run_all_command()
+    assert s.notice == initial.empty.title
+
+    let _ = s.test_record("suite", "passes", .Passed, 12, "")
+    s.test_set_filter(aorta.testtree.Filter.only(.Failed))
+    let filtered = s.test_explorer_view(300.0, 0.0, 0.0, 100.0, [])
+    assert filtered.rows.is_empty() && filtered.progress.empty && filtered.empty.show
+    assert filtered.empty.title == "No matching tests"
+}
+
+test "todo panel uses indexed buffers, six semantic tags and UTF-8 file previews" {
+    let s = App { root: "/work" }
+    s.new_file()
+    s.bufs[0].path = .Some("/work/src/one.blood")
+    s.bufs[0].insert("// TODO: é🙂世界 abc\n// FIXME: repair\n// HACK: temporary\n")
+    s.new_file()
+    s.bufs[1].path = .Some("/work/src/two.blood")
+    s.bufs[1].insert("// BUG: reproduce\n// NOTE: explain\n// XXX: revisit\n")
+    let view = s.todos_view(4)
+    let labels = ["TODO", "FIXME", "HACK", "BUG", "NOTE", "XXX"]
+    assert view.pills.len() == 6 && view.groups.len() == 2
+    for i in 0..labels.len() {
+        let pill = view.pills[i]
+        let style = aorta.todos.tag_pill_style(pill.tag, s.pal.dark)
+        assert pill.label == labels[i] && pill.count == 1 && pill.enabled
+        assert pill.fg == style.fg && pill.bg == style.bg && pill.border == style.border
+    }
+    let first = view.groups[0]
+    assert first.rel_path == "src/one.blood" && first.count_text == "3" && first.rows.len() == 3
+    assert first.rows[0].preview == "é🙂世…" && first.rows[0].truncated
+    assert first.rows[0].aria_label.contains("Ln 1, Col 4")
+
+    s.todos_filter = aorta.todos.Filter.only(.Bug)
+    let filtered = s.todos_view(40)
+    assert !filtered.pills[0].enabled && filtered.pills[0].count == 1
+    assert filtered.groups.len() == 1 && filtered.groups[0].name == "two.blood"
+    assert filtered.groups[0].count_text == "1" && filtered.groups[0].rows[0].tag is .Bug
+
+    s.bufs[1].insert("// BUG: second issue\n")
+    let updated = s.todos_view(40)
+    assert updated.groups[0].count_text == "2" && updated.pills[3].count == 2
 }
 
 // ---- External terminal (`aorta.terminal`) & workspace helpers (`aorta.workspaces`) ----

@@ -1,0 +1,274 @@
+/// Buffer change navigation and single-hunk operations for inline Git peek.
+namespace aorta.git
+
+@derive(Copy, Eq, Show)
+pub enum PeekHunkKind { Added, Modified, Deleted }
+
+/// A zero-based line range. An empty range is the gap before `start`, which may be EOF.
+@derive(Copy, Eq, Show)
+pub struct PeekLineRange {
+    start: u64
+    count: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PeekHunk {
+    kind: PeekHunkKind
+    original: PeekLineRange
+    current: PeekLineRange
+    /// Buffer row for the peek zone, including a deletion after the last line.
+    anchor_line: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum HunkPeekMode { Inline, Unified }
+
+@derive(Copy, Eq, Show)
+pub enum HunkPeekAction { Stage, Revert, Previous, Next, ToggleView, Close }
+
+@derive(Eq, Show)
+pub struct HunkPeekRow {
+    kind: LineKind
+    text: str
+    /// Display line numbers are one-based. A missing side has no line number.
+    original_line: Option<u64> = .None
+    current_line: Option<u64> = .None
+}
+
+pub struct HunkPeekState {
+    hunks: Vec<PeekHunk> = []
+    selected: Option<u64> = .None
+    mode: HunkPeekMode = .Inline
+}
+
+priv const PEEK_CONTEXT: u64 = 3
+
+/// Byte offsets for physical lines, followed by EOF. Include newline bytes in line comparisons.
+priv fn peek_line_offsets(text: str) -> Vec<u64> {
+    let offsets: Vec<u64> = [0]
+    for i in 0..text.len() { if text.byte(i) == '\n' { offsets.push(i + 1) } }
+    if offsets[offsets.len() - 1] != text.len() { offsets.push(text.len()) }
+    offsets
+}
+
+priv fn peek_lines_equal(a: str, old: Vec<u64>, i: u64, b: str, fresh: Vec<u64>, j: u64) -> bool {
+    a[old[i]..old[i + 1]] == b[fresh[j]..fresh[j + 1]]
+}
+
+priv fn peek_line_ids(mut ids: Map<str, u64>, text: str, offsets: Vec<u64>, from: u64, to: u64) -> Vec<u64> {
+    let lines: Vec<u64> = Vec.with_capacity(to - from)
+    for i in from..to {
+        let key = text[offsets[i]..offsets[i + 1]].clone()
+        if ids.lookup_str(key) is .Some(id) { lines.push(id) }
+        else {
+            let id = ids.len()
+            ids.insert(move key, id)
+            lines.push(id)
+        }
+    }
+    lines
+}
+
+/// Compute ordered change hunks between exact text snapshots. A BOM, CRLF and a final newline are
+/// part of the comparison so the same ranges can be used to edit the buffer or stage the bytes.
+pub fn compute_hunks(base_text: str, current_text: str) -> Vec<PeekHunk> {
+    let out: Vec<PeekHunk> = []
+    if base_text == current_text { return out }
+    let old = peek_line_offsets(base_text)
+    let fresh = peek_line_offsets(current_text)
+    let (n, m) = (old.len() - 1, fresh.len() - 1)
+    let head: u64 = 0
+    while head < n && head < m && peek_lines_equal(base_text, old, head, current_text, fresh, head) { head += 1 }
+    let (old_end, new_end) = (n, m)
+    while old_end > head && new_end > head && peek_lines_equal(base_text, old, old_end - 1, current_text, fresh, new_end - 1) {
+        old_end -= 1
+        new_end -= 1
+    }
+    let ids: Map<str, u64> = Map.new()
+    let a = peek_line_ids(mut ids, base_text, old, head, old_end)
+    let b = peek_line_ids(mut ids, current_text, fresh, head, new_end)
+    let edits = compare(a, b, ids.len())
+    let (i, j) = (0u64, 0u64)
+    while i < a.len() || j < b.len() {
+        let (old_start, new_start) = (i, j)
+        while i < a.len() && edits.old[i] { i += 1 }
+        while j < b.len() && edits.new[j] { j += 1 }
+        if i == old_start && j == new_start {
+            i += 1
+            j += 1
+            continue
+        }
+        let original = PeekLineRange { start: head + old_start, count: i - old_start }
+        let current = PeekLineRange { start: head + new_start, count: j - new_start }
+        let kind: PeekHunkKind = if original.count == 0 { .Added } else if current.count == 0 { .Deleted } else { .Modified }
+        let anchor_line = if current.start == m && m > 0 { m - 1 } else { current.start }
+        out.push(PeekHunk { kind, original, current, anchor_line })
+    }
+    out
+}
+
+/// Open only when the requested zero-based buffer row hits a change or deletion anchor.
+pub fn HunkPeekState.open(mut p: HunkPeekState, base_text: str, current_text: str, row: u64) -> bool {
+    p.close()
+    let hunks = compute_hunks(base_text, current_text)
+    for i in 0..hunks.len() {
+        let h = hunks[i]
+        let r = h.current
+        if row == h.anchor_line || (row >= r.start && (row - r.start < r.count || (r.count == 0 && row == r.start))) {
+            p.hunks = hunks
+            p.selected = .Some(i)
+            return true
+        }
+    }
+    false
+}
+
+pub fn HunkPeekState.current_hunk(p: HunkPeekState) -> Option<PeekHunk> {
+    let .Some(i) = p.selected else { return .None }
+    .Some(p.hunks[i])
+}
+
+pub fn HunkPeekState.next(mut p: HunkPeekState) {
+    let .Some(i) = p.selected else { return }
+    p.selected = .Some(if i + 1 == p.hunks.len() { 0 } else { i + 1 })
+}
+
+pub fn HunkPeekState.prev(mut p: HunkPeekState) {
+    let .Some(i) = p.selected else { return }
+    p.selected = .Some(if i == 0 { p.hunks.len() - 1 } else { i - 1 })
+}
+
+pub fn HunkPeekState.toggle_view(mut p: HunkPeekState) {
+    p.mode = if p.mode is .Inline { .Unified } else { .Inline }
+}
+
+pub fn HunkPeekState.close(mut p: HunkPeekState) {
+    p.hunks = []
+    p.selected = .None
+}
+
+pub fn HunkPeekState.counter(p: HunkPeekState) -> str {
+    let .Some(i) = p.selected else { return "" }
+    "${i + 1} of ${p.hunks.len()}"
+}
+
+pub fn HunkPeekState.header(p: HunkPeekState) -> str {
+    let .Some(h) = p.current_hunk() else { return "" }
+    let title = match h.kind { .Added => "Added", .Modified => "Modified", .Deleted => "Deleted" }
+    "$title · ${p.counter()}"
+}
+
+pub fn HunkPeekState.actions(p: HunkPeekState) -> Vec<HunkPeekAction> {
+    if p.selected is .None { [] } else { [.Stage, .Revert, .Previous, .Next, .ToggleView, .Close] }
+}
+
+pub fn HunkPeekAction.label(action: HunkPeekAction) -> str {
+    match action {
+        .Stage => "Stage Change"
+        .Revert => "Revert Change"
+        .Previous => "Previous"
+        .Next => "Next"
+        .ToggleView => "Toggle Diff View"
+        .Close => "Close"
+    }
+}
+
+pub fn HunkPeekRow.marker(row: HunkPeekRow) -> str {
+    match row.kind { .Same => " ", .Added => "+", .Removed => "-" }
+}
+
+priv fn peek_range_fits(r: PeekLineRange, lines: u64) -> bool {
+    r.start <= lines && r.count <= lines - r.start
+}
+
+/// Revert a hunk computed from these snapshots. Copy the current bytes outside its line range.
+pub fn revert_hunk(current_text: str, base_text: str, hunk: PeekHunk) -> str {
+    let old = peek_line_offsets(base_text)
+    let fresh = peek_line_offsets(current_text)
+    let (a, b) = (hunk.original, hunk.current)
+    if !peek_range_fits(a, old.len() - 1) || !peek_range_fits(b, fresh.len() - 1) { return current_text.clone() }
+    let prefix = fresh[b.start]
+    let suffix = fresh[b.start + b.count]
+    let out = current_text[0..prefix].clone()
+    out.push(base_text[old[a.start]..old[a.start + a.count]])
+    out.push(current_text[suffix..current_text.len()])
+    out
+}
+
+priv fn peek_diff_line(text: str, offsets: Vec<u64>, i: u64, kind: LineKind) -> DiffLine {
+    let hi = offsets[i + 1]
+    let ended = text.byte(hi - 1) == '\n'
+    let end = if ended { hi - 1 } else { hi }
+    DiffLine { kind, text: text[offsets[i]..end].clone(), no_eol: !ended }
+}
+
+/// Stage only this hunk of an existing index entry. `base_text` must be the exact index snapshot.
+/// Context and both patch positions come from the base so other buffer edits stay out of the index.
+pub fn stage_hunk_patch(rel_path: str, base_text: str, current_text: str, hunk: PeekHunk) -> str {
+    let old = peek_line_offsets(base_text)
+    let fresh = peek_line_offsets(current_text)
+    let (a, b) = (hunk.original, hunk.current)
+    let n = old.len() - 1
+    if !peek_range_fits(a, n) || !peek_range_fits(b, fresh.len() - 1) || a.count + b.count == 0 { return "" }
+    let old_end = a.start + a.count
+    let start = a.start - std.num.min(a.start, PEEK_CONTEXT)
+    let end = old_end + std.num.min(n - old_end, PEEK_CONTEXT)
+    let context = a.start - start + end - old_end
+    let (old_count, new_count) = (a.count + context, b.count + context)
+    let lines: Vec<DiffLine> = []
+    for i in start..a.start { lines.push(peek_diff_line(base_text, old, i, .Same)) }
+    for i in a.start..old_end { lines.push(peek_diff_line(base_text, old, i, .Removed)) }
+    for i in b.start..b.start + b.count { lines.push(peek_diff_line(current_text, fresh, i, .Added)) }
+    for i in old_end..end { lines.push(peek_diff_line(base_text, old, i, .Same)) }
+    hunk_patch(rel_path, Hunk {
+        old_start: if old_count == 0 { start } else { start + 1 }
+        new_start: if new_count == 0 { start } else { start + 1 }
+        old_count, new_count, lines
+    })
+}
+
+priv fn peek_row(text: str, offsets: Vec<u64>, i: u64, kind: LineKind, original_line: Option<u64>, current_line: Option<u64>) -> HunkPeekRow {
+    let lo = offsets[i]
+    let hi = offsets[i + 1]
+    let end = hi
+    if text.byte(hi - 1) == '\n' {
+        end -= 1
+        if end > lo && text.byte(end - 1) == '\r' { end -= 1 }
+    }
+    HunkPeekRow { kind, text: text[lo..end].clone(), original_line, current_line }
+}
+
+/// Inline rows show the change itself. Unified rows include up to three matching context rows
+/// on each side, stopping at neighboring changes. Pass the same snapshots used to open the peek.
+pub fn HunkPeekState.rows(p: HunkPeekState, base_text: str, current_text: str) -> Vec<HunkPeekRow> {
+    let rows: Vec<HunkPeekRow> = []
+    let .Some(h) = p.current_hunk() else { return rows }
+    let old = peek_line_offsets(base_text)
+    let fresh = peek_line_offsets(current_text)
+    let (n, m) = (old.len() - 1, fresh.len() - 1)
+    let (a, b) = (h.original, h.current)
+    if !peek_range_fits(a, n) || !peek_range_fits(b, m) { return rows }
+    if p.mode is .Unified {
+        let before: u64 = 0
+        while before < PEEK_CONTEXT && before < a.start && before < b.start {
+            if !peek_lines_equal(base_text, old, a.start - before - 1, current_text, fresh, b.start - before - 1) { break }
+            before += 1
+        }
+        for offset in 0..before {
+            let i = a.start - before + offset
+            let j = b.start - before + offset
+            rows.push(peek_row(base_text, old, i, .Same, .Some(i + 1), .Some(j + 1)))
+        }
+    }
+    let (i_end, j_end) = (a.start + a.count, b.start + b.count)
+    for i in a.start..i_end { rows.push(peek_row(base_text, old, i, .Removed, .Some(i + 1), .None)) }
+    for j in b.start..j_end { rows.push(peek_row(current_text, fresh, j, .Added, .None, .Some(j + 1))) }
+    if p.mode is .Unified {
+        for offset in 0..PEEK_CONTEXT {
+            let (i, j) = (i_end + offset, j_end + offset)
+            if i >= n || j >= m || !peek_lines_equal(base_text, old, i, current_text, fresh, j) { break }
+            rows.push(peek_row(base_text, old, i, .Same, .Some(i + 1), .Some(j + 1)))
+        }
+    }
+    rows
+}

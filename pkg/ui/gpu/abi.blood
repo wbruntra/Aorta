@@ -234,6 +234,11 @@ pub const MAX_OVERLAY_BAND: u32 = 255u32
 /// `Shown.field_paints` for the focused single-line text field. Ignored by GPU shaders; hosts
 /// rendering native text inputs (such as `pkg/ui_web`) suppress quads carrying this bit directly.
 pub const QUAD_FIELD_MARK: u32 = 64u32
+/// Horizontal-align sentinel (`TextRun.align & 0x03 == 3`): left-aligned text run that suppresses
+/// backend `U+2026` ellipsis truncation so glyphs emit cleanly inside the clip rect. All 8 single
+/// bits of `TextRun.align` are already assigned; value `3` is unused by Left/Center/Right (`0..2`).
+/// Matches `UI_RUN_NO_ELLIPSIS` in `win/ui_win.h` and `mac/ui_abi.h`.
+pub const RUN_NO_ELLIPSIS: u8 = 3u8
 /// Bit 2 in `TextRun.align`: vertically center single-line text on its cap height (`text-box-trim` / `cap alphabetic`),
 /// and center short horizontally-centered runs on their inked glyph path bounds instead of em-box bearings.
 pub const RUN_TRIM_CAP: u8 = 4u8
@@ -571,7 +576,7 @@ pub struct TextRun {
     size_milli: u16
     /// The face slot (`ui.FACE_*`): a built-in system face, or one the app registered.
     face: u8
-    /// Bits 0..1 align (0..2); bit 2 RUN_TRIM_CAP; bit 3 RUN_BANDED; bits 4..5 RUN_ON_LIGHT / RUN_ON_DARK; bit 6 RUN_CLIP_INDEX; bit 7 overlay.
+    /// Bits 0..1 align (0..2; 3 = left-aligned RUN_NO_ELLIPSIS); bit 2 RUN_TRIM_CAP; bit 3 RUN_BANDED; bits 4..5 RUN_ON_LIGHT / RUN_ON_DARK; bit 6 RUN_CLIP_INDEX; bit 7 overlay.
     align: u8
     /// sRGB rgba, 0..255.
     rgba: [u8; 4]

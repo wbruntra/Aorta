@@ -1,0 +1,1586 @@
+/// Wave 18 Lane B: live desktop viewers and tool surfaces for the Aorta workbench.
+///
+/// Wires `aorta.dataview` (CSV/TSV tables and safe SVG previews), `aorta.notebook`
+/// (native nbformat v4 cells) and `aorta.restclient` (`.http`/`.rest` request files)
+/// into one unified command catalog and headless `ui.View` drawing bridge, alongside
+/// the existing Hex Editor, Git hunk peek, Refactor Preview and Zen/Centered layout
+/// surfaces. All state lives in `ViewersProState` (a `std.Storable` value).
+namespace aorta.app
+
+@derive(Copy, Eq)
+pub enum ActiveViewerKind {
+    None
+    CsvTable
+    SvgPreview
+    Notebook
+    RestClient
+    HexEditor
+}
+
+/// Complete live-viewer state for the Wave 18 pro surfaces.
+///
+/// Every field except `refactor_open` is required by struct literals; `new()` supplies
+/// the empty defaults. All nested models are `std.Storable`, so the whole state is
+/// storable automatically.
+pub struct ViewersProState {
+    pub active_kind: ActiveViewerKind
+    pub source_path: str
+    pub csv: aorta.dataview.CsvTable
+    pub svg: aorta.dataview.SvgPreview
+    pub notebook: aorta.notebook.Notebook
+    pub notebook_selected: u64
+    pub rest_file: aorta.restclient.RequestFile
+    pub rest_selected: u64
+    pub rest_last_curl: str
+    pub rest_last_response: str
+    pub hex: HexEditorAdapter
+    pub hunk_peek: HunkPeekAdapter
+    pub refactor_preview: RefactorPreviewAdapter
+    pub status_note: str
+    pub refactor_open: bool = false
+}
+
+pub fn ViewersProState.new() -> ViewersProState {
+    ViewersProState {
+        active_kind: .None,
+        source_path: "",
+        csv: aorta.dataview.CsvTable.parse(""),
+        svg: aorta.dataview.SvgPreview.inspect(""),
+        notebook: aorta.notebook.Notebook.new(),
+        notebook_selected: 0u64,
+        rest_file: aorta.restclient.RequestFile {},
+        rest_selected: 0u64,
+        rest_last_curl: "",
+        rest_last_response: "",
+        hex: HexEditorAdapter.from_buffer_bytes(b""),
+        hunk_peek: HunkPeekAdapter.new(),
+        refactor_preview: empty_refactor_preview(),
+        status_note: "",
+    }
+}
+
+priv fn empty_refactor_preview() -> RefactorPreviewAdapter {
+    let opened: Result<RefactorPreviewAdapter, aorta.workspaceedit.Problem> = RefactorPreviewAdapter.open([], [])
+    match opened {
+        .Ok(p) => p,
+        .Err(_) => empty_refactor_preview(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Command ids
+// ---------------------------------------------------------------------------------------------
+
+priv const CMD_CSV_OPEN: str = "view.openCsvTable"
+priv const CMD_CSV_SORT_ASC: str = "view.csvSortAsc"
+priv const CMD_CSV_SORT_DESC: str = "view.csvSortDesc"
+priv const CMD_CSV_FILTER: str = "view.csvFilter"
+priv const CMD_CSV_CLEAR_FILTER: str = "view.csvClearFilter"
+priv const CMD_CSV_EXPORT: str = "view.csvExport"
+
+priv const CMD_SVG_OPEN: str = "view.openSvgPreview"
+priv const CMD_SVG_ZOOM_IN: str = "view.svgZoomIn"
+priv const CMD_SVG_ZOOM_OUT: str = "view.svgZoomOut"
+priv const CMD_SVG_RESET_ZOOM: str = "view.svgResetZoom"
+
+priv const CMD_NOTEBOOK_OPEN: str = "notebook.open"
+priv const CMD_NOTEBOOK_ADD_CODE: str = "notebook.addCodeCell"
+priv const CMD_NOTEBOOK_ADD_MARKDOWN: str = "notebook.addMarkdownCell"
+priv const CMD_NOTEBOOK_DELETE: str = "notebook.deleteCell"
+priv const CMD_NOTEBOOK_MOVE_UP: str = "notebook.moveCellUp"
+priv const CMD_NOTEBOOK_MOVE_DOWN: str = "notebook.moveCellDown"
+priv const CMD_NOTEBOOK_SPLIT: str = "notebook.splitCell"
+priv const CMD_NOTEBOOK_SAVE: str = "notebook.saveToBuffer"
+
+priv const CMD_REST_PARSE: str = "restclient.parse"
+priv const CMD_REST_COPY_CURL: str = "restclient.copyAsCurl"
+priv const CMD_REST_FORMAT_JSON: str = "restclient.formatJsonBody"
+
+priv const CMD_HEX_OPEN: str = "hexEditor.open"
+priv const CMD_HEX_TOGGLE_ENDIAN: str = "hexEditor.toggleEndianness"
+
+priv const CMD_GIT_PEEK_HUNK: str = "git.peekHunk"
+priv const CMD_GIT_NEXT_HUNK: str = "git.nextHunk"
+priv const CMD_GIT_PREV_HUNK: str = "git.prevHunk"
+
+priv const CMD_REFACTOR_TOGGLE: str = "refactor.togglePreview"
+
+/// All Wave 18 viewer commands offered to the command palette.
+pub fn w18_viewers_commands() -> Vec<aorta.palette.Command> {
+    [
+        aorta.palette.Command { id: CMD_CSV_OPEN, title: "Open CSV/TSV Table", group: "Viewers" }
+        aorta.palette.Command { id: CMD_CSV_SORT_ASC, title: "Sort CSV Ascending", group: "Viewers" }
+        aorta.palette.Command { id: CMD_CSV_SORT_DESC, title: "Sort CSV Descending", group: "Viewers" }
+        aorta.palette.Command { id: CMD_CSV_FILTER, title: "Filter CSV by Selection", group: "Viewers" }
+        aorta.palette.Command { id: CMD_CSV_CLEAR_FILTER, title: "Clear CSV Filter", group: "Viewers" }
+        aorta.palette.Command { id: CMD_CSV_EXPORT, title: "Export CSV to Buffer", group: "Viewers" }
+
+        aorta.palette.Command { id: CMD_SVG_OPEN, title: "Open SVG Preview", group: "Viewers" }
+        aorta.palette.Command { id: CMD_SVG_ZOOM_IN, title: "Zoom In SVG Preview", group: "Viewers" }
+        aorta.palette.Command { id: CMD_SVG_ZOOM_OUT, title: "Zoom Out SVG Preview", group: "Viewers" }
+        aorta.palette.Command { id: CMD_SVG_RESET_ZOOM, title: "Reset SVG Zoom", group: "Viewers" }
+
+        aorta.palette.Command { id: CMD_NOTEBOOK_OPEN, title: "Open Notebook", group: "Viewers" }
+        aorta.palette.Command { id: CMD_NOTEBOOK_ADD_CODE, title: "Add Code Cell", group: "Viewers" }
+        aorta.palette.Command { id: CMD_NOTEBOOK_ADD_MARKDOWN, title: "Add Markdown Cell", group: "Viewers" }
+        aorta.palette.Command { id: CMD_NOTEBOOK_DELETE, title: "Delete Cell", group: "Viewers" }
+        aorta.palette.Command { id: CMD_NOTEBOOK_MOVE_UP, title: "Move Cell Up", group: "Viewers" }
+        aorta.palette.Command { id: CMD_NOTEBOOK_MOVE_DOWN, title: "Move Cell Down", group: "Viewers" }
+        aorta.palette.Command { id: CMD_NOTEBOOK_SPLIT, title: "Split Cell", group: "Viewers" }
+        aorta.palette.Command { id: CMD_NOTEBOOK_SAVE, title: "Save Notebook to Buffer", group: "Viewers" }
+
+        aorta.palette.Command { id: CMD_REST_PARSE, title: "Parse REST Request File", group: "Viewers" }
+        aorta.palette.Command { id: CMD_REST_COPY_CURL, title: "Copy Request as cURL", group: "Viewers" }
+        aorta.palette.Command { id: CMD_REST_FORMAT_JSON, title: "Format JSON Body", group: "Viewers" }
+
+        aorta.palette.Command { id: CMD_HEX_OPEN, title: "Open Hex Editor", group: "Viewers" }
+        aorta.palette.Command { id: CMD_HEX_TOGGLE_ENDIAN, title: "Toggle Endianness", group: "Viewers" }
+
+        aorta.palette.Command { id: CMD_GIT_PEEK_HUNK, title: "Peek Hunk at Cursor", group: "Viewers" }
+        aorta.palette.Command { id: CMD_GIT_NEXT_HUNK, title: "Next Hunk", group: "Viewers" }
+        aorta.palette.Command { id: CMD_GIT_PREV_HUNK, title: "Previous Hunk", group: "Viewers" }
+
+        aorta.palette.Command { id: CMD_REFACTOR_TOGGLE, title: "Toggle Refactor Preview", group: "Viewers" }
+
+        aorta.palette.Command { id: ZEN_MODE_COMMAND, title: "Toggle Zen Mode", group: "Viewers" }
+        aorta.palette.Command { id: CENTERED_LAYOUT_COMMAND, title: "Toggle Centered Layout", group: "Viewers" }
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn buffer_source_path(b: Buffer) -> str {
+    match b.path.clone() {
+        .Some(p) => p,
+        .None => b.name.clone(),
+    }
+}
+
+priv fn svg_stripped_total(s: aorta.dataview.SvgStats) -> u64 {
+    s.stripped_scripts + s.stripped_foreign_objects + s.stripped_event_attrs + s.stripped_js_urls
+}
+
+priv fn svg_open_note(has_root: bool, stats: aorta.dataview.SvgStats) -> str {
+    if !has_root { return "SVG Preview open (no <svg> root)" }
+    "SVG Preview open (${stats.element_count} elements, ${stats.path_count} paths, ${svg_stripped_total(stats)} stripped)"
+}
+
+priv fn svg_zoom_note(z: f64) -> str {
+    let pct = (z * 100.0 + 0.5).to_u64()
+    "zoom ${pct}%"
+}
+
+/// Clamp a requested split byte to the cell source and snap it back to a UTF-8 boundary.
+priv fn notebook_split_offset(text: str, sel_len: u64) -> u64 {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let off = if sel_len > n { n } else { sel_len }
+    while off > 0u64 && off < n && (bytes[off] & 0xC0u8) == 0x80u8 {
+        off -= 1u64
+    }
+    off
+}
+
+priv fn notebook_cell_from(nb: aorta.notebook.Notebook, index: u64) -> aorta.notebook.Cell {
+    match nb.cell_at(index) {
+        .Some(c) => c,
+        .None => aorta.notebook.Cell.new(.Code, ""),
+    }
+}
+
+priv fn notebook_cell_or_empty(st: ViewersProState, index: u64) -> aorta.notebook.Cell {
+    notebook_cell_from(st.notebook, index)
+}
+
+priv fn notebook_add_cell(mut st: ViewersProState, cell_type: aorta.notebook.CellType, kind_word: str) -> str {
+    let count = st.notebook.cell_count()
+    let insert_at = if count == 0u64 {
+        0u64
+    } else {
+        let sel = if st.notebook_selected >= count { count - 1u64 } else { st.notebook_selected }
+        sel + 1u64
+    }
+    let _ = st.notebook.insert_cell(insert_at, aorta.notebook.Cell.new(cell_type, ""))
+    st.notebook_selected = insert_at
+    let note = "Added ${kind_word} cell at position ${insert_at + 1u64} (${st.notebook.cell_count()} cells)"
+    st.status_note = note.clone()
+    note
+}
+
+priv fn rest_resolve_selected(st: ViewersProState) -> Option<aorta.restclient.Request> {
+    let n = st.rest_file.requests.len()
+    if st.rest_selected >= n { return .None }
+    let req = st.rest_file.requests[st.rest_selected].clone()
+    let resolved = aorta.restclient.resolve_request(
+        req,
+        st.rest_file.variables.clone(),
+        Map.new<str, str>(),
+        aorta.restclient.DynamicVariables {},
+    )
+    .Some(resolved)
+}
+
+/// First 8000 bytes decide whether a buffer is binary (NUL/control bytes present).
+priv fn binary_sniff(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let limit = if n < 8000u64 { n } else { 8000u64 }
+    for i in 0..limit {
+        let b = bytes[i]
+        if b == 0u8 || b < 0x09u8 || (b >= 0x0Eu8 && b < 0x20u8) || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Buffer detection and command dispatch
+// ---------------------------------------------------------------------------------------------
+
+/// Detect the viewer for `buf` from its extension (CSV/TSV/SVG/ipynb/http/rest) or, for any
+/// other name, from binary content. Returns false and leaves the state untouched when the
+/// buffer is not handled.
+pub fn ViewersProState.open_for_buffer(mut st: ViewersProState, buf: Buffer) -> bool {
+    let name = std.text.ascii_lower_str(buf.name.clone())
+    if name.ends_with(".csv") || name.ends_with(".tsv") {
+        st.csv = aorta.dataview.CsvTable.parse(buf.full_text())
+        st.active_kind = .CsvTable
+        st.source_path = buffer_source_path(buf)
+        st.status_note = "CSV Table open (${st.csv.row_count()} rows, ${st.csv.col_count()} cols)"
+        return true
+    }
+    if name.ends_with(".svg") {
+        st.svg = aorta.dataview.SvgPreview.inspect(buf.full_text())
+        st.active_kind = .SvgPreview
+        st.source_path = buffer_source_path(buf)
+        st.status_note = svg_open_note(st.svg.has_svg_root, st.svg.stats)
+        return true
+    }
+    if name.ends_with(".ipynb") {
+        let parsed: Option<aorta.notebook.Notebook> = try {
+            .Some(aorta.notebook.Notebook.parse(buf.full_text())?)
+        } catch { _ => .None }
+        match parsed {
+            .Some(nb) => {
+                st.notebook = nb
+                st.notebook_selected = 0u64
+                st.active_kind = .Notebook
+                st.source_path = buffer_source_path(buf)
+                st.status_note = "Notebook open (${st.notebook.cell_count()} cells)"
+                return true
+            }
+            .None => {
+                st.status_note = "Notebook open failed: invalid notebook JSON"
+                return false
+            }
+        }
+    }
+    if name.ends_with(".http") || name.ends_with(".rest") {
+        st.rest_file = aorta.restclient.parse_http(buf.full_text())
+        st.rest_selected = 0u64
+        st.rest_last_curl = ""
+        st.rest_last_response = ""
+        st.active_kind = .RestClient
+        st.source_path = buffer_source_path(buf)
+        st.status_note = "REST file open (${st.rest_file.requests.len()} requests)"
+        return true
+    }
+    let text = buf.full_text()
+    let bytes: [u8] = text
+    if binary_sniff(bytes) {
+        st.hex = HexEditorAdapter.from_buffer_bytes(bytes)
+        st.active_kind = .HexEditor
+        st.source_path = buffer_source_path(buf)
+        st.status_note = "Hex editor open (${bytes.len()} bytes)"
+        return true
+    }
+    false
+}
+
+/// Run one viewer command. Returns the command's textual result (serialized CSV/notebook,
+/// cURL command, formatted JSON or active hunk header) for the ones that produce text.
+/// Unknown ids and Zen/Centered layout (owned by `fullscreen.blood`) return `.None`
+/// without touching any state.
+pub fn ViewersProState.run_command(mut st: ViewersProState, id: str, mut buf: Buffer) -> Option<str> needs { std.sys.Fs } {
+    if id == ZEN_MODE_COMMAND || id == CENTERED_LAYOUT_COMMAND { return .None }
+
+    if id == CMD_CSV_OPEN {
+        st.csv = aorta.dataview.CsvTable.parse(buf.full_text())
+        st.active_kind = .CsvTable
+        st.source_path = buffer_source_path(buf)
+        st.status_note = "CSV Table open (${st.csv.row_count()} rows, ${st.csv.col_count()} cols)"
+        return .Some(st.status_note.clone())
+    }
+    if id == CMD_CSV_SORT_ASC {
+        st.csv.sort_by_column(0u64, .Asc)
+        st.status_note = "Sorted ascending by column 1"
+        return .Some(st.status_note.clone())
+    }
+    if id == CMD_CSV_SORT_DESC {
+        st.csv.sort_by_column(0u64, .Desc)
+        st.status_note = "Sorted descending by column 1"
+        return .Some(st.status_note.clone())
+    }
+    if id == CMD_CSV_FILTER {
+        let q = buf.selected().trim()
+        st.csv.set_filter(q.clone())
+        if q.is_empty() {
+            st.status_note = "CSV filter cleared"
+        } else {
+            st.status_note = "CSV filter: ${q} (${st.csv.visible_row_count()} of ${st.csv.row_count()} rows)"
+        }
+        return .Some(st.status_note.clone())
+    }
+    if id == CMD_CSV_CLEAR_FILTER {
+        st.csv.clear_filter()
+        st.status_note = "CSV filter cleared"
+        return .Some(st.status_note.clone())
+    }
+    if id == CMD_CSV_EXPORT {
+        let text = st.csv.to_csv()
+        let _ = buf.become_text(text.clone(), 0u64, 0u64)
+        st.status_note = "Exported CSV (${text.len()} bytes)"
+        return .Some(text)
+    }
+
+    if id == CMD_SVG_OPEN {
+        st.svg = aorta.dataview.SvgPreview.inspect(buf.full_text())
+        st.active_kind = .SvgPreview
+        st.source_path = buffer_source_path(buf)
+        st.status_note = svg_open_note(st.svg.has_svg_root, st.svg.stats)
+        return .Some(st.status_note.clone())
+    }
+    if id == CMD_SVG_ZOOM_IN {
+        st.svg.zoom_by(1.25)
+        let note = svg_zoom_note(st.svg.zoom)
+        st.status_note = note.clone()
+        return .Some(note)
+    }
+    if id == CMD_SVG_ZOOM_OUT {
+        st.svg.zoom_by(0.8)
+        let note = svg_zoom_note(st.svg.zoom)
+        st.status_note = note.clone()
+        return .Some(note)
+    }
+    if id == CMD_SVG_RESET_ZOOM {
+        st.svg.reset_view()
+        let note = svg_zoom_note(st.svg.zoom)
+        st.status_note = note.clone()
+        return .Some(note)
+    }
+
+    if id == CMD_NOTEBOOK_OPEN {
+        let parsed: Option<aorta.notebook.Notebook> = try {
+            .Some(aorta.notebook.Notebook.parse(buf.full_text())?)
+        } catch { _ => .None }
+        match parsed {
+            .Some(nb) => {
+                st.notebook = nb
+                st.notebook_selected = 0u64
+                st.active_kind = .Notebook
+                st.source_path = buffer_source_path(buf)
+                st.status_note = "Notebook open (${st.notebook.cell_count()} cells)"
+                return .Some(st.status_note.clone())
+            }
+            .None => {
+                st.status_note = "Notebook open failed: invalid notebook JSON"
+                return .Some(st.status_note.clone())
+            }
+        }
+    }
+    if id == CMD_NOTEBOOK_ADD_CODE {
+        let note = notebook_add_cell(mut st, .Code, "code")
+        return .Some(note)
+    }
+    if id == CMD_NOTEBOOK_ADD_MARKDOWN {
+        let note = notebook_add_cell(mut st, .Markdown, "markdown")
+        return .Some(note)
+    }
+    if id == CMD_NOTEBOOK_DELETE {
+        let count = st.notebook.cell_count()
+        if count == 0u64 || st.notebook_selected >= count {
+            st.status_note = "No notebook cell to delete"
+            return .Some(st.status_note.clone())
+        }
+        let sel = st.notebook_selected
+        let _ = st.notebook.delete_cell(sel)
+        let left = st.notebook.cell_count()
+        st.notebook_selected = if left == 0u64 { 0u64 } else if sel >= left { left - 1u64 } else { sel }
+        let note = "Deleted cell ${sel + 1u64} (${left} cells)"
+        st.status_note = note.clone()
+        return .Some(note)
+    }
+    if id == CMD_NOTEBOOK_MOVE_UP {
+        let sel = st.notebook_selected
+        if !st.notebook.move_cell_up(sel) {
+            st.status_note = "Cell cannot move up"
+            return .Some(st.status_note.clone())
+        }
+        st.notebook_selected = sel - 1u64
+        let note = "Moved cell from position ${sel + 1u64} to ${sel}"
+        st.status_note = note.clone()
+        return .Some(note)
+    }
+    if id == CMD_NOTEBOOK_MOVE_DOWN {
+        let sel = st.notebook_selected
+        if !st.notebook.move_cell_down(sel) {
+            st.status_note = "Cell cannot move down"
+            return .Some(st.status_note.clone())
+        }
+        st.notebook_selected = sel + 1u64
+        let note = "Moved cell from position ${sel + 1u64} to ${sel + 2u64}"
+        st.status_note = note.clone()
+        return .Some(note)
+    }
+    if id == CMD_NOTEBOOK_SPLIT {
+        let count = st.notebook.cell_count()
+        let sel = st.notebook_selected
+        if count == 0u64 || sel >= count {
+            st.status_note = "No notebook cell to split"
+            return .Some(st.status_note.clone())
+        }
+        let cell = notebook_cell_or_empty(st, sel)
+        let source_text = cell.source.text()
+        let offset = notebook_split_offset(source_text, buf.selected().len())
+        if !st.notebook.split_cell_at(sel, offset) {
+            let note = "Cell could not be split at byte ${offset}"
+            st.status_note = note.clone()
+            return .Some(note)
+        }
+        let note = "Split cell ${sel + 1u64} at byte ${offset} (${st.notebook.cell_count()} cells)"
+        st.status_note = note.clone()
+        return .Some(note)
+    }
+    if id == CMD_NOTEBOOK_SAVE {
+        let text = st.notebook.serialize()
+        let _ = buf.become_text(text.clone(), 0u64, 0u64)
+        st.notebook.mark_saved()
+        st.status_note = "Notebook saved to buffer (${text.len()} bytes)"
+        return .Some(text)
+    }
+
+    if id == CMD_REST_PARSE {
+        st.rest_file = aorta.restclient.parse_http(buf.full_text())
+        let n = st.rest_file.requests.len()
+        st.rest_selected = 0u64
+        st.rest_last_curl = ""
+        st.rest_last_response = ""
+        st.active_kind = .RestClient
+        st.source_path = buffer_source_path(buf)
+        st.status_note = "REST file parsed (${n} requests, ${st.rest_file.variables.len()} variables)"
+        return .Some(st.status_note.clone())
+    }
+    if id == CMD_REST_COPY_CURL {
+        let n = st.rest_file.requests.len()
+        if st.rest_selected >= n {
+            st.rest_last_curl = ""
+            st.status_note = "cURL: no request selected"
+            return .Some("")
+        }
+        let curl = match rest_resolve_selected(st) {
+            .Some(req) => aorta.restclient.to_curl(req),
+            .None => "",
+        }
+        if curl.is_empty() {
+            st.rest_last_curl = ""
+            st.status_note = "cURL: request could not be converted"
+            return .Some("")
+        }
+        st.rest_last_curl = curl.clone()
+        st.status_note = "cURL copied (${curl.len()} chars)"
+        return .Some(curl)
+    }
+    if id == CMD_REST_FORMAT_JSON {
+        let n = st.rest_file.requests.len()
+        if st.rest_selected >= n {
+            st.status_note = "JSON body: no request selected"
+            return .Some("")
+        }
+        let raw: str = match st.rest_file.requests[st.rest_selected].body.clone() {
+            .Some(b) => b,
+            .None => "",
+        }
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            st.status_note = "JSON body: no body"
+            return .Some("")
+        }
+        let bytes: [u8] = trimmed
+        let end = 0u64
+        let valid = try {
+            std.json.skip_value(bytes, mut end)?
+            true
+        } catch { _ => false }
+        let whole = valid && std.json.skip_ws(bytes, end) == bytes.len()
+        if !whole {
+            st.status_note = "JSON body: invalid JSON"
+            return .Some(trimmed)
+        }
+        let formatted = aorta.restclient.format_json_pretty(trimmed.clone(), 2u64)
+        st.status_note = "JSON body: valid (${formatted.len()} bytes formatted)"
+        return .Some(formatted)
+    }
+
+    if id == CMD_HEX_OPEN {
+        let text = buf.full_text()
+        let bytes: [u8] = text
+        let n = bytes.len()
+        st.hex = HexEditorAdapter.from_buffer_bytes(bytes)
+        st.active_kind = .HexEditor
+        st.source_path = buffer_source_path(buf)
+        st.status_note = "Hex editor open (${n} bytes)"
+        return .Some(st.status_note.clone())
+    }
+    if id == CMD_HEX_TOGGLE_ENDIAN {
+        let order = st.hex.toggle_endianness()
+        let note = match order {
+            .Little => "Endianness: Little-endian",
+            .Big => "Endianness: Big-endian",
+        }
+        st.status_note = note.clone()
+        return .Some(note)
+    }
+
+    if id == CMD_GIT_PEEK_HUNK {
+        let path = buf.path.clone() ?? ""
+        let base: str = if path.is_empty() {
+            ""
+        } else {
+            try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+        }
+        let working = buf.full_text()
+        let row = buf.row_of(buf.caret)
+        let rel = buf.name.clone()
+        if st.hunk_peek.open(rel, base, working, row) {
+            let header = st.hunk_peek.header()
+            st.status_note = header.clone()
+            return .Some(header)
+        }
+        st.status_note = "No git hunk at cursor"
+        return .Some("")
+    }
+    if id == CMD_GIT_NEXT_HUNK {
+        if !st.hunk_peek.is_open() {
+            st.status_note = "No active git hunk"
+            return .Some("")
+        }
+        st.hunk_peek.next()
+        let header = st.hunk_peek.header()
+        st.status_note = header.clone()
+        return .Some(header)
+    }
+    if id == CMD_GIT_PREV_HUNK {
+        if !st.hunk_peek.is_open() {
+            st.status_note = "No active git hunk"
+            return .Some("")
+        }
+        st.hunk_peek.previous()
+        let header = st.hunk_peek.header()
+        st.status_note = header.clone()
+        return .Some(header)
+    }
+
+    if id == CMD_REFACTOR_TOGGLE {
+        st.refactor_open = !st.refactor_open
+        let note = if st.refactor_open {
+            let summary = st.refactor_preview.summary()
+            "Refactor preview: open (${summary})"
+        } else {
+            "Refactor preview: closed"
+        }
+        st.status_note = note.clone()
+        return .Some(note)
+    }
+
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless draw helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn utf8_width(lead: u8) -> u64 {
+    if (lead & 0xE0u8) == 0xC0u8 { 2u64 }
+    else if (lead & 0xF0u8) == 0xE0u8 { 3u64 }
+    else if (lead & 0xF8u8) == 0xF0u8 { 4u64 }
+    else { 1u64 }
+}
+
+/// Clip `s` to at most `max_chars` visible characters. Control bytes and stray or truncated
+/// UTF-8 bytes become spaces so every painted label is valid UTF-8.
+priv fn clip_text(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 { return "" }
+    let b: [u8] = s
+    let n = b.len()
+    let cap = if n < 256u64 { n } else { 256u64 }
+    let out = std.text.Builder.with_capacity(cap)
+    let count = 0u64
+    let i = 0u64
+    while i < n && count < max_chars {
+        let c = b[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            out.push_byte(32u8)
+            i += 1u64
+            count += 1u64
+            continue
+        }
+        if c < 0x80u8 {
+            out.push_byte(c)
+            i += 1u64
+            count += 1u64
+            continue
+        }
+        let w = utf8_width(c)
+        if w == 1u64 || i + w > n {
+            out.push_byte(32u8)
+            i += 1u64
+            count += 1u64
+            continue
+        }
+        let ok = true
+        for k in 1u64..w {
+            if (b[i + k] & 0xC0u8) != 0x80u8 { ok = false }
+        }
+        if !ok {
+            out.push_byte(32u8)
+            i += 1u64
+            count += 1u64
+            continue
+        }
+        out.push_str(s[i..i + w])
+        i += w
+        count += 1u64
+    }
+    if i < n {
+        out.push_str("...")
+    }
+    out.finish()
+}
+
+priv fn viewer_fill<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, rgb: u32) {
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ui.Color.from_rgb(rgb, 1.0) })
+}
+
+priv fn viewer_frame<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, rgb: u32) {
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(x, y, w, h),
+        fill: ui.Color.clear(),
+        border_w: 1.0,
+        border_color: ui.Color.from_rgb(rgb, 1.0),
+    })
+}
+
+priv fn viewer_label<Msg>(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, h: f32, rgb: u32, pt: f32, face: u8) {
+    if text.is_empty() || !(w > 0.0) || !(h > 0.0) { return }
+    let _ = v.paint_text(text, ui.PaintText {
+        at: ui.Rect.new(x, y, w, h),
+        color: ui.Color.from_rgb(rgb, 1.0),
+        font: ui.Font.aligned(pt, face, .Left),
+    })
+}
+
+priv fn csv_header_text(t: aorta.dataview.CsvTable, c: u64) -> str {
+    if c < t.headers.len() { t.headers[c].clone() } else { "col ${c + 1u64}" }
+}
+
+pub fn draw_csv_table_viewer<Msg>(mut v: ui.View<Msg>, st: ViewersProState, width: f32, height: f32) {
+    if !(width > 0.0) || !(height > 0.0) { return }
+    let area = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1E1E1E, 1.0)) })
+    v.col("x-viewer", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: area }) { mut v =>
+        let pad: f32 = 10.0
+        let inner_w: f32 = width - 20.0
+        let rows_total = st.csv.row_count()
+        let cols = st.csv.col_count()
+        let visible = st.csv.visible_row_count()
+
+        viewer_fill(mut v, 0.0, 0.0, width, 28.0, 0x252526)
+        viewer_fill(mut v, 0.0, 28.0, width, 1.0, 0x3C3C3C)
+        viewer_label(mut v, "CSV Table", pad, 4.0, 110.0, 20.0, 0xFFFFFF, 13.0, ui.FACE_SEMIBOLD)
+        viewer_label(mut v, "${visible} / ${rows_total} rows  ${cols} cols", pad + 112.0, 6.0, 300.0, 18.0, 0x9CDCFE, 11.0, ui.FACE_MONO)
+
+        let col_w: f32 = if cols > 0u64 { inner_w / cols.to_f32() } else { inner_w }
+        let cchars = if col_w > 7.0 { (col_w / 7.0).to_u64() } else { 0u64 }
+
+        viewer_fill(mut v, pad, 38.0, inner_w, 18.0, 0x2D2D30)
+        for ci in 0..cols {
+            let cx: f32 = pad + ci.to_f32() * col_w
+            let head = clip_text(csv_header_text(st.csv, ci), cchars)
+            viewer_label(mut v, head, cx + 3.0, 40.0, col_w - 4.0, 14.0, 0xFFFFFF, 11.0, ui.FACE_MONO)
+        }
+
+        let top: f32 = 60.0
+        let row_h: f32 = 16.0
+        let avail: f32 = height - 22.0 - top
+        let max_rows = if avail > 0.0 { (avail / row_h).to_u64() } else { 0u64 }
+        let rows = st.csv.visible_rows(0u64, max_rows)
+        for ri in 0..rows.len() {
+            let y: f32 = top + ri.to_f32() * row_h
+            if ri % 2u64 == 1u64 {
+                viewer_fill(mut v, pad, y, inner_w, row_h, 0x232326)
+            }
+            for ci in 0..cols {
+                let cell_text = if ci < rows[ri].cells.len() { rows[ri].cells[ci].clone() } else { "" }
+                let cx: f32 = pad + ci.to_f32() * col_w
+                viewer_label(mut v, clip_text(cell_text, cchars), cx + 3.0, y + 2.0, col_w - 4.0, 14.0, 0xD4D4D4, 11.0, ui.FACE_MONO)
+            }
+        }
+        if rows_total == 0u64 {
+            viewer_label(mut v, "No rows", pad + 4.0, 62.0, inner_w - 8.0, 16.0, 0x858585, 11.0, ui.FACE_MONO)
+        }
+
+        let footer_y: f32 = height - 22.0
+        if footer_y >= 0.0 {
+            viewer_fill(mut v, 0.0, footer_y, width, 22.0, 0x252526)
+            viewer_fill(mut v, 0.0, footer_y, width, 1.0, 0x3C3C3C)
+            let fq = if st.csv.has_filter { "filter: ${st.csv.filter_query}" } else { "no filter" }
+            let dir_word = if st.csv.sort_dir is .Asc { "asc" } else { "desc" }
+            let sort_label = match st.csv.sort_col {
+                .Some(c) => "sorted col ${c + 1u64} ${dir_word}",
+                .None => "unsorted",
+            }
+            viewer_label(mut v, "${fq}  |  ${sort_label}", pad + 4.0, footer_y + 4.0, inner_w - 8.0, 14.0, 0x858585, 11.0, ui.FACE_MONO)
+        }
+    }
+}
+
+pub fn draw_svg_preview_viewer<Msg>(mut v: ui.View<Msg>, st: ViewersProState, width: f32, height: f32) {
+    if !(width > 0.0) || !(height > 0.0) { return }
+    let area = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1E1E1E, 1.0)) })
+    v.col("x-viewer", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: area }) { mut v =>
+        let pad: f32 = 10.0
+        let inner_w: f32 = width - 20.0
+        let stats = st.svg.stats
+        let stripped = svg_stripped_total(stats)
+
+        viewer_fill(mut v, 0.0, 0.0, width, 28.0, 0x252526)
+        viewer_fill(mut v, 0.0, 28.0, width, 1.0, 0x3C3C3C)
+        viewer_label(mut v, "SVG Preview", pad, 4.0, 100.0, 20.0, 0xFFFFFF, 13.0, ui.FACE_SEMIBOLD)
+        viewer_label(mut v, svg_zoom_note(st.svg.zoom), pad + 112.0, 6.0, 80.0, 18.0, 0x9CDCFE, 11.0, ui.FACE_MONO)
+        viewer_label(mut v, "${stats.element_count} elements  ${stats.path_count} paths  stripped ${stripped}", pad + 200.0, 6.0, inner_w - 200.0, 18.0, 0xD4D4D4, 11.0, ui.FACE_MONO)
+
+        let vx: f32 = pad
+        let vy: f32 = 38.0
+        let vw: f32 = inner_w
+        let vh: f32 = height - 38.0 - 24.0
+        if vw > 0.0 && vh > 0.0 {
+            viewer_fill(mut v, vx, vy, vw, vh, 0x141414)
+            viewer_frame(mut v, vx, vy, vw, vh, 0x3C3C3C)
+            if st.svg.has_svg_root {
+                let fit = st.svg.fit_rect(vw.to_f64(), vh.to_f64())
+                let z = st.svg.zoom
+                let cw: f32 = (fit.width * z).to_f32()
+                let ch: f32 = (fit.height * z).to_f32()
+                let ax: f32 = vx + (fit.x * z).to_f32() + st.svg.pan_x.to_f32()
+                let ay: f32 = vy + (fit.y * z).to_f32() + st.svg.pan_y.to_f32()
+                let x0: f32 = std.f32.max(ax, vx)
+                let y0: f32 = std.f32.max(ay, vy)
+                let x1: f32 = std.f32.min(ax + cw, vx + vw)
+                let y1: f32 = std.f32.min(ay + ch, vy + vh)
+                let rw: f32 = x1 - x0
+                let rh: f32 = y1 - y0
+                if rw > 0.0 && rh > 0.0 {
+                    viewer_fill(mut v, x0, y0, rw, rh, 0xF0F0F0)
+                    viewer_frame(mut v, x0, y0, rw, rh, 0x569CD6)
+                    if rw > 60.0 && rh > 16.0 {
+                        let tx: f32 = if ax + 4.0 < x0 { x0 } else { ax + 4.0 }
+                        let ty: f32 = if ay + 4.0 < y0 { y0 } else { ay + 4.0 }
+                        viewer_fill(mut v, tx, ty, 30.0, 14.0, 0xE8E8E8)
+                        viewer_label(mut v, "SVG", tx + 3.0, ty + 2.0, 26.0, 12.0, 0x1E1E1E, 10.0, ui.FACE_MONO)
+                    }
+                }
+            } else {
+                viewer_label(mut v, "no <svg> root", vx + 10.0, vy + 10.0, vw - 20.0, 16.0, 0xF48771, 11.0, ui.FACE_MONO)
+            }
+        }
+
+        let footer_y: f32 = height - 22.0
+        if footer_y >= 0.0 {
+            viewer_fill(mut v, 0.0, footer_y, width, 22.0, 0x252526)
+            viewer_label(mut v, "raw ${stats.raw_bytes} B  sanitized ${stats.sanitized_bytes} B  pan ${st.svg.pan_x.to_i64()}, ${st.svg.pan_y.to_i64()}", pad, footer_y + 4.0, inner_w, 14.0, 0x858585, 10.0, ui.FACE_MONO)
+        }
+    }
+}
+
+pub fn draw_notebook_viewer<Msg>(mut v: ui.View<Msg>, st: ViewersProState, width: f32, height: f32) {
+    if !(width > 0.0) || !(height > 0.0) { return }
+    let area = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1E1E1E, 1.0)) })
+    v.col("x-viewer", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: area }) { mut v =>
+        let pad: f32 = 10.0
+        let inner_w: f32 = width - 20.0
+        let total = st.notebook.cell_count()
+        let dirty = st.notebook.dirty()
+
+        viewer_fill(mut v, 0.0, 0.0, width, 28.0, 0x252526)
+        viewer_fill(mut v, 0.0, 28.0, width, 1.0, 0x3C3C3C)
+        viewer_label(mut v, "Notebook", pad, 4.0, 100.0, 20.0, 0xFFFFFF, 13.0, ui.FACE_SEMIBOLD)
+        viewer_label(mut v, if dirty { "modified" } else { "saved" }, pad + 104.0, 6.0, 120.0, 18.0, if dirty { 0xCE9178 } else { 0x6A9955 }, 11.0, ui.FACE_MONO)
+
+        let footer_y: f32 = height - 24.0
+        let top: f32 = 38.0
+        let row_h: f32 = 36.0
+        let avail: f32 = footer_y - top
+        let max_cells = if avail > 0.0 { (avail / row_h).to_u64() } else { 0u64 }
+        let shown = if total < max_cells { total } else { max_cells }
+        if total == 0u64 {
+            viewer_label(mut v, "(no cells)", pad + 4.0, top + 4.0, inner_w - 8.0, 16.0, 0x858585, 11.0, ui.FACE_MONO)
+        }
+        let preview_chars = if inner_w > 28.0 { ((inner_w - 28.0) / 7.0).to_u64() } else { 0u64 }
+        for i in 0..shown {
+            let y: f32 = top + i.to_f32() * row_h
+            let cell = notebook_cell_or_empty(st, i)
+            let is_sel = i == st.notebook_selected
+            if is_sel {
+                viewer_fill(mut v, pad, y, inner_w, 34.0, 0x2A2D2E)
+            }
+            let kind = match cell.cell_type.clone() {
+                .Code => "code",
+                .Markdown => "markdown",
+                .Raw => "raw",
+                .Unknown(_) => "unknown",
+            }
+            let sel_tag = if is_sel { "  selected" } else { "" }
+            viewer_label(mut v, "[${i + 1u64}] ${kind}${sel_tag}", pad + 4.0, y + 2.0, inner_w - 8.0, 14.0, if is_sel { 0xFFFFFF } else { 0xCCCCCC }, 11.0, ui.FACE_SEMIBOLD)
+            let src = cell.source.text()
+            let lines = std.text.lines(src)
+            let first = if lines.is_empty() || lines[0].is_empty() { "(empty)" } else { lines[0].clone() }
+            viewer_label(mut v, clip_text(first, preview_chars), pad + 14.0, y + 18.0, inner_w - 28.0, 14.0, 0x9A9A9A, 11.0, ui.FACE_MONO)
+        }
+
+        if footer_y >= 0.0 {
+            viewer_fill(mut v, 0.0, footer_y, width, 24.0, 0x252526)
+            viewer_fill(mut v, 0.0, footer_y, width, 1.0, 0x3C3C3C)
+            let pos = if total == 0u64 {
+                0u64
+            } else {
+                let clamped = if st.notebook_selected >= total { total - 1u64 } else { st.notebook_selected }
+                clamped + 1u64
+            }
+            viewer_label(mut v, "selected ${pos} of ${total}", pad, footer_y + 6.0, inner_w, 14.0, 0x9CDCFE, 11.0, ui.FACE_MONO)
+        }
+    }
+}
+
+pub fn draw_restclient_viewer<Msg>(mut v: ui.View<Msg>, st: ViewersProState, width: f32, height: f32) {
+    if !(width > 0.0) || !(height > 0.0) { return }
+    let area = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1E1E1E, 1.0)) })
+    v.col("x-viewer", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: area }) { mut v =>
+        let pad: f32 = 10.0
+        let inner_w: f32 = width - 20.0
+        let n = st.rest_file.requests.len()
+
+        viewer_fill(mut v, 0.0, 0.0, width, 28.0, 0x252526)
+        viewer_fill(mut v, 0.0, 28.0, width, 1.0, 0x3C3C3C)
+        viewer_label(mut v, "REST Client", pad, 4.0, 100.0, 20.0, 0xFFFFFF, 13.0, ui.FACE_SEMIBOLD)
+        viewer_label(mut v, "${n} requests", pad + 112.0, 6.0, 140.0, 18.0, 0x9CDCFE, 11.0, ui.FACE_MONO)
+
+        let top: f32 = 38.0
+        let footer_y: f32 = height - 44.0
+        let bottom: f32 = if footer_y > top { footer_y } else { top }
+        let list_w: f32 = inner_w * 0.4
+        viewer_fill(mut v, pad + list_w + 4.0, top, 1.0, bottom - top, 0x3C3C3C)
+
+        let max_rows = if bottom > top { ((bottom - top) / 32.0).to_u64() } else { 0u64 }
+        let shown = if n < max_rows { n } else { max_rows }
+        let list_chars = if list_w > 7.0 { (list_w / 7.0).to_u64() } else { 0u64 }
+        if n == 0u64 {
+            viewer_label(mut v, "(no requests)", pad + 4.0, top + 4.0, list_w - 8.0, 16.0, 0x858585, 11.0, ui.FACE_MONO)
+        }
+        for i in 0..shown {
+            let y: f32 = top + i.to_f32() * 32.0
+            let req = st.rest_file.requests[i].clone()
+            if i == st.rest_selected {
+                viewer_fill(mut v, pad, y, list_w, 30.0, 0x2A2D2E)
+            }
+            let nm = if req.name.is_empty() { "(unnamed)" } else { req.name.clone() }
+            viewer_label(mut v, clip_text(nm, list_chars), pad + 4.0, y + 2.0, list_w - 8.0, 14.0, 0xFFFFFF, 11.0, ui.FACE_SEMIBOLD)
+            viewer_label(mut v, clip_text("${req.method} ${req.url}", list_chars), pad + 4.0, y + 17.0, list_w - 8.0, 13.0, 0x9CDCFE, 10.0, ui.FACE_MONO)
+        }
+
+        let dx: f32 = pad + list_w + 12.0
+        let dw: f32 = inner_w - list_w - 12.0
+        let dchars = if dw > 7.0 { (dw / 7.0).to_u64() } else { 0u64 }
+        match rest_resolve_selected(st) {
+            .Some(req) => {
+                let title = if req.name.is_empty() { "(unnamed)" } else { req.name.clone() }
+                viewer_label(mut v, clip_text(title, dchars), dx, top + 2.0, dw, 18.0, 0xFFFFFF, 12.0, ui.FACE_SEMIBOLD)
+                viewer_label(mut v, clip_text("${req.method} ${req.url}", dchars), dx, top + 20.0, dw, 16.0, 0x9CDCFE, 11.0, ui.FACE_MONO)
+                let y = top + 38.0
+                let hcount = if req.headers.len() > 8u64 { 8u64 } else { req.headers.len() }
+                for hi in 0..hcount {
+                    if y + 14.0 <= bottom - 16.0 {
+                        let h = req.headers[hi].clone()
+                        viewer_label(mut v, clip_text("${h.name}: ${h.value}", dchars), dx, y, dw, 14.0, 0xD4D4D4, 11.0, ui.FACE_MONO)
+                    }
+                    y += 14.0
+                }
+                if y + 14.0 <= bottom {
+                    let raw: str = match req.body.clone() {
+                        .Some(b) => b,
+                        .None => "",
+                    }
+                    let tb = raw.trim()
+                    let body_line = if tb.is_empty() {
+                        "body: (none)"
+                    } else {
+                        let bc = if dchars > 6u64 { dchars - 6u64 } else { 0u64 }
+                        "body: ${clip_text(tb, bc)}"
+                    }
+                    viewer_label(mut v, body_line, dx, y, dw, 14.0, 0xCE9178, 11.0, ui.FACE_MONO)
+                }
+            }
+            .None => {
+                viewer_label(mut v, "(no request selected)", dx, top + 4.0, dw, 16.0, 0x858585, 11.0, ui.FACE_MONO)
+            }
+        }
+
+        if footer_y >= 0.0 {
+            viewer_fill(mut v, 0.0, footer_y, width, 44.0, 0x252526)
+            viewer_fill(mut v, 0.0, footer_y, width, 1.0, 0x3C3C3C)
+            let fl_chars = if inner_w > 7.0 { (inner_w / 7.0).to_u64() } else { 0u64 }
+            let curl_chars = if fl_chars > 6u64 { fl_chars - 6u64 } else { 0u64 }
+            let curl_line = if st.rest_last_curl.is_empty() {
+                "cURL: (none)"
+            } else {
+                "cURL: ${clip_text(st.rest_last_curl, curl_chars)}"
+            }
+            viewer_label(mut v, curl_line, pad, footer_y + 5.0, inner_w, 16.0, 0xD4D4D4, 11.0, ui.FACE_MONO)
+            let resp_chars = if fl_chars > 10u64 { fl_chars - 10u64 } else { 0u64 }
+            let resp_line = if st.rest_last_response.is_empty() {
+                "Response: (none)"
+            } else {
+                "Response: ${clip_text(st.rest_last_response, resp_chars)}"
+            }
+            viewer_label(mut v, resp_line, pad, footer_y + 23.0, inner_w, 16.0, 0x9CDCFE, 11.0, ui.FACE_MONO)
+        }
+    }
+}
+
+pub fn draw_hex_viewer<Msg>(mut v: ui.View<Msg>, st: ViewersProState, width: f32, height: f32) {
+    if !(width > 0.0) || !(height > 0.0) { return }
+    let area = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1E1E1E, 1.0)) })
+    v.col("x-viewer", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: area }) { mut v =>
+        let pad: f32 = 10.0
+        let inner_w: f32 = width - 20.0
+
+        viewer_fill(mut v, 0.0, 0.0, width, 28.0, 0x252526)
+        viewer_fill(mut v, 0.0, 28.0, width, 1.0, 0x3C3C3C)
+        viewer_label(mut v, "Hex Editor", pad, 4.0, 100.0, 20.0, 0xFFFFFF, 13.0, ui.FACE_SEMIBOLD)
+        let order = st.hex.endianness()
+        let endian_word = match order {
+            .Little => "Little-endian",
+            .Big => "Big-endian",
+        }
+        viewer_label(mut v, endian_word, pad + 104.0, 6.0, 120.0, 18.0, 0x9CDCFE, 11.0, ui.FACE_MONO)
+
+        let top: f32 = 36.0
+        let footer_y: f32 = height - 22.0
+        let bottom: f32 = if footer_y > top { footer_y } else { top }
+        let show_insp = width >= 700.0
+        let left_w: f32 = if show_insp { inner_w - 240.0 } else { inner_w }
+        if show_insp {
+            viewer_fill(mut v, pad + left_w + 6.0, top, 1.0, bottom - top, 0x3C3C3C)
+        }
+        let rows = st.hex.visible_rows()
+        let max_rows = if bottom > top { ((bottom - top) / 16.0).to_u64() } else { 0u64 }
+        let nrows = rows.len()
+        let shown = if nrows < max_rows { nrows } else { max_rows }
+        let offset_x: f32 = pad
+        let hex_x: f32 = pad + 66.0
+        let ascii_w: f32 = 112.0
+        let ascii_x: f32 = pad + left_w - ascii_w
+        let hex_w: f32 = std.f32.max(10.0, ascii_x - hex_x - 6.0)
+        let hex_chars = (hex_w / 7.0).to_u64()
+        let ascii_chars = (ascii_w / 7.0).to_u64()
+        if nrows == 0u64 {
+            viewer_label(mut v, "(empty)", pad + 4.0, top + 4.0, left_w - 8.0, 16.0, 0x858585, 11.0, ui.FACE_MONO)
+        }
+        for i in 0..shown {
+            let y: f32 = top + i.to_f32() * 16.0
+            let row = rows[i].clone()
+            let dirty = row.dirty_mask != 0u16
+            if dirty {
+                viewer_fill(mut v, pad, y, left_w, 16.0, 0x2A2320)
+            }
+            viewer_label(mut v, row.offset_text.clone(), offset_x, y + 1.0, 62.0, 14.0, 0x858585, 11.0, ui.FACE_MONO)
+            viewer_label(mut v, clip_text(row.hex_text.clone(), hex_chars), hex_x, y + 1.0, hex_w, 14.0, if dirty { 0xF48771 } else { 0xD4D4D4 }, 11.0, ui.FACE_MONO)
+            viewer_label(mut v, clip_text(row.ascii_text.clone(), ascii_chars), ascii_x, y + 1.0, ascii_w, 14.0, 0xCE9178, 11.0, ui.FACE_MONO)
+        }
+
+        if show_insp {
+            let ix: f32 = pad + left_w + 12.0
+            let iw: f32 = inner_w - left_w - 12.0
+            viewer_label(mut v, "Inspector", ix, top + 2.0, iw, 16.0, 0xFFFFFF, 12.0, ui.FACE_SEMIBOLD)
+            let irows = st.hex.inspector_rows()
+            let avail: f32 = bottom - (top + 24.0)
+            let imax = if avail > 0.0 { (avail / 14.0).to_u64() } else { 0u64 }
+            let ishown = if irows.len() < imax { irows.len() } else { imax }
+            let ichars = if iw > 7.0 { (iw / 7.0).to_u64() } else { 0u64 }
+            for j in 0..ishown {
+                let ir = irows[j].clone()
+                let line = "${ir.label}: ${ir.value(order)}"
+                viewer_label(mut v, clip_text(line, ichars), ix, top + 24.0 + j.to_f32() * 14.0, iw, 14.0, 0xD4D4D4, 11.0, ui.FACE_MONO)
+            }
+        }
+
+        if footer_y >= 0.0 {
+            viewer_fill(mut v, 0.0, footer_y, width, 22.0, 0x252526)
+            viewer_fill(mut v, 0.0, footer_y, width, 1.0, 0x3C3C3C)
+            let dirty_text = match st.hex.dirty_badge() {
+                .Some(t) => t,
+                .None => "clean",
+            }
+            viewer_label(mut v, dirty_text, pad, footer_y + 3.0, left_w, 16.0, 0xCE9178, 11.0, ui.FACE_MONO)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+priv const NOTEBOOK_FIXTURE: str = "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":[{\"cell_type\":\"markdown\",\"source\":\"# Title\",\"metadata\":{}},{\"cell_type\":\"code\",\"source\":\"print(1)\",\"metadata\":{},\"outputs\":[],\"execution_count\":null}]}"
+
+priv fn w18_viewers_requires_storable<T: std.Storable>() {}
+
+priv fn approx(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.000001 }
+
+priv fn run_cmd_text(mut st: ViewersProState, id: str, mut buf: Buffer) -> str needs { std.sys.Fs } {
+    match st.run_command(id, mut buf) {
+        .Some(out) => out,
+        .None => "",
+    }
+}
+
+priv fn painted_lines<Msg>(w: ui.Scene<Msg>) -> str {
+    let out = std.text.Builder.with_capacity(256u64)
+    let bytes: [u8] = w.slab.v.decl.bytes.view_of()
+    let n = w.slab.v.decl.paint_texts.len()
+    for i in 0..n {
+        let lo = w.slab.v.decl.paint_texts[i].byte_off.to_u64()
+        let hi = lo + w.slab.v.decl.paint_texts[i].byte_len.to_u64()
+        if hi <= bytes.len() && lo <= hi {
+            out.push_str(std.text.from_utf8_lossy(bytes[lo..hi]))
+        }
+        out.push_byte(10u8)
+    }
+    out.finish()
+}
+
+priv fn refactor_preview_fixture() -> RefactorPreviewAdapter {
+    let opened = RefactorPreviewAdapter.open([
+        aorta.workspaceedit.FileChange {
+            path: "a.txt",
+            rev: .None,
+            edits: [aorta.workspaceedit.TextEdit {
+                range: aorta.workspaceedit.Range {
+                    start: aorta.workspaceedit.Position { line: 0u64, character: 0u64 },
+                    end: aorta.workspaceedit.Position { line: 0u64, character: 3u64 },
+                },
+                new_text: "new",
+            }],
+        },
+    ], [
+        aorta.workspaceedit.Document { path: "a.txt", rev: 1u64, text: "old\n" },
+    ])
+    match opened {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            empty_refactor_preview()
+        }
+    }
+}
+
+test "w18_viewers: state is storable and starts empty" {
+    w18_viewers_requires_storable<ViewersProState>()
+    let st = ViewersProState.new()
+    assert st.active_kind == .None
+    assert st.source_path == ""
+    assert st.csv.row_count() == 0u64 && st.csv.col_count() == 0u64
+    assert st.svg.zoom == 1.0 && !st.svg.has_svg_root
+    assert st.notebook.cell_count() == 0u64 && !st.notebook.dirty()
+    assert st.notebook_selected == 0u64
+    assert st.rest_file.requests.is_empty() && st.rest_file.variables.len() == 0u64
+    assert st.rest_selected == 0u64 && st.rest_last_curl == "" && st.rest_last_response == ""
+    assert st.hex.dirty_badge() is .None
+    assert !st.hunk_peek.is_open()
+    assert st.refactor_preview.summary() == "0 edits in 0 files"
+    assert !st.refactor_open && st.status_note == ""
+}
+
+test "w18_viewers: command catalog exposes all viewer commands" {
+    let cmds = w18_viewers_commands()
+    assert cmds.len() == 29u64
+    let required: Vec<str> = [
+        "view.openCsvTable", "view.csvSortAsc", "view.csvSortDesc", "view.csvFilter", "view.csvClearFilter", "view.csvExport",
+        "view.openSvgPreview", "view.svgZoomIn", "view.svgZoomOut", "view.svgResetZoom",
+        "notebook.open", "notebook.addCodeCell", "notebook.addMarkdownCell", "notebook.deleteCell",
+        "notebook.moveCellUp", "notebook.moveCellDown", "notebook.splitCell", "notebook.saveToBuffer",
+        "restclient.parse", "restclient.copyAsCurl", "restclient.formatJsonBody",
+        "hexEditor.open", "hexEditor.toggleEndianness",
+        "git.peekHunk", "git.nextHunk", "git.prevHunk",
+        "refactor.togglePreview",
+        "workbench.action.toggleZenMode", "workbench.action.toggleCenteredLayout",
+    ]
+    assert required.len() == 29u64
+    for i in 0..cmds.len() {
+        assert cmds[i].group == "Viewers"
+        assert cmds[i].enabled
+        assert !cmds[i].title.is_empty()
+        assert !cmds[i].title.starts_with("Viewers:")
+        for j in 0..i {
+            assert cmds[j].id != cmds[i].id
+        }
+    }
+    for r in 0..required.len() {
+        let seen = false
+        for i in 0..cmds.len() {
+            if cmds[i].id == required[r] { seen = true }
+        }
+        assert seen
+    }
+}
+
+test "w18_viewers: open_for_buffer detects csv tsv svg notebook rest hex and plain text" {
+    let st = ViewersProState.new()
+    let csv_buf = Buffer.new(1u64, .Some("C:/work/data.csv"), "data.csv", "name,count\nbeta,2\nalpha,10\n")
+    assert st.open_for_buffer(csv_buf)
+    assert st.active_kind == .CsvTable
+    assert st.csv.row_count() == 2u64 && st.csv.col_count() == 2u64
+    assert st.csv.headers[0] == "name" && st.csv.headers[1] == "count"
+    assert st.source_path == "C:/work/data.csv"
+    assert st.status_note == "CSV Table open (2 rows, 2 cols)"
+
+    let tsv_buf = Buffer.new(2u64, .None, "DATA.TSV", "a\tb\n1\t2\n")
+    assert st.open_for_buffer(tsv_buf)
+    assert st.active_kind == .CsvTable
+    assert st.csv.delimiter == 9u8
+    assert st.source_path == "DATA.TSV"
+    assert st.csv.row_count() == 1u64 && st.csv.col_count() == 2u64
+
+    let svg_src = "<svg viewBox=\"0 0 10 10\" onclick=\"alert(1)\"><script>evil()</script><rect width=\"4\" height=\"4\"/><path d=\"M0 0 L5 5\"/></svg>"
+    let svg_buf = Buffer.new(3u64, .Some("C:/work/pic.svg"), "pic.svg", svg_src)
+    assert st.open_for_buffer(svg_buf)
+    assert st.active_kind == .SvgPreview
+    assert st.svg.has_svg_root
+    assert st.svg.stats.stripped_scripts == 1u64
+    assert st.svg.stats.stripped_event_attrs == 1u64
+    assert st.svg.stats.element_count == 3u64
+    assert st.svg.stats.path_count == 1u64
+    assert !st.svg.sanitized.contains("evil()")
+    assert !st.svg.sanitized.contains("onclick")
+    assert st.source_path == "C:/work/pic.svg"
+
+    let nb_buf = Buffer.new(4u64, .Some("C:/work/demo.ipynb"), "demo.ipynb", NOTEBOOK_FIXTURE.clone())
+    assert st.open_for_buffer(nb_buf)
+    assert st.active_kind == .Notebook
+    assert st.notebook.cell_count() == 2u64
+    assert st.notebook_selected == 0u64
+    assert st.status_note == "Notebook open (2 cells)"
+    assert st.source_path == "C:/work/demo.ipynb"
+
+    let bad_buf = Buffer.new(5u64, .None, "broken.ipynb", "{not json")
+    assert !st.open_for_buffer(bad_buf)
+    assert st.active_kind == .Notebook && st.notebook.cell_count() == 2u64
+    assert st.status_note == "Notebook open failed: invalid notebook JSON"
+
+    let http_buf = Buffer.new(6u64, .Some("C:/work/api.http"), "api.http", "@host = https://example.test\n\n### ping\nGET {{host}}/ping\n")
+    assert st.open_for_buffer(http_buf)
+    assert st.active_kind == .RestClient
+    assert st.rest_file.requests.len() == 1u64
+    assert st.rest_selected == 0u64
+    assert st.rest_last_curl == "" && st.rest_last_response == ""
+    assert st.status_note == "REST file open (1 requests)"
+    assert st.source_path == "C:/work/api.http"
+
+    let rest_buf = Buffer.new(7u64, .None, "calls.REST", "GET https://example.test/status\n")
+    assert st.open_for_buffer(rest_buf)
+    assert st.active_kind == .RestClient && st.rest_file.requests.len() == 1u64
+    assert st.source_path == "calls.REST"
+
+    let bin_buf = Buffer.new(8u64, .Some("C:/work/blob.bin"), "blob.bin", "AB\u{0}CD\u{1}")
+    assert st.open_for_buffer(bin_buf)
+    assert st.active_kind == .HexEditor
+    assert std.bytes.eq(st.hex.save_bytes(), b"AB\x00CD\x01")
+    assert st.status_note == "Hex editor open (6 bytes)"
+    assert st.source_path == "C:/work/blob.bin"
+
+    let txt_buf = Buffer.new(9u64, .Some("C:/work/notes.txt"), "notes.txt", "plain notes\nwith lines\n")
+    assert !st.open_for_buffer(txt_buf)
+    assert st.active_kind == .HexEditor
+    assert std.bytes.eq(st.hex.save_bytes(), b"AB\x00CD\x01")
+    assert st.source_path == "C:/work/blob.bin"
+    assert st.status_note == "Hex editor open (6 bytes)"
+}
+
+test "w18_viewers: csv commands sort filter edit and export" {
+    provide { std.sys.Host } {
+        let st = ViewersProState.new()
+        let buf = Buffer.new(1u64, .None, "data.csv", "name,count\nbeta,2\ngamma,1\nalpha,10\n")
+        assert run_cmd_text(mut st, CMD_CSV_OPEN, mut buf) == "CSV Table open (3 rows, 2 cols)"
+        assert st.active_kind == .CsvTable && st.source_path == "data.csv"
+        assert run_cmd_text(mut st, CMD_CSV_SORT_ASC, mut buf) == "Sorted ascending by column 1"
+        assert st.csv.get_cell(0u64, 0u64) == .Some("alpha")
+        assert run_cmd_text(mut st, CMD_CSV_SORT_DESC, mut buf) == "Sorted descending by column 1"
+        assert st.csv.get_cell(0u64, 0u64) == .Some("gamma")
+        assert st.csv.get_cell(2u64, 0u64) == .Some("alpha")
+        buf.move_to(11u64, false)
+        buf.move_to(15u64, true)
+        assert buf.selected() == "beta"
+        assert run_cmd_text(mut st, CMD_CSV_FILTER, mut buf) == "CSV filter: beta (1 of 3 rows)"
+        assert st.csv.has_filter && st.csv.visible_row_count() == 1u64
+        let vr = st.csv.visible_rows(0u64, 4u64)
+        assert vr.len() == 1u64 && vr[0].cells[0] == "beta"
+        assert st.csv.set_visible_cell(0u64, 1u64, "7")
+        assert run_cmd_text(mut st, CMD_CSV_CLEAR_FILTER, mut buf) == "CSV filter cleared"
+        assert !st.csv.has_filter && st.csv.visible_row_count() == 3u64
+        let exported = run_cmd_text(mut st, CMD_CSV_EXPORT, mut buf)
+        assert exported == "name,count\ngamma,1\nbeta,7\nalpha,10\n"
+        assert buf.full_text() == exported
+        assert st.status_note == "Exported CSV (${exported.len()} bytes)"
+        assert run_cmd_text(mut st, CMD_CSV_OPEN, mut buf) == "CSV Table open (3 rows, 2 cols)"
+        assert !st.csv.has_filter && st.csv.visible_row_count() == 3u64
+    }
+}
+
+test "w18_viewers: csv table viewer renders headless" {
+    let st = ViewersProState.new()
+    st.csv = aorta.dataview.CsvTable.parse("name,count\nalpha,10\nbeta,2\n")
+    let w = ui.Scene.open<Msg>(256u64, 640.0, 480.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}, |st, mut v| {
+        v.stack("root", ui.Box.fill()) { mut v => draw_csv_table_viewer(mut v, st, 640.0, 480.0) }
+    })
+    let painted = painted_lines(w)
+    assert painted.contains("CSV Table")
+    assert painted.contains("2 / 2 rows  2 cols")
+    assert painted.contains("name")
+    assert painted.contains("count")
+    assert painted.contains("alpha")
+    assert painted.contains("beta")
+    assert painted.contains("no filter")
+    assert painted.contains("unsorted")
+}
+
+test "w18_viewers: svg commands sanitize zoom pan and reset" {
+    provide { std.sys.Host } {
+        let st = ViewersProState.new()
+        let src = "<svg viewBox=\"0 0 100 50\" width=\"200\" height=\"100\"><rect width=\"10\" height=\"10\"/><path d=\"M0 0 L10 10\"/><circle cx=\"5\" cy=\"5\" r=\"2\"/></svg>"
+        let buf = Buffer.new(1u64, .Some("art.svg"), "art.svg", src)
+        assert run_cmd_text(mut st, CMD_SVG_OPEN, mut buf) == "SVG Preview open (4 elements, 1 paths, 0 stripped)"
+        assert st.active_kind == .SvgPreview && st.source_path == "art.svg"
+        assert run_cmd_text(mut st, CMD_SVG_ZOOM_IN, mut buf) == "zoom 125%"
+        assert run_cmd_text(mut st, CMD_SVG_ZOOM_IN, mut buf) == "zoom 156%"
+        assert run_cmd_text(mut st, CMD_SVG_ZOOM_OUT, mut buf) == "zoom 125%"
+        st.svg.pan_by(12.0, -6.0)
+        assert st.svg.pan_x == 12.0 && st.svg.pan_y == -6.0
+        assert run_cmd_text(mut st, CMD_SVG_RESET_ZOOM, mut buf) == "zoom 100%"
+        assert approx(st.svg.zoom, 1.0) && approx(st.svg.pan_x, 0.0) && approx(st.svg.pan_y, 0.0)
+        let dirty_src = "<svg viewBox=\"0 0 10 10\" onclick=\"alert(1)\"><script>evil()</script><rect width=\"4\" height=\"4\"/><path d=\"M0 0 L5 5\"/></svg>"
+        let _ = buf.become_text(dirty_src.clone(), 0u64, 0u64)
+        assert run_cmd_text(mut st, CMD_SVG_OPEN, mut buf) == "SVG Preview open (3 elements, 1 paths, 2 stripped)"
+        assert st.svg.stats.stripped_scripts == 1u64
+        assert st.svg.stats.stripped_event_attrs == 1u64
+        assert !st.svg.sanitized.contains("evil()") && !st.svg.sanitized.contains("onclick")
+    }
+}
+
+test "w18_viewers: svg preview renders headless" {
+    let st = ViewersProState.new()
+    st.svg = aorta.dataview.SvgPreview.inspect("<svg viewBox=\"0 0 100 50\" width=\"200\" height=\"100\"><rect width=\"10\" height=\"10\"/><path d=\"M0 0 L10 10\"/><circle cx=\"5\" cy=\"5\" r=\"2\"/></svg>")
+    st.svg.zoom_by(1.25)
+    st.svg.pan_by(10.0, -4.0)
+    let w = ui.Scene.open<Msg>(256u64, 640.0, 420.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}, |st, mut v| {
+        v.stack("root", ui.Box.fill()) { mut v => draw_svg_preview_viewer(mut v, st, 640.0, 420.0) }
+    })
+    let painted = painted_lines(w)
+    assert painted.contains("SVG Preview")
+    assert painted.contains("zoom 125%")
+    assert painted.contains("4 elements")
+    assert painted.contains("1 paths")
+    assert painted.contains("stripped 0")
+    assert painted.contains("SVG\n")
+    assert painted.contains("pan 10, -4")
+}
+
+test "w18_viewers: notebook commands edit split delete move and save" {
+    provide { std.sys.Host } {
+        let st = ViewersProState.new()
+        let buf = Buffer.new(1u64, .Some("demo.ipynb"), "demo.ipynb", NOTEBOOK_FIXTURE.clone())
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_OPEN, mut buf) == "Notebook open (2 cells)"
+        assert st.active_kind == .Notebook && st.notebook_selected == 0u64 && st.source_path == "demo.ipynb"
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_ADD_CODE, mut buf) == "Added code cell at position 2 (3 cells)"
+        assert st.notebook.cell_count() == 3u64 && st.notebook_selected == 1u64
+        assert st.notebook.set_source(1u64, "x = 1")
+        st.notebook_selected = 2u64
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_ADD_MARKDOWN, mut buf) == "Added markdown cell at position 4 (4 cells)"
+        assert st.notebook.cell_count() == 4u64 && st.notebook_selected == 3u64
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_MOVE_UP, mut buf) == "Moved cell from position 4 to 3"
+        assert st.notebook_selected == 2u64
+        assert st.notebook.set_source(2u64, "hello world")
+        buf.move_to(0u64, false)
+        buf.move_to(5u64, true)
+        assert buf.selected().len() == 5u64
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_SPLIT, mut buf) == "Split cell 3 at byte 5 (5 cells)"
+        assert st.notebook.cell_count() == 5u64 && st.notebook_selected == 2u64
+        let left = notebook_cell_or_empty(st, 2u64)
+        let right = notebook_cell_or_empty(st, 3u64)
+        assert left.source.text() == "hello" && right.source.text() == " world"
+        assert left.cell_type == .Markdown && right.cell_type == .Markdown
+        assert notebook_split_offset("a\u{e9} b", 2u64) == 1u64
+        assert notebook_split_offset("a\u{e9} b", 3u64) == 3u64
+        assert notebook_split_offset("a\u{e9} b", 100u64) == 5u64
+        assert st.notebook.set_source(2u64, "a\u{e9} b")
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_DELETE, mut buf) == "Deleted cell 3 (4 cells)"
+        assert st.notebook.cell_count() == 4u64 && st.notebook_selected == 2u64
+        st.notebook_selected = 3u64
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_DELETE, mut buf) == "Deleted cell 4 (3 cells)"
+        assert st.notebook.cell_count() == 3u64 && st.notebook_selected == 2u64
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_MOVE_DOWN, mut buf) == "Cell cannot move down"
+        assert st.notebook_selected == 2u64
+        st.notebook_selected = 0u64
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_MOVE_UP, mut buf) == "Cell cannot move up"
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_MOVE_DOWN, mut buf) == "Moved cell from position 1 to 2"
+        assert st.notebook_selected == 1u64
+        let saved = run_cmd_text(mut st, CMD_NOTEBOOK_SAVE, mut buf)
+        assert !st.notebook.dirty()
+        assert buf.full_text() == saved
+        assert saved.contains("\"cells\"") && saved.contains("x = 1")
+        assert st.status_note == "Notebook saved to buffer (${saved.len()} bytes)"
+        let reparsed: Option<aorta.notebook.Notebook> = try { .Some(aorta.notebook.Notebook.parse(saved.clone())?) } catch { _ => .None }
+        match reparsed {
+            .Some(nb) => {
+                assert nb.cell_count() == 3u64
+                let c0 = notebook_cell_from(nb, 0u64)
+                assert c0.cell_type == .Code && c0.source.text() == "x = 1"
+            }
+            .None => { assert false }
+        }
+        let bad = Buffer.new(2u64, .None, "broken.ipynb", "not a notebook")
+        assert run_cmd_text(mut st, CMD_NOTEBOOK_OPEN, mut bad) == "Notebook open failed: invalid notebook JSON"
+        assert st.notebook.cell_count() == 3u64 && st.active_kind == .Notebook
+    }
+}
+
+test "w18_viewers: notebook viewer renders headless" {
+    let st = ViewersProState.new()
+    let parsed: Option<aorta.notebook.Notebook> = try { .Some(aorta.notebook.Notebook.parse(NOTEBOOK_FIXTURE)?) } catch { _ => .None }
+    match parsed {
+        .Some(nb) => { st.notebook = nb }
+        .None => { assert false }
+    }
+    st.notebook_selected = 0u64
+    let w = ui.Scene.open<Msg>(256u64, 640.0, 420.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}, |st, mut v| {
+        v.stack("root", ui.Box.fill()) { mut v => draw_notebook_viewer(mut v, st, 640.0, 420.0) }
+    })
+    let painted = painted_lines(w)
+    assert painted.contains("Notebook")
+    assert painted.contains("saved")
+    assert painted.contains("[1] markdown  selected")
+    assert painted.contains("# Title")
+    assert painted.contains("[2] code")
+    assert painted.contains("print(1)")
+    assert painted.contains("selected 1 of 2")
+}
+
+test "w18_viewers: restclient commands parse resolve curl and format json" {
+    provide { std.sys.Host } {
+        let st = ViewersProState.new()
+        let src = "@base = https://api.example.test\n\n### list\nGET {{base}}/users?limit=2\nAuthorization: Bearer secret\nAccept: application/json\n\n### create\nPOST {{base}}/users HTTP/1.1\nContent-Type: application/json\n\n{ \"name\": \"ada\", \"tags\": [1, 2] }\n"
+        let buf = Buffer.new(1u64, .Some("api.http"), "api.http", src)
+        assert run_cmd_text(mut st, CMD_REST_PARSE, mut buf) == "REST file parsed (2 requests, 1 variables)"
+        assert st.active_kind == .RestClient && st.rest_selected == 0u64 && st.source_path == "api.http"
+        let curl = run_cmd_text(mut st, CMD_REST_COPY_CURL, mut buf)
+        assert curl == "curl -q --globoff -X 'GET' -H 'Authorization: Bearer secret' -H 'Accept: application/json' --url 'https://api.example.test/users?limit=2'"
+        assert st.rest_last_curl == curl
+        assert st.status_note == "cURL copied (${curl.len()} chars)"
+        st.rest_selected = 1u64
+        let formatted = run_cmd_text(mut st, CMD_REST_FORMAT_JSON, mut buf)
+        assert formatted == "{\n  \"name\": \"ada\",\n  \"tags\": [\n    1,\n    2\n  ]\n}"
+        assert st.status_note == "JSON body: valid (${formatted.len()} bytes formatted)"
+        st.rest_selected = 0u64
+        assert run_cmd_text(mut st, CMD_REST_FORMAT_JSON, mut buf) == ""
+        assert st.status_note == "JSON body: no body"
+        st.rest_selected = 1u64
+        st.rest_last_curl = "old-curlmode"
+        st.rest_last_response = "HTTP/1.1 200 OK"
+        assert run_cmd_text(mut st, CMD_REST_PARSE, mut buf) == "REST file parsed (2 requests, 1 variables)"
+        assert st.rest_selected == 0u64 && st.rest_last_curl == "" && st.rest_last_response == ""
+
+        let bad = Buffer.new(2u64, .None, "bad.http", "POST https://example.test/x\n\n{ \"bad\": [1,] }")
+        assert run_cmd_text(mut st, CMD_REST_PARSE, mut bad) == "REST file parsed (1 requests, 0 variables)"
+        assert run_cmd_text(mut st, CMD_REST_FORMAT_JSON, mut bad) == "{ \"bad\": [1,] }"
+        assert st.status_note == "JSON body: invalid JSON"
+
+        let empty = Buffer.new(3u64, .None, "empty.http", "")
+        assert run_cmd_text(mut st, CMD_REST_PARSE, mut empty) == "REST file parsed (0 requests, 0 variables)"
+        assert run_cmd_text(mut st, CMD_REST_COPY_CURL, mut empty) == ""
+        assert st.status_note == "cURL: no request selected"
+        assert run_cmd_text(mut st, CMD_REST_FORMAT_JSON, mut empty) == ""
+        assert st.status_note == "JSON body: no request selected"
+
+        let one = Buffer.new(4u64, .None, "one.rest", "GET https://example.test/one\n")
+        assert run_cmd_text(mut st, CMD_REST_PARSE, mut one) == "REST file parsed (1 requests, 0 variables)"
+        st.rest_selected = 1u64
+        assert run_cmd_text(mut st, CMD_REST_COPY_CURL, mut one) == ""
+        assert st.status_note == "cURL: no request selected"
+        assert run_cmd_text(mut st, CMD_REST_FORMAT_JSON, mut one) == ""
+        assert st.status_note == "JSON body: no request selected"
+        assert run_cmd_text(mut st, CMD_REST_PARSE, mut one) == "REST file parsed (1 requests, 0 variables)"
+        assert st.rest_selected == 0u64
+    }
+}
+
+test "w18_viewers: rest client viewer renders headless" {
+    provide { std.sys.Host } {
+        let st = ViewersProState.new()
+        let src = "@base = https://api.example.test\n\n### list\nGET {{base}}/users?limit=2\nAuthorization: Bearer secret\nAccept: application/json\n\n### create\nPOST {{base}}/users HTTP/1.1\nContent-Type: application/json\n\n{ \"name\": \"ada\", \"tags\": [1, 2] }\n"
+        let buf = Buffer.new(1u64, .Some("api.http"), "api.http", src)
+        assert run_cmd_text(mut st, CMD_REST_PARSE, mut buf) == "REST file parsed (2 requests, 1 variables)"
+        assert run_cmd_text(mut st, CMD_REST_COPY_CURL, mut buf).starts_with("curl -q --globoff")
+        let w = ui.Scene.open<Msg>(256u64, 800.0, 460.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, |st, mut v| {
+            v.stack("root", ui.Box.fill()) { mut v => draw_restclient_viewer(mut v, st, 800.0, 460.0) }
+        })
+        let painted = painted_lines(w)
+        assert painted.contains("REST Client")
+        assert painted.contains("2 requests")
+        assert painted.contains("list")
+        assert painted.contains("GET https://api.example.test/users")
+        assert painted.contains("Accept: application/json")
+        assert painted.contains("cURL: curl -q --globoff -X 'GET'")
+        assert painted.contains("body: (none)")
+        assert painted.contains("Response: (none)")
+    }
+}
+
+test "w18_viewers: hex editor commands edit bytes inspect and toggle endianness" {
+    provide { std.sys.Host } {
+        let st = ViewersProState.new()
+        let buf = Buffer.new(1u64, .Some("blob.bin"), "blob.bin", "A\u{0}B\u{1}")
+        assert run_cmd_text(mut st, CMD_HEX_OPEN, mut buf) == "Hex editor open (4 bytes)"
+        assert st.active_kind == .HexEditor && st.source_path == "blob.bin"
+        assert std.bytes.eq(st.hex.save_bytes(), b"A\x00B\x01")
+        assert st.hex.type_byte(67u8)
+        assert st.hex.type_byte(70u8)
+        assert st.hex.cursor() == 1u64
+        assert st.hex.dirty_badge() == .Some("1 modified byte")
+        assert std.bytes.eq(st.hex.save_bytes(), b"\xCF\x00B\x01")
+        let second = Buffer.new(2u64, .None, "pair.bin", "\u{1}\u{2}")
+        assert run_cmd_text(mut st, CMD_HEX_OPEN, mut second) == "Hex editor open (2 bytes)"
+        let rows = st.hex.inspector_rows()
+        assert rows.len() == 12u64 && rows[1].label == "uint8" && rows[3].label == "uint16"
+        assert rows[3].value(.Little) == "513" && rows[3].value(.Big) == "258"
+        assert run_cmd_text(mut st, CMD_HEX_TOGGLE_ENDIAN, mut second) == "Endianness: Big-endian"
+        assert st.hex.endianness() == .Big
+        assert st.hex.inspector_rows()[3].value(st.hex.endianness()) == "258"
+        assert run_cmd_text(mut st, CMD_HEX_TOGGLE_ENDIAN, mut second) == "Endianness: Little-endian"
+        assert st.hex.endianness() == .Little
+        assert st.hex.inspector_rows()[3].value(st.hex.endianness()) == "513"
+    }
+}
+
+test "w18_viewers: hex viewer renders bytes inspector and endianness headless" {
+    let st = ViewersProState.new()
+    let text = "Hello, hex world!\u{1}\u{2}\u{3}"
+    let bytes: [u8] = text
+    st.hex = HexEditorAdapter.from_buffer_bytes(bytes)
+    st.active_kind = .HexEditor
+    let w = ui.Scene.open<Msg>(256u64, 760.0, 420.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}, |st, mut v| {
+        v.stack("root", ui.Box.fill()) { mut v => draw_hex_viewer(mut v, st, 760.0, 420.0) }
+    })
+    let first = painted_lines(w)
+    assert first.contains("Hex Editor")
+    assert first.contains("Little-endian")
+    assert first.contains("clean")
+    assert first.contains("00000000")
+    assert first.contains("48 65 6C 6C 6F")
+    assert first.contains("Hello, hex world")
+    assert first.contains("Inspector")
+    assert first.contains("uint8: 72")
+    assert first.contains("uint16: 25928")
+    assert st.hex.toggle_endianness() == .Big
+    w.invalidate()
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}, |st, mut v| {
+        v.stack("root", ui.Box.fill()) { mut v => draw_hex_viewer(mut v, st, 760.0, 420.0) }
+    })
+    let second = painted_lines(w)
+    assert second.contains("Big-endian")
+    assert second.contains("uint16: 18533")
+}
+
+test "w18_viewers: git hunk peek opens navigates and closes on miss" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-w18-hunks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a.txt")
+        std.sys.write_text(path.clone(), "a\nkeep\nb\nend\nc\n")?
+        let st = ViewersProState.new()
+        let buf = Buffer.new(1u64, .Some(path.clone()), "a.txt", "A\nkeep\nB\nend\nC\n")
+        buf.move_to(7u64, false)
+        let header = run_cmd_text(mut st, CMD_GIT_PEEK_HUNK, mut buf)
+        assert header.starts_with("Modified") && header.ends_with("2 of 3")
+        assert st.status_note == header && st.hunk_peek.is_open()
+        let next1 = run_cmd_text(mut st, CMD_GIT_NEXT_HUNK, mut buf)
+        assert next1.ends_with("3 of 3") && st.status_note == next1
+        let next2 = run_cmd_text(mut st, CMD_GIT_NEXT_HUNK, mut buf)
+        assert next2.ends_with("1 of 3") && st.status_note == next2
+        let prev = run_cmd_text(mut st, CMD_GIT_PREV_HUNK, mut buf)
+        assert prev.ends_with("3 of 3") && st.status_note == prev
+
+        let same = Buffer.new(2u64, .Some(path.clone()), "a.txt", "a\nkeep\nb\nend\nc\n")
+        same.move_to(7u64, false)
+        assert (st.run_command(CMD_GIT_PEEK_HUNK, mut same) ?? "x") == ""
+        assert st.status_note == "No git hunk at cursor"
+        assert !st.hunk_peek.is_open()
+        assert (st.run_command(CMD_GIT_NEXT_HUNK, mut same) ?? "x") == ""
+        assert st.status_note == "No active git hunk"
+        assert (st.run_command(CMD_GIT_PREV_HUNK, mut same) ?? "x") == ""
+        assert st.status_note == "No active git hunk"
+
+        let fresh = Buffer.new(3u64, .None, "new.txt", "only\n")
+        fresh.move_to(0u64, false)
+        let added = run_cmd_text(mut st, CMD_GIT_PEEK_HUNK, mut fresh)
+        assert added.starts_with("Added") && added.ends_with("1 of 1")
+        assert st.status_note == added && st.hunk_peek.is_open()
+    }
+}
+
+test "w18_viewers: refactor preview toggles open and closed with live summary" {
+    provide { std.sys.Host } {
+        let st = ViewersProState.new()
+        let buf = Buffer.new(1u64, .None, "a.txt", "old\n")
+        assert run_cmd_text(mut st, CMD_REFACTOR_TOGGLE, mut buf) == "Refactor preview: open (0 edits in 0 files)"
+        assert st.refactor_open && st.status_note == "Refactor preview: open (0 edits in 0 files)"
+        assert run_cmd_text(mut st, CMD_REFACTOR_TOGGLE, mut buf) == "Refactor preview: closed"
+        assert !st.refactor_open && st.status_note == "Refactor preview: closed"
+        st.refactor_preview = refactor_preview_fixture()
+        assert st.refactor_preview.summary() == "1 edit in 1 file"
+        assert run_cmd_text(mut st, CMD_REFACTOR_TOGGLE, mut buf) == "Refactor preview: open (1 edit in 1 file)"
+        assert st.refactor_open && st.refactor_preview.rows().len() > 0u64
+    }
+}
+
+test "w18_viewers: fullscreen delegation and unknown commands leave state untouched" {
+    provide { std.sys.Host } {
+        let st = ViewersProState.new()
+        st.status_note = "unchanged"
+        let buf = Buffer.new(1u64, .None, "notes.txt", "hello\n")
+        assert st.run_command(ZEN_MODE_COMMAND, mut buf) is .None
+        assert st.run_command(CENTERED_LAYOUT_COMMAND, mut buf) is .None
+        assert st.run_command("viewers.doesNotExist", mut buf) is .None
+        assert st.status_note == "unchanged"
+        assert st.active_kind == .None && buf.full_text() == "hello\n"
+    }
+}

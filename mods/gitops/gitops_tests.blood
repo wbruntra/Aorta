@@ -1,0 +1,443 @@
+/// Native test suite for `aorta.gitops`.
+namespace aorta.gitops
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn has_diag_code(diags: Vec<RebaseDiagnostic>, code: str) -> bool {
+    for d in diags {
+        if d.code == code { return true }
+    }
+    false
+}
+
+priv fn has_wt_diag_severity(diags: Vec<WorktreeDiagnostic>, sev: WorktreeDiagSeverity) -> bool {
+    for d in diags {
+        if d.severity == sev { return true }
+    }
+    false
+}
+
+test "all exported types satisfy std.Storable" {
+    needs_storable<WorktreeKind>()
+    needs_storable<WorktreeEntry>()
+    needs_storable<WorktreeDiagSeverity>()
+    needs_storable<WorktreeDiagnostic>()
+    needs_storable<WorktreeParseResult>()
+    needs_storable<GitCommand>()
+    needs_storable<CommandError>()
+    needs_storable<WorktreeAddMode>()
+    needs_storable<WorktreeAddOptions>()
+    needs_storable<WorktreeRemoveOptions>()
+    needs_storable<WorktreeLockOptions>()
+    needs_storable<WorktreePruneOptions>()
+    needs_storable<RebaseAction>()
+    needs_storable<TodoLineKind>()
+    needs_storable<TodoLine>()
+    needs_storable<RebaseDiagSeverity>()
+    needs_storable<RebaseDiagnostic>()
+    needs_storable<SquashGroup>()
+    needs_storable<RebaseSnapshot>()
+    needs_storable<RebasePlan>()
+}
+
+test "parse worktree porcelain main linked detached bare locked and prunable" {
+    let input = "worktree /repos/aorta\nHEAD 1111111222222233333333444444445555555566\nbranch refs/heads/main\n\nworktree /repos/aorta-feature\nHEAD abcdef0123456789abcdef0123456789abcdef01\nbranch refs/heads/feat/gitops\nlocked on removable drive\n\nworktree /repos/aorta-detached\nHEAD deadbeef00000000deadbeef00000000deadbeef\ndetached\nprunable gitdir file points to non-existent location\n\nworktree /repos/aorta-bare.git\nbare\nlocked\nprunable\n"
+
+    let res = parse_worktree_porcelain(input)
+    assert res.diagnostics.is_empty()
+    assert res.entries.len() == 4u64
+
+    let main_wt = res.entries[0]
+    assert main_wt.is_main
+    assert main_wt.kind() == .Main
+    assert main_wt.path == "/repos/aorta"
+    assert main_wt.short_head() == "1111111"
+    assert main_wt.branch == .Some("refs/heads/main")
+    assert main_wt.short_branch() == .Some("main")
+    assert !main_wt.detached && !main_wt.bare && !main_wt.locked && !main_wt.prunable
+    assert main_wt.is_healthy()
+
+    let feat = res.entries[1]
+    assert !feat.is_main
+    assert feat.kind() == .Linked
+    assert feat.short_branch() == .Some("feat/gitops")
+    assert feat.locked
+    assert feat.lock_reason == .Some("on removable drive")
+    assert !feat.is_healthy()
+
+    let det = res.entries[2]
+    assert det.detached
+    assert det.branch is .None
+    assert det.short_branch() is .None
+    assert det.prunable
+    assert det.prune_reason == .Some("gitdir file points to non-existent location")
+
+    let bare = res.entries[3]
+    assert bare.bare
+    assert bare.head == ""
+    assert bare.locked && bare.lock_reason is .None
+    assert bare.prunable && bare.prune_reason is .None
+}
+
+test "parse worktree porcelain handles CRLF and spaces in Windows and POSIX paths" {
+    let input = "worktree C:\\Users\\Dev User\\My Repos\\Aorta Main\r\nHEAD 0123456789abcdef0123456789abcdef01234567\r\nbranch refs/heads/wip/v0.1.7\r\n\r\nworktree /Users/dev user/my projects/aorta wt 2\r\nHEAD fedcba9876543210fedcba9876543210fedcba98\r\ndetached\r\n\r\n"
+
+    let res = parse_worktree_porcelain(input)
+    assert res.diagnostics.is_empty()
+    assert res.entries.len() == 2u64
+    assert res.entries[0].path == "C:\\Users\\Dev User\\My Repos\\Aorta Main"
+    assert res.entries[0].short_branch() == .Some("wip/v0.1.7")
+    assert res.entries[1].path == "/Users/dev user/my projects/aorta wt 2"
+    assert res.entries[1].detached
+}
+
+test "parse worktree porcelain recovers safely from malformed blocks" {
+    let input = "HEAD 1111111111111111111111111111111111111111\nbranch refs/heads/orphan\n\nworktree   \nHEAD 2222222222222222222222222222222222222222\n\nworktree /valid/one\nHEAD not-hex\nunknown_attr foo bar\nworktree /valid/two\nbranch refs/heads/topic\n"
+
+    let res = parse_worktree_porcelain(input)
+    assert res.entries.len() == 2u64
+    assert res.entries[0].path == "/valid/one"
+    assert res.entries[0].is_main
+    assert res.entries[1].path == "/valid/two"
+    assert !res.entries[1].is_main
+    assert res.entries[1].short_branch() == .Some("topic")
+    assert has_wt_diag_severity(res.diagnostics, .Error)
+    assert has_wt_diag_severity(res.diagnostics, .Warning)
+}
+
+test "parse empty worktree porcelain returns empty result cleanly" {
+    let res = parse_worktree_porcelain("")
+    assert res.entries.is_empty()
+    assert res.diagnostics.is_empty()
+
+    let blanks = parse_worktree_porcelain("\r\n\n\r\n")
+    assert blanks.entries.is_empty()
+    assert blanks.diagnostics.is_empty()
+}
+
+test "build worktree add supports new branch existing branch and detach" {
+    let existing = parse_worktree_porcelain(
+        "worktree C:/repos/aorta\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n"
+    ).entries
+
+    let add_new = build_worktree_add(WorktreeAddOptions {
+        path: "C:/repos/my feature",
+        mode: .NewBranch { name: "feat/new-ui", start_point: .Some("main") },
+        lock: true,
+        lock_reason: .Some("in progress"),
+        track: true,
+    }, existing)
+    match add_new {
+        .Ok(cmd) => {
+            assert cmd.program == "git"
+            assert cmd.args == ["worktree", "add", "--lock", "--reason", "in progress", "--track", "-b", "feat/new-ui", "C:/repos/my feature", "main"]
+            assert cmd.to_display() == "git worktree add --lock --reason \"in progress\" --track -b feat/new-ui \"C:/repos/my feature\" main"
+        }
+        .Err(_) => assert false,
+    }
+
+    let add_existing = build_worktree_add(WorktreeAddOptions {
+        path: "C:/repos/topic",
+        mode: .ExistingBranch("topic"),
+        checkout: false,
+    }, existing)
+    match add_existing {
+        .Ok(cmd) => assert cmd.args == ["worktree", "add", "--no-checkout", "C:/repos/topic", "topic"],
+        .Err(_) => assert false,
+    }
+
+    let add_detach = build_worktree_add(WorktreeAddOptions {
+        path: "C:/repos/det",
+        mode: .Detach { commit: "HEAD~2" },
+    }, existing)
+    match add_detach {
+        .Ok(cmd) => assert cmd.args == ["worktree", "add", "--detach", "C:/repos/det", "HEAD~2"],
+        .Err(_) => assert false,
+    }
+}
+
+test "build worktree add rejects duplicate paths checked out branches and bad names" {
+    let existing = parse_worktree_porcelain(
+        "worktree C:\\Repos\\Aorta\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n"
+    ).entries
+
+    // Windows slash/case collision detection
+    match build_worktree_add(WorktreeAddOptions {
+        path: "c:/repos/aorta/",
+        mode: .Detach { commit: "HEAD" },
+    }, existing) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "worktree_already_exists",
+    }
+
+    // Already checked out branch rejected without force, allowed with force
+    match build_worktree_add(WorktreeAddOptions {
+        path: "C:/repos/dup-branch",
+        mode: .ExistingBranch("main"),
+    }, existing) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "branch_already_used",
+    }
+    match build_worktree_add(WorktreeAddOptions {
+        path: "C:/repos/dup-branch",
+        mode: .ExistingBranch("main"),
+        force: true,
+    }, existing) {
+        .Ok(cmd) => assert cmd.args == ["worktree", "add", "--force", "C:/repos/dup-branch", "main"],
+        .Err(_) => assert false,
+    }
+
+    // Invalid branch names and option-injection paths
+    assert validate_branch_name("feat/../escape") is .Some(_)
+    assert validate_branch_name("topic.lock") is .Some(_)
+    assert validate_branch_name("-bad") is .Some(_)
+    assert validate_branch_name("has space") is .Some(_)
+    assert validate_worktree_path("--force") is .Some(_)
+    assert validate_worktree_path("bad\npath") is .Some(_)
+    assert validate_commit_ref("--upload-pack=x") is .Some(_)
+}
+
+test "build worktree remove refuses main and locked without force" {
+    let existing = parse_worktree_porcelain(
+        "worktree /repos/main\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\nworktree /repos/locked\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/feat\nlocked keep me\n\nworktree /repos/normal\nHEAD 3333333333333333333333333333333333333333\ndetached\n"
+    ).entries
+
+    // Main worktree refused both without and with force
+    match build_worktree_remove(WorktreeRemoveOptions { path: "/repos/main", force: false }, existing) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "cannot_remove_main",
+    }
+    match build_worktree_remove(WorktreeRemoveOptions { path: "/repos/main", force: true }, existing) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "cannot_remove_main",
+    }
+
+    // Locked worktree refused without force, double --force with force
+    match build_worktree_remove(WorktreeRemoveOptions { path: "/repos/locked", force: false }, existing) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "worktree_locked",
+    }
+    match build_worktree_remove(WorktreeRemoveOptions { path: "/repos/locked", force: true }, existing) {
+        .Ok(cmd) => assert cmd.args == ["worktree", "remove", "--force", "--force", "/repos/locked"],
+        .Err(_) => assert false,
+    }
+
+    // Normal linked worktree succeeds cleanly
+    match build_worktree_remove(WorktreeRemoveOptions { path: "/repos/normal", force: false }, existing) {
+        .Ok(cmd) => assert cmd.args == ["worktree", "remove", "/repos/normal"],
+        .Err(_) => assert false,
+    }
+    match build_worktree_remove(WorktreeRemoveOptions { path: "/repos/normal", force: true }, existing) {
+        .Ok(cmd) => assert cmd.args == ["worktree", "remove", "--force", "/repos/normal"],
+        .Err(_) => assert false,
+    }
+}
+
+test "build worktree lock unlock and prune commands validate state" {
+    let existing = parse_worktree_porcelain(
+        "worktree /repos/main\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\nworktree /repos/wt-a\nHEAD 2222222222222222222222222222222222222222\ndetached\n\nworktree /repos/wt-b\nHEAD 3333333333333333333333333333333333333333\ndetached\nlocked\n"
+    ).entries
+
+    match build_worktree_lock(WorktreeLockOptions { path: "/repos/wt-a", reason: .Some("offline disk") }, existing) {
+        .Ok(cmd) => assert cmd.args == ["worktree", "lock", "--reason", "offline disk", "/repos/wt-a"],
+        .Err(_) => assert false,
+    }
+    match build_worktree_lock(WorktreeLockOptions { path: "/repos/wt-b", reason: .None }, existing) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "already_locked",
+    }
+    match build_worktree_lock(WorktreeLockOptions { path: "/repos/main", reason: .None }, existing) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "cannot_lock_main",
+    }
+
+    match build_worktree_unlock("/repos/wt-b", existing) {
+        .Ok(cmd) => assert cmd.args == ["worktree", "unlock", "/repos/wt-b"],
+        .Err(_) => assert false,
+    }
+    match build_worktree_unlock("/repos/wt-a", existing) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "not_locked",
+    }
+
+    match build_worktree_prune(WorktreePruneOptions { dry_run: true, verbose: true, expire: .Some("2.weeks.ago") }) {
+        .Ok(cmd) => assert cmd.args == ["worktree", "prune", "--dry-run", "--verbose", "--expire", "2.weeks.ago"],
+        .Err(_) => assert false,
+    }
+    match build_worktree_prune(WorktreePruneOptions { expire: .Some("--bad") }) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "invalid_expire",
+    }
+}
+
+test "interactive rebase parses all actions and round-trips LF losslessly" {
+    let todo = "# Rebase aaa0000..fff9999 onto aaa0000 (11 commands)\npick 1111111 initial commit\nr 2222222 rename me\nedit 3333333 pause here\ns 4444444 fold with message\nfixup -C 5555555 replace message\ndrop 6666666 obsolete\nexec cargo test --workspace\nbreak\nlabel topic-branch\nreset onto\nmerge -C 7777777 topic-branch # Merge branch 'topic'\n\n# trailing comment"
+
+    let plan = RebasePlan.parse(todo)
+    assert plan.serialize() == todo
+    assert plan.action_count() == 11u64
+    assert plan.is_valid()
+    assert plan.validate().is_empty()
+
+    let idxs = plan.action_indices()
+    assert idxs.len() == 11u64
+    if plan.lines[idxs[0]].kind is .Action { action, raw_verb, target, message, .. } {
+        assert action == .Pick && raw_verb == "pick" && target == "1111111" && message == "initial commit"
+    } else { assert false }
+    if plan.lines[idxs[1]].kind is .Action { action, raw_verb, .. } {
+        assert action == .Reword && raw_verb == "r"
+    } else { assert false }
+    if plan.lines[idxs[2]].kind is .Action { action, .. } { assert action == .Edit } else { assert false }
+    if plan.lines[idxs[3]].kind is .Action { action, raw_verb, .. } { assert action == .Squash && raw_verb == "s" } else { assert false }
+    if plan.lines[idxs[4]].kind is .Action { action, flags, target, .. } {
+        assert action == .Fixup && flags == "-C" && target == "5555555"
+    } else { assert false }
+    if plan.lines[idxs[5]].kind is .Action { action, .. } { assert action == .Drop } else { assert false }
+    if plan.lines[idxs[6]].kind is .Action { action, target, .. } {
+        assert action == .Exec && target == "cargo test --workspace"
+    } else { assert false }
+    if plan.lines[idxs[7]].kind is .Action { action, .. } { assert action == .Break } else { assert false }
+    if plan.lines[idxs[8]].kind is .Action { action, target, .. } {
+        assert action == .Label && target == "topic-branch"
+    } else { assert false }
+    if plan.lines[idxs[9]].kind is .Action { action, target, .. } {
+        assert action == .Reset && target == "onto"
+    } else { assert false }
+    if plan.lines[idxs[10]].kind is .Action { action, flags, target, message, .. } {
+        assert action == .Merge && flags == "-C 7777777" && target == "topic-branch" && message == "# Merge branch 'topic'"
+    } else { assert false }
+}
+
+test "interactive rebase preserves CRLF and mixed endings losslessly" {
+    let todo = "# header\r\np aaa1111 first\r\n\r\nf bbb2222 second\r\nx echo done\nb"
+
+    let plan = RebasePlan.parse(todo)
+    assert plan.default_ending == "\r\n"
+    assert plan.serialize() == todo
+    assert plan.action_count() == 4u64
+    assert plan.is_valid()
+}
+
+test "rebase plan move up and down skips comments and preserves line endings" {
+    let todo = "# header\r\npick aaa1111 first\r\n# middle comment\r\npick bbb2222 second\r\npick ccc3333 third"
+
+    let plan = RebasePlan.parse(todo)
+    assert !plan.move_entry_up(0u64)
+    assert !plan.move_entry_down(2u64)
+
+    // Move third entry (no trailing newline) up into second slot
+    assert plan.move_entry_up(2u64)
+    assert plan.serialize() == "# header\r\npick aaa1111 first\r\n# middle comment\r\npick ccc3333 third\r\npick bbb2222 second"
+
+    // Move first entry down past the middle comment
+    assert plan.move_entry_down(0u64)
+    assert plan.serialize() == "# header\r\npick ccc3333 third\r\n# middle comment\r\npick aaa1111 first\r\npick bbb2222 second"
+}
+
+test "rebase plan rejects squash and fixup on first commit with clear diagnostic" {
+    let sq = RebasePlan.parse("squash aaa1111 bad first\npick bbb2222 second\n")
+    assert !sq.is_valid()
+    let sq_diags = sq.validate()
+    assert has_diag_code(sq_diags, "squash_first_commit")
+    assert sq_diags[0].message.contains("squash")
+    assert sq_diags[0].message.contains("first")
+
+    let fx = RebasePlan.parse("# comment\nexec echo hello\nfixup aaa1111 bad after exec\npick bbb2222 second\n")
+    assert !fx.is_valid()
+    let fx_diags = fx.validate()
+    assert has_diag_code(fx_diags, "fixup_first_commit")
+    assert fx_diags[0].message.contains("fixup")
+
+    // Dropping the first commit leaves the second commit with nothing to squash into
+    let after_drop = RebasePlan.parse("pick aaa1111 first\nsquash bbb2222 second\n")
+    assert after_drop.is_valid()
+    assert after_drop.set_entry_action(0u64, .Drop) is .Ok(_)
+    assert !after_drop.is_valid()
+    assert has_diag_code(after_drop.validate(), "squash_first_commit")
+}
+
+test "rebase plan validates missing labels empty exec and unknown lines" {
+    let plan = RebasePlan.parse("pick aaa1111 base\nlabel dup\nlabel dup\nreset missing-lbl\nexec\nwat 1234567 unknown\n")
+    assert !plan.is_valid()
+    let diags = plan.validate()
+    assert has_diag_code(diags, "duplicate_label")
+    assert has_diag_code(diags, "unknown_label")
+    assert has_diag_code(diags, "empty_exec")
+    assert has_diag_code(diags, "unknown_line")
+}
+
+test "rebase plan computes resulting commit count and squash preview groups" {
+    let plan = RebasePlan.parse("pick 1111111 feat: core\nfixup 2222222 fix typo\ndrop 3333333 unused experiment\nsquash 4444444 add docs\nreword 5555555 feat: ui\nfixup 6666666 polish ui\nedit 7777777 feat: tests\n")
+
+    assert plan.is_valid()
+    assert plan.resulting_commit_count() == 3u64
+
+    let groups = plan.preview_squash_groups()
+    assert groups.len() == 3u64
+
+    assert groups[0].base_commit == "1111111"
+    assert groups[0].base_action == .Pick
+    assert groups[0].folded_commits == ["2222222", "4444444"]
+    assert groups[0].folded_actions == [.Fixup, .Squash]
+    assert groups[0].uses_squash_message
+
+    assert groups[1].base_commit == "5555555"
+    assert groups[1].base_action == .Reword
+    assert groups[1].folded_commits == ["6666666"]
+    assert !groups[1].uses_squash_message
+
+    assert groups[2].base_commit == "7777777"
+    assert groups[2].base_action == .Edit
+    assert groups[2].folded_commits.is_empty()
+}
+
+test "rebase plan set_action clears fixup flag when changing to pick and rejects non-commit" {
+    let plan = RebasePlan.parse("pick 1111111 first\nfixup -C 2222222 second\nexec echo ok\n")
+    assert plan.set_entry_action(1u64, .Pick) is .Ok(_)
+    assert plan.serialize() == "pick 1111111 first\npick 2222222 second\nexec echo ok\n"
+
+    // Changing exec to pick is rejected
+    assert plan.set_entry_action(2u64, .Pick) is .Err(_)
+    // Changing to same action is a no-op and does not add an undo entry
+    let before_undo = plan.undo_len()
+    assert plan.set_entry_action(1u64, .Pick) is .Ok(_)
+    assert plan.undo_len() == before_undo
+}
+
+test "rebase plan undo and redo are bounded and truncate redo branch on edit" {
+    let orig = "pick 1111111 one\npick 2222222 two\npick 3333333 three\n"
+
+    let plan = RebasePlan.parse_with_options(orig, 35u8, 2u64)
+    assert !plan.can_undo() && !plan.can_redo()
+    assert !plan.undo() && !plan.redo()
+
+    assert plan.set_entry_action(1u64, .Squash) is .Ok(_)
+    let s1 = plan.serialize()
+    assert plan.set_entry_action(2u64, .Fixup) is .Ok(_)
+    let s2 = plan.serialize()
+    assert plan.move_entry_up(2u64)
+    let s3 = plan.serialize()
+
+    // Bound of 2 drops oldest snapshot (orig), keeps s1 and s2
+    assert plan.undo_len() == 2u64
+    assert plan.undo()
+    assert plan.serialize() == s2
+    assert plan.can_redo()
+    assert plan.undo()
+    assert plan.serialize() == s1
+    assert !plan.undo()
+    assert plan.redo_len() == 2u64
+
+    // Redo restores forward state
+    assert plan.redo()
+    assert plan.serialize() == s2
+    assert plan.redo()
+    assert plan.serialize() == s3
+
+    // Undo once then apply a new edit clears redo stack
+    assert plan.undo()
+    assert plan.can_redo()
+    assert plan.set_entry_action(2u64, .Drop) is .Ok(_)
+    assert !plan.can_redo()
+    assert plan.redo_len() == 0u64
+}

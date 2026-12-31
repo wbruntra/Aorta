@@ -41,12 +41,60 @@ pub fn App.ext_load(mut s: App) needs { std.sys.Env, std.sys.Clock, std.sys.Fs }
     let root = s.ext_root()
     s.extview.reload(root)
     s.extview.load_icons()
+    s.trust_refresh_page()
 }
 
 pub fn App.ext_install(mut s: App, path: str) needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
     if s.extview.root.is_empty() { s.ext_load() }
     match aorta.extview.install_vsix(mut s.extview, path) {
-        .Ok(_) => { s.extview.load_icons(); s.ext_detail = s.extview.detail_open }
+        .Ok(entry) => {
+            s.extview.load_icons()
+            let data_dir = s.vscode_import_data_dir()
+            let ext_dir = std.path.join(s.extview.root.clone(), entry.folder.clone())
+            let themes = aorta.vscode.read_extension_themes(ext_dir, entry.folder.clone())
+            for te in themes {
+                let th_opt: Option<aorta.vscode.Theme> = try { .Some(aorta.vscode.load_theme(te.path.clone())?) } catch { _ => .None }
+                let .Some(th) = th_opt else { continue }
+                if th.name.trim().is_empty() { th.name = te.label.clone() }
+                if th.theme_type.trim().is_empty() { th.theme_type = te.ui_theme.clone() }
+                if !data_dir.is_empty() {
+                    theme_persist_imported_at(data_dir.clone(), aorta.vscode.clone_theme(th))
+                }
+                th.name = imported_theme_id(th.name)
+                let fb = fallback_full_for_type(th.theme_type.clone(), .None)
+                let full = aorta.themes.from_vscode_full(th, fb)
+                if s.pal.name == full.name || (s.theme_full is .Some(cur) && cur.name == full.name) {
+                    let _ = s.theme_install_theme(move full)
+                } else {
+                    let _ = s.theme_cache_add(move full, true)
+                }
+            }
+            let removed_any = false
+            let remove_err = "".clone()
+            let existing = aorta.extensions.scan(s.extview.root.clone())
+            for old in existing.found {
+                if old.manifest.id != entry.id { continue }
+                let old_path = std.path.join(s.extview.root.clone(), old.folder.clone())
+                if vi_same_ext_root(old_path.clone(), ext_dir.clone()) { continue }
+                let ok = try { std.sys.Fs.remove_tree(old_path)?; true } catch { _ => false }
+                if ok {
+                    removed_any = true
+                } else if remove_err.is_empty() {
+                    remove_err = "Installed ${entry.folder.clone()}, but could not remove previous version ${old.folder.clone()}."
+                }
+            }
+            if removed_any {
+                let keep_msg = s.extview.message.clone()
+                s.extview.reload(s.extview.root.clone())
+                s.extview.open(entry.id.clone())
+                s.extview.load_icons()
+                s.extview.message = keep_msg
+            }
+            if !remove_err.is_empty() { s.extview.message = remove_err }
+            s.snippet_reload()
+            s.ext_detail = s.extview.detail_open
+            s.trust_refresh_page()
+        }
         .Err(msg) => s.extview.message = msg
     }
 }
@@ -55,19 +103,78 @@ pub fn App.ext_act(mut s: App, move act: aorta.extview.Act, mut cmds: ui.Cmds<Ms
     let keep_query_focus = false
     match move act {
         .InstallVsix => s.chores.push(.InstallVsix)
+        .ImportVsCode => { s.import_from_vscode(); s.ext_detail = s.extview.detail_open }
         .Query(text) => { s.extview.act(.Query(move text), true); s.ext_detail = s.extview.detail_open; keep_query_focus = true }
         .ClearQuery => { s.extview.act(.ClearQuery, true); s.ext_detail = s.extview.detail_open; keep_query_focus = true }
-        .Refresh => { if s.extview.root.is_empty() { s.ext_load() }; s.extview.act(.Refresh, true); s.extview.load_icons(); s.ext_detail = s.extview.detail_open }
+        .Refresh => { if s.extview.root.is_empty() { s.ext_load() }; s.extview.act(.Refresh, true); s.extview.load_icons(); s.ext_detail = s.extview.detail_open; s.trust_refresh_page() }
         .Open(id) => { s.extview.act(.Open(move id), true); s.extview.load_icons(); s.ext_detail = s.extview.detail_open }
         .CloseDetails => { s.extview.act(.CloseDetails, true); s.ext_detail = s.extview.detail_open }
-        .ToggleEnable(id) => { s.extview.act(.ToggleEnable(move id), true); s.ext_detail = s.extview.detail_open }
-        .Uninstall(id) => { s.extview.act(.Uninstall(move id), true); s.ext_detail = s.extview.detail_open }
+        .ToggleEnable(id) => { s.extview.act(.ToggleEnable(move id), true); s.ext_detail = s.extview.detail_open; s.trust_refresh_page() }
+        .Uninstall(id) => { s.extview.act(.Uninstall(move id), true); s.ext_detail = s.extview.detail_open; s.trust_refresh_page() }
         .Select(id) => s.extview.act(.Select(move id), true)
         .Scroll(dy) => s.extview.act(.Scroll(dy), true)
         .DetailScroll(dy) => s.extview.act(.DetailScroll(dy), true)
         .SearchFocus => { s.extview.act(.SearchFocus, true); keep_query_focus = true }
     }
     if keep_query_focus { cmds.focus(ext_query_id()) } else { cmds.focus(code_id()) }
+}
+
+/// Resolved badge and version pill metadata for one visible extension card.
+@derive(Eq)
+pub struct ExtCardBadge {
+    pub id: str
+    pub version: str
+    pub badge: aorta.extview.Badge
+    pub label: str
+    pub bg: ui.Color
+    pub fg: ui.Color
+}
+
+/// Card geometry for the active Extensions sidebar width.
+pub fn App.ext_card_layout(s: App) -> aorta.extview.CardLayout {
+    aorta.extview.card_layout(s.side_w())
+}
+
+/// Section header text reflecting total installed and active filter counts.
+pub fn App.ext_section_header(s: App) -> str {
+    let total = s.extview.entries.len()
+    let shown = s.extview.draw_filtered().len()
+    let filtering = !s.extview.query.trim().is_empty()
+    aorta.extview.section_label(total, shown, filtering)
+}
+
+/// Empty-state `(title, hint)` pair for the current search query.
+pub fn App.ext_empty_state(s: App) -> (str, str) {
+    (aorta.extview.empty_title(s.extview.query), aorta.extview.empty_hint(s.extview.query))
+}
+
+/// Detail header `(inner_w, name_w, header_h)` metrics for the active code pane.
+pub fn App.ext_detail_header_metrics(s: App) -> (f32, f32, f32) {
+    let has_desc = match s.extview.find(s.extview.detail.clone()) {
+        .Some(i) => !s.extview.entries[i].description.is_empty()
+        .None => false
+    }
+    aorta.extview.detail_header_metrics(s.code_w(), has_desc)
+}
+
+/// Status badge and formatted version pill metadata for every filtered extension card.
+pub fn App.ext_card_badges(s: App) -> Vec<ExtCardBadge> {
+    let look = ext_look(s.pal)
+    let shown = s.extview.draw_filtered()
+    let out: Vec<ExtCardBadge> = []
+    for k in 0..shown.len() {
+        let e = s.extview.entries[shown[k]]
+        let badge = aorta.extview.badge_for(e, false)
+        out.push(ExtCardBadge {
+            id: e.id.clone()
+            version: aorta.extview.version_label(e.version)
+            badge
+            label: aorta.extview.badge_label(badge)
+            bg: aorta.extview.badge_bg(badge, look)
+            fg: aorta.extview.badge_fg(badge, look)
+        })
+    }
+    out
 }
 
 test "extension search keeps focus in the query field while typing" {
@@ -86,5 +193,297 @@ test "extension search keeps focus in the query field while typing" {
             .Some(.Focus { key }) => assert key == ext_query_id()
             _ => assert false
         }
+    }
+}
+
+priv fn ext_test_entry(id: str, name: str, version: str, desc: str, enabled: bool, support: aorta.extview.Support) -> aorta.extview.Entry {
+    aorta.extview.Entry {
+        id: id.clone()
+        folder: id.clone()
+        name: name.clone()
+        display_name: name.clone()
+        version: version.clone()
+        publisher: "acme".clone()
+        description: desc.clone()
+        row_desc: desc.clone()
+        meta: "acme  ·  v${version}  ·  ${id}"
+        search_text: "${name} acme ${desc} ${id}"
+        enabled
+        support
+        support_note: if support is .Works { "Works in Aorta".clone() } else { "Not supported yet".clone() }
+        icon_letter: "E".clone()
+    }
+}
+
+test "ext view helpers wire card layout, badges, section headers, empty state and detail header" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.side = true
+        s.w = 1200.0
+        s.h = 800.0
+
+        // Theme-aware look mapping for dark and light palettes.
+        let dark_look = ext_look(aorta.themes.dark_2026())
+        let light_look = ext_look(aorta.themes.light_2026())
+        assert dark_look.badge != light_look.badge
+        assert dark_look.warning != light_look.warning
+        assert dark_look.icon_bg != light_look.icon_bg
+        assert dark_look.code_text != light_look.code_text
+
+        // Card layout matches the sidebar width.
+        let lay = s.ext_card_layout()
+        let expected = aorta.extview.card_layout(s.side_w())
+        assert lay == expected && lay.row_h == 78.0 && lay.text_w >= 40.0
+
+        // Empty state switches cleanly between no installs and no search matches.
+        let (t0, h0) = s.ext_empty_state()
+        assert t0 == "No extensions installed" && h0 == "Install a VSIX extension to see it listed here."
+        s.extview.query = "zzz".clone()
+        let (t1, h1) = s.ext_empty_state()
+        assert t1 == "No matching extensions" && h1 == "Try a different name, publisher, or keyword."
+        s.extview.query = "".clone()
+
+        // Populate entries covering Installed, Disabled and Unsupported badges.
+        s.extview.entries.push(ext_test_entry("acme.theme", "Theme", "1.2.3", "Calm theme", true, .Works))
+        s.extview.entries.push(ext_test_entry("acme.old", "Old", "v2.0.0", "Disabled ext", false, .Works))
+        s.extview.entries.push(ext_test_entry("acme.run", "Runner", "0.5.0", "", true, .NotSupported))
+        s.extview.rebuild_filter()
+
+        assert s.ext_section_header() == "Installed  3"
+        let badges = s.ext_card_badges()
+        assert badges.len() == 3u64
+        assert badges[0].badge is .Installed && badges[0].label == "Installed" && badges[0].version == "v1.2.3"
+        assert badges[0].fg == ext_look(s.pal).badge
+        assert badges[1].badge is .Disabled && badges[1].label == "Disabled" && badges[1].version == "v2.0.0"
+        assert badges[1].fg == ext_look(s.pal).muted
+        assert badges[2].badge is .Unsupported && badges[2].label == "Unsupported" && badges[2].version == "v0.5.0"
+        assert badges[2].fg == ext_look(s.pal).warning
+
+        // Filtering updates section header and card badges together.
+        s.extview.query = "runner".clone()
+        s.extview.rebuild_filter()
+        assert s.ext_section_header() == "Installed  1 of 3"
+        let filtered = s.ext_card_badges()
+        assert filtered.len() == 1u64 && filtered[0].id == "acme.run"
+
+        // Detail header metrics track description presence.
+        s.extview.detail = "acme.theme".clone()
+        let (iw1, nw1, h_with) = s.ext_detail_header_metrics()
+        s.extview.detail = "acme.run".clone()
+        let (iw2, nw2, h_without) = s.ext_detail_header_metrics()
+        assert iw1 == iw2 && nw1 == nw2 && h_with - h_without == 24.0
+
+        // Headless sidebar and details render with ext_look(s.pal).
+        let look = ext_look(s.pal)
+        let vs = ui.View.empty<Msg>(s.side_w(), 500.0)
+        vs.begin()
+        aorta.extview.sidebar(mut vs, s.extview, look, s.side_w(), 500.0, |move act| .Ext { act: move act })
+        vs.finish_build()
+        assert vs.node_count() > 0u64
+
+        s.extview.detail_open = true
+        s.extview.detail = "acme.theme".clone()
+        let vd = ui.View.empty<Msg>(s.code_w(), s.code_h())
+        vd.begin()
+        aorta.extview.details(mut vd, s.extview, look, s.code_w(), s.code_h(), |move act| .Ext { act: move act })
+        vd.finish_build()
+        assert vd.node_count() > 0u64
+    }
+}
+
+test "ext refresh toggle and uninstall keep open trust page limited extension count in sync" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-app-ext-trust-sync")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let work = std.path.join(dir.path(), "work")
+        let ext_root = std.path.join(dir.path(), "extensions")
+        let ext_dir = std.path.join(ext_root.clone(), "acme.runner-1.0.0")
+        std.sys.Fs.make_dir_all(work.clone())?
+        std.sys.Fs.make_dir_all(ext_dir.clone())?
+        std.sys.write_text(std.path.join(work.clone(), "a.txt"), "hi\n")?
+        std.sys.write_text(std.path.join(ext_dir, "package.json"), "{\"name\":\"runner\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"displayName\":\"Runner\",\"main\":\"./out.js\"}")?
+
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.open_folder(work)
+        s.open_trust_page()
+        assert s.trust_limited_extensions() == 0u64
+
+        s.extview.root = ext_root
+        s.ext_act(.Refresh, mut cmds)
+        assert s.trust_limited_extensions() == 1u64
+        let saw_one = false
+        if s.trust_page is .Some(p) {
+            for item in p.untrusted_items { if item.contains("1 extensions") { saw_one = true } }
+        }
+        assert saw_one
+
+        s.ext_act(.ToggleEnable("acme.runner".clone()), mut cmds)
+        assert s.trust_limited_extensions() == 0u64
+        let saw_zero = false
+        if s.trust_page is .Some(p) {
+            for item in p.untrusted_items { if item == "Extensions are disabled or have limited functionality" { saw_zero = true } }
+        }
+        assert saw_zero
+
+        s.ext_act(.ToggleEnable("acme.runner".clone()), mut cmds)
+        assert s.trust_limited_extensions() == 1u64
+        s.ext_act(.Uninstall("acme.runner".clone()), mut cmds)
+        assert s.trust_limited_extensions() == 0u64
+        let saw_after_uninstall = false
+        if s.trust_page is .Some(p) {
+            for item in p.untrusted_items { if item == "Extensions are disabled or have limited functionality" { saw_after_uninstall = true } }
+        }
+        assert saw_after_uninstall
+    }
+}
+
+priv fn evh_le16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push(((v >> 8u16) & 255u16).to_u8())
+}
+
+priv fn evh_le32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn evh_text_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+priv fn evh_make_zip(entries: Vec<(str, str)>) -> Vec<u8> {
+    let local: Vec<u8> = []
+    let central: Vec<u8> = []
+    let count: u16 = entries.len().to_u16()
+    for pair in entries {
+        let name = evh_text_bytes(pair.0.clone())
+        let data = evh_text_bytes(pair.1.clone())
+        let offset = local.len().to_u32()
+        evh_le32(mut local, 0x04034b50u32)
+        evh_le16(mut local, 20u16)
+        evh_le16(mut local, 0u16)
+        evh_le16(mut local, 0u16)
+        evh_le16(mut local, 0u16)
+        evh_le16(mut local, 0u16)
+        evh_le32(mut local, std.hash.crc32(data.view_of()))
+        evh_le32(mut local, data.len().to_u32())
+        evh_le32(mut local, data.len().to_u32())
+        evh_le16(mut local, name.len().to_u16())
+        evh_le16(mut local, 0u16)
+        for i in 0..name.len() { local.push(name[i]) }
+        for i in 0..data.len() { local.push(data[i]) }
+        evh_le32(mut central, 0x02014b50u32)
+        evh_le16(mut central, 20u16)
+        evh_le16(mut central, 20u16)
+        evh_le16(mut central, 0u16)
+        evh_le16(mut central, 0u16)
+        evh_le16(mut central, 0u16)
+        evh_le16(mut central, 0u16)
+        evh_le32(mut central, std.hash.crc32(data.view_of()))
+        evh_le32(mut central, data.len().to_u32())
+        evh_le32(mut central, data.len().to_u32())
+        evh_le16(mut central, name.len().to_u16())
+        evh_le16(mut central, 0u16)
+        evh_le16(mut central, 0u16)
+        evh_le16(mut central, 0u16)
+        evh_le16(mut central, 0u16)
+        evh_le32(mut central, 0u32)
+        evh_le32(mut central, offset)
+        for i in 0..name.len() { central.push(name[i]) }
+    }
+    let out: Vec<u8> = []
+    for b in local { out.push(b) }
+    let cd_off = out.len().to_u32()
+    for b in central { out.push(b) }
+    let cd_size = out.len().to_u32() - cd_off
+    evh_le32(mut out, 0x06054b50u32)
+    evh_le16(mut out, 0u16)
+    evh_le16(mut out, 0u16)
+    evh_le16(mut out, count)
+    evh_le16(mut out, count)
+    evh_le32(mut out, cd_size)
+    evh_le32(mut out, cd_off)
+    evh_le16(mut out, 0u16)
+    out
+}
+
+test "ext_install activates and persists VSIX themes and snippets immediately" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let d = "$"
+        let temp = std.r#test.TempDir.with_prefix("aorta-vsix-activate")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data_dir = temp.join("data")?
+        let pkg = "{\"name\":\"vsix-pack\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"displayName\":\"VSIX Pack\",\"contributes\":{\"themes\":[{\"label\":\"VSIX Glow\",\"uiTheme\":\"vs\",\"path\":\"./themes/glow.json\"}],\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/b.json\"}]}}"
+        let zip = evh_make_zip([
+            ("extension/package.json", pkg.clone())
+            ("extension/themes/glow.json", "{\"name\":\"\",\"colors\":{\"editor.background\":\"#F0F2F4\"}}")
+            ("extension/snippets/b.json", "{\"VsixFn\":{\"prefix\":\"vfn\",\"body\":\"fn ${d}{1:run}() {$0}\",\"description\":\"vsix snippet\"}}")
+        ])
+        let vsix = temp.join("pack.vsix")?
+        std.sys.Fs.write(vsix.clone(), zip)?
+
+        let s = App {}
+        s.session_dir = data_dir.clone()
+        s.ext_install(vsix.clone())
+
+        assert s.extview.entries.len() == 1u64 && s.extview.entries[0].id == "acme.vsix-pack"
+        assert s.theme_use_name("VSIX Glow")
+        assert s.pal.bg == aorta.themes.rgb(0xF0F2F4)
+        assert s.theme_full is .Some(full) && full.kind is .Light
+        assert std.sys.Fs.exists(std.path.join(imported_themes_dir(data_dir.clone()), "${theme_slug("VSIX Glow")}.json"))?
+        let snips = s.snip.svc.get_snippets_sync("blood".clone(), .None, aorta.snippet.GetOptions {})
+        assert snips.len() == 1u64 && snips[0].prefix == "vfn"
+
+        let rev = s.theme_rev
+        let updated = evh_make_zip([
+            ("extension/package.json", pkg)
+            ("extension/themes/glow.json", "{\"name\":\"\",\"colors\":{\"editor.background\":\"#D0D2D4\"}}")
+            ("extension/snippets/b.json", "{\"VsixFn\":{\"prefix\":\"vfn\",\"body\":\"fn ${d}{1:run}() {$0}\",\"description\":\"vsix snippet\"}}")
+        ])
+        std.sys.Fs.write(vsix.clone(), updated)?
+        s.ext_install(vsix)
+        assert s.pal.name == "VSIX Glow" && s.pal.bg == aorta.themes.rgb(0xD0D2D4)
+        assert s.theme_rev == rev + 1u64 && s.syntax_theme.valid
+
+        // Incomplete v2.0.0 VSIX missing its declared snippet file is rejected before touching v1.0.0.
+        let bad_pkg2 = "{\"name\":\"vsix-pack\",\"publisher\":\"acme\",\"version\":\"2.0.0\",\"displayName\":\"VSIX Pack\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/b2.json\"}]}}"
+        let bad_vsix2 = temp.join("bad-pack2.vsix")?
+        std.sys.Fs.write(bad_vsix2.clone(), evh_make_zip([("extension/package.json", bad_pkg2)]))?
+        s.ext_install(bad_vsix2)
+        assert s.extview.entries.len() == 1u64 && s.extview.entries[0].version == "1.0.0"
+        let v1_dir = std.path.join(s.extview.root.clone(), "acme.vsix-pack-1.0.0")
+        let v2_dir = std.path.join(s.extview.root.clone(), "acme.vsix-pack-2.0.0")
+        assert std.sys.Fs.exists(std.path.join(v1_dir.clone(), "package.json"))?
+        assert std.sys.Fs.exists(std.path.join(v1_dir, "snippets/b.json"))?
+        assert !(std.sys.Fs.exists(v2_dir) ?? false)
+        let recovered = App {}
+        recovered.session_dir = data_dir.clone()
+        recovered.snippet_reload()
+        let still_v1 = recovered.snip.svc.get_snippets_sync("blood".clone(), .None, aorta.snippet.GetOptions {})
+        assert still_v1.len() == 1u64 && still_v1[0].prefix == "vfn"
+
+        let pkg2 = "{\"name\":\"vsix-pack\",\"publisher\":\"acme\",\"version\":\"2.0.0\",\"displayName\":\"VSIX Pack\",\"contributes\":{\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/b2.json\"}]}}"
+        let zip2 = evh_make_zip([
+            ("extension/package.json", pkg2)
+            ("extension/snippets/b2.json", "{\"VsixFn2\":{\"prefix\":\"vfn2\",\"body\":\"fn ${d}{1:go}() {$0}\",\"description\":\"v2 snippet\"}}")
+        ])
+        let vsix2 = temp.join("pack2.vsix")?
+        std.sys.Fs.write(vsix2.clone(), zip2)?
+        s.ext_install(vsix2)
+        assert s.extview.entries.len() == 1u64 && s.extview.entries[0].version == "2.0.0"
+        let snips2 = s.snip.svc.get_snippets_sync("blood".clone(), .None, aorta.snippet.GetOptions {})
+        assert snips2.len() == 1u64 && snips2[0].prefix == "vfn2"
+
+        std.sys.write_text(settings_user_path(data_dir), "{\"workbench.colorTheme\":\"VSIX Glow\"}")?
+        let fresh = App {}
+        fresh.settings_load_at(data_dir)
+        assert fresh.pal.name == "VSIX Glow"
+        assert fresh.pal.bg == aorta.themes.rgb(0xD0D2D4)
+        assert fresh.theme_full is .Some(full) && full.kind is .Light
     }
 }

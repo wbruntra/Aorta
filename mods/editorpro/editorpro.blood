@@ -1,0 +1,916 @@
+/// VS Code-compatible Render Whitespace, Invisible/Bidi Unicode Hazard Detector,
+/// and LSP Folding Ranges + `#region` + Indentation Fallback Merger.
+namespace aorta.editorpro
+
+// ============================================================================
+// 1. Render Whitespace (zero-reallocation `into` buffer API)
+// ============================================================================
+
+/// VS Code `editor.renderWhitespace` modes.
+@derive(Copy, Eq, Show)
+pub enum WhitespaceMode {
+    None,
+    Boundary,
+    Selection,
+    Trailing,
+    All,
+}
+
+/// Visual glyph kind for a rendered whitespace byte.
+@derive(Copy, Eq, Show)
+pub enum WhitespaceKind {
+    SpaceDot,
+    TabArrow,
+}
+
+/// A single rendered whitespace marker on a line.
+@derive(Copy, Eq, Show)
+pub struct WhitespaceMark {
+    pub byte_offset: u64
+    pub visual_col: u64
+    pub kind: WhitespaceKind
+}
+
+@inline
+priv fn is_space_or_tab(b: u8) -> bool { b == 32u8 || b == 9u8 }
+
+@inline
+priv fn in_any_selection(idx: u64, selections: [(u64, u64)]) -> bool {
+    for i in 0..selections.len {
+        let (lo, hi) = selections[i]
+        if lo <= idx && idx < hi { return true }
+    }
+    false
+}
+
+/// Emits whitespace markers for `line` under `mode` into `out`, clearing `out` first
+/// and reusing its backing buffer. Reserve enough capacity for the emitted marks
+/// before calling on the paint path to avoid allocations.
+/// Byte offsets are UTF-8 offsets. Columns count Unicode scalars, with tabs
+/// advancing to the next tab stop and a default tab size of four.
+///
+/// - `.None`: emits nothing.
+/// - `.Boundary`: emits whitespace except for isolated internal spaces.
+/// - `.Selection`: emits spaces/tabs whose byte offset falls in any `[lo, hi)` span in `selections`.
+/// - `.Trailing`: emits spaces/tabs after the last non-whitespace byte (or all on whitespace-only lines).
+/// - `.All`: emits every ASCII space (`0x20`) and tab (`0x09`).
+pub fn whitespace_marks_into(
+    line: str,
+    mode: WhitespaceMode,
+    selections: [(u64, u64)],
+    tab_size: u64,
+    mut out: Vec<WhitespaceMark>,
+) {
+    out.clear()
+    if mode is .None { return }
+    if mode is .Selection && selections.len == 0u64 { return }
+
+    let n = line.len()
+    if n == 0u64 { return }
+    let ts = if tab_size == 0u64 { 4u64 } else { tab_size }
+
+    let need_bounds = (mode is .Boundary) || (mode is .Trailing)
+    let first_nw: i64 = -1i64
+    let last_nw: i64 = -1i64
+    if need_bounds {
+        for idx in 0..n {
+            let c = line.byte(idx)
+            if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+                if first_nw < 0i64 { first_nw = idx.to_i64() }
+                last_nw = idx.to_i64()
+            }
+        }
+    }
+
+    let idx: u64 = 0u64
+    let col: u64 = 0u64
+    while idx < n {
+        let b = line.byte(idx)
+        if b == 32u8 {
+            let emit = match mode {
+                .All => true
+                .None => false
+                .Trailing => first_nw < 0i64 || idx.to_i64() > last_nw
+                .Boundary => {
+                    let inside = first_nw >= 0i64 && first_nw <= idx.to_i64() && idx.to_i64() <= last_nw
+                    if !inside {
+                        true
+                    } else {
+                        let prev_ws = idx > 0u64 && is_space_or_tab(line.byte(idx - 1u64))
+                        let next_ws = idx + 1u64 < n && is_space_or_tab(line.byte(idx + 1u64))
+                        prev_ws || next_ws
+                    }
+                }
+                .Selection => in_any_selection(idx, selections)
+            }
+            if emit {
+                out.push(WhitespaceMark {
+                    byte_offset: idx
+                    visual_col: col
+                    kind: .SpaceDot
+                })
+            }
+            col += 1u64
+            idx += 1u64
+        } else if b == 9u8 {
+            let emit = match mode {
+                .All => true
+                .None => false
+                .Trailing => first_nw < 0i64 || idx.to_i64() > last_nw
+                .Boundary => true
+                .Selection => in_any_selection(idx, selections)
+            }
+            if emit {
+                out.push(WhitespaceMark {
+                    byte_offset: idx
+                    visual_col: col
+                    kind: .TabArrow
+                })
+            }
+            col += ts - (col % ts)
+            idx += 1u64
+        } else if b < 128u8 {
+            if b != 10u8 && b != 13u8 { col += 1u64 }
+            idx += 1u64
+        } else {
+            let slen = std.text.scalar_len(b)
+            let step = if idx + slen <= n { slen } else { n - idx }
+            col += 1u64
+            idx += step
+        }
+    }
+}
+
+/// Convenience wrapper allocating a fresh `Vec<WhitespaceMark>`.
+pub fn whitespace_marks(
+    line: str,
+    mode: WhitespaceMode,
+    selections: [(u64, u64)],
+    tab_size: u64,
+) -> Vec<WhitespaceMark> {
+    let out: Vec<WhitespaceMark> = []
+    whitespace_marks_into(line, mode, selections, tab_size, mut out)
+    out
+}
+
+// ============================================================================
+// 2. Invisible, Control & Trojan-Source Bidi Unicode Detector
+// ============================================================================
+
+/// Severity of a detected Unicode hazard.
+@derive(Copy, Eq, Show)
+pub enum HazardSeverity {
+    Warning,
+    SecurityBidi,
+}
+
+/// Category of a detected Unicode hazard.
+@derive(Copy, Eq, Show)
+pub enum HazardKind {
+    ZeroWidth,
+    NonBreakingSpace,
+    ControlChar,
+    BidiControl,
+}
+
+/// A single flagged character in UTF-8 source text.
+@derive(Eq, Show)
+pub struct UnicodeHazard {
+    pub byte_offset: u64
+    pub byte_len: u64
+    pub line: u64
+    pub col: u64
+    pub codepoint: u32
+    pub kind: HazardKind
+    pub severity: HazardSeverity
+    pub label: str
+}
+
+/// Formats a Unicode scalar as `[U+XXXX]` (uppercase hexadecimal, zero-padded to at least 4 digits).
+pub fn format_codepoint_label(cp: u32) -> str {
+    let digits: [u8; 8] = [0u8; 8]
+    let count: u64 = 0u64
+    let n: u32 = cp
+    while n > 0u32 || count < 4u64 {
+        let d = (n & 0xFu32).to_u8()
+        digits[count] = if d < 10u8 { 48u8 + d } else { 55u8 + d }
+        count += 1u64
+        n = n >> 4u32
+    }
+    let out = std.text.with_capacity(count + 4u64)
+    out.push("[U+")
+    let i = count
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    out.push_byte(93u8)
+    out
+}
+
+/// Single-pass UTF-8 scanner writing hazards with zero-based line and scalar columns into `out`:
+/// - Common zero-width format characters and mid-file `U+FEFF`
+/// - Non-breaking space (`U+00A0`)
+/// - C0/C1 control chars (`U+0000..U+001F` excluding `\t`/`\r`/`\n`, `U+007F`, `U+0080..U+009F`)
+/// - Bidi overrides, embeddings, and isolates (`U+202A..U+202E`, `U+2066..U+2069`) with `.SecurityBidi`
+pub fn scan_unicode_hazards_into(text: str, mut out: Vec<UnicodeHazard>) {
+    out.clear()
+    let n = text.len()
+    let i: u64 = 0u64
+    let line: u64 = 0u64
+    let col: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b < 128u8 {
+            if b >= 32u8 && b < 127u8 {
+                col += 1u64
+                i += 1u64
+                continue
+            }
+            if b == 10u8 {
+                line += 1u64
+                col = 0u64
+                i += 1u64
+                continue
+            }
+            if b == 13u8 {
+                line += 1u64
+                col = 0u64
+                if i + 1u64 < n && text.byte(i + 1u64) == 10u8 { i += 2u64 } else { i += 1u64 }
+                continue
+            }
+            if b == 9u8 {
+                col += 1u64
+                i += 1u64
+                continue
+            }
+            let cp = b.to_u32()
+            out.push(UnicodeHazard {
+                byte_offset: i
+                byte_len: 1u64
+                line: line
+                col: col
+                codepoint: cp
+                kind: .ControlChar
+                severity: .Warning
+                label: format_codepoint_label(cp)
+            })
+            col += 1u64
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(text, i)
+            let cp: u32 = d.c
+            let step = if d.len > 0u64 { d.len } else { 1u64 }
+            let kind: Option<HazardKind> = if (cp >= 0x202Au32 && cp <= 0x202Eu32) || (cp >= 0x2066u32 && cp <= 0x2069u32) {
+                .Some(.BidiControl)
+            } else if cp == 0x00A0u32 {
+                .Some(.NonBreakingSpace)
+            } else if (cp >= 0x200Bu32 && cp <= 0x200Du32)
+                || (cp >= 0x2060u32 && cp <= 0x2064u32)
+                || (cp == 0xFEFFu32 && i > 0u64) {
+                .Some(.ZeroWidth)
+            } else if cp >= 0x0080u32 && cp <= 0x009Fu32 {
+                .Some(.ControlChar)
+            } else {
+                .None
+            }
+            if kind is .Some(k) {
+                out.push(UnicodeHazard {
+                    byte_offset: i
+                    byte_len: step
+                    line: line
+                    col: col
+                    codepoint: cp
+                    kind: k
+                    severity: if k is .BidiControl { .SecurityBidi } else { .Warning }
+                    label: format_codepoint_label(cp)
+                })
+            }
+            col += 1u64
+            i += step
+        }
+    }
+}
+
+/// Scans `text` for invisible, control, and Bidi override/isolate Unicode hazards.
+pub fn scan_unicode_hazards(text: str) -> Vec<UnicodeHazard> {
+    let out: Vec<UnicodeHazard> = []
+    scan_unicode_hazards_into(text, mut out)
+    out
+}
+
+// ============================================================================
+// 3. LSP Folding Ranges + `#region` Merger (`FoldingStore`, `std.Storable`)
+// ============================================================================
+
+/// LSP FoldingRangeKind plus `Other` for untyped ranges.
+@derive(Copy, Eq, Show)
+pub enum FoldingKind {
+    Other,
+    Comment,
+    Imports,
+    Region,
+}
+
+/// Origin of a folding range in the merged store.
+@derive(Copy, Eq, Show)
+pub enum FoldingSource {
+    Lsp,
+    Marker,
+    Indent,
+}
+
+/// A 0-based inclusive multi-line folding range (`end_line > start_line`).
+@derive(Eq, Show)
+pub struct FoldingRange {
+    pub start_line: u64
+    pub end_line: u64
+    pub kind: FoldingKind = .Other
+    pub source: FoldingSource = .Indent
+    pub collapsed_text: Option<str> = .None
+    pub collapsed: bool = false
+}
+
+/// Owned, `std.Storable`-compatible folding range store with parent/level hierarchy.
+@derive(Eq, Show)
+pub struct FoldingStore {
+    pub ranges: Vec<FoldingRange> = []
+    pub parents: Vec<i64> = []
+    pub levels: Vec<u64> = []
+    pub line_count: u64 = 0u64
+}
+
+/// Parses an LSP `textDocument/foldingRange` JSON payload (either a raw JSON array of
+/// `FoldingRange` objects, a JSON-RPC object containing `"result"`, or `null`).
+pub fn parse_lsp_folding_ranges(json_text: str) -> Result<Vec<FoldingRange>, str> {
+    let doc = try {
+        std.json.Doc.parse(json_text)?
+    } catch {
+        err => return .Err(err.format())
+    }
+    let root = doc.root()
+    let arr = if root.is_null() {
+        return .Ok([])
+    } else if root.is_array() {
+        root
+    } else if root.is_object() {
+        match root.get("result") {
+            .Some(res) => {
+                if res.is_null() { return .Ok([]) }
+                if !res.is_array() { return .Err("LSP foldingRange 'result' must be an array or null".clone()) }
+                res
+            }
+            .None => return .Err("LSP foldingRange JSON object must contain 'result'".clone())
+        }
+    } else {
+        return .Err("LSP foldingRange JSON must be an array, response object, or null".clone())
+    }
+
+    let out: Vec<FoldingRange> = []
+    let it = arr.elems()
+    while it.next(arr) is .Some(item) {
+        if !item.is_object() {
+            return .Err("LSP foldingRange element must be an object".clone())
+        }
+        let sl = match item.get("startLine") {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => n
+                .None => return .Err("LSP foldingRange 'startLine' must be a non-negative integer".clone())
+            }
+            .None => return .Err("LSP foldingRange missing 'startLine'".clone())
+        }
+        let el = match item.get("endLine") {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => n
+                .None => return .Err("LSP foldingRange 'endLine' must be a non-negative integer".clone())
+            }
+            .None => return .Err("LSP foldingRange missing 'endLine'".clone())
+        }
+        if el <= sl { continue }
+        let kind: FoldingKind = match item.get("kind") {
+            .Some(kv) => match kv.as_str() {
+                .Some(s) => {
+                    if s == "comment" { .Comment }
+                    else if s == "imports" { .Imports }
+                    else if s == "region" { .Region }
+                    else { .Other }
+                }
+                .None => .Other
+            }
+            .None => .Other
+        }
+        let collapsed_text: Option<str> = match item.get("collapsedText") {
+            .Some(ct) => if ct.is_null() { .None } else { ct.as_str() }
+            .None => .None
+        }
+        out.push(FoldingRange {
+            start_line: sl
+            end_line: el
+            kind: kind
+            source: .Lsp
+            collapsed_text: collapsed_text
+            collapsed: false
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn split_line_spans(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 10u8 {
+            out.push((start, i))
+            i += 1u64
+            start = i
+        } else if b == 13u8 {
+            out.push((start, i))
+            if i + 1u64 < n && text.byte(i + 1u64) == 10u8 { i += 2u64 } else { i += 1u64 }
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    out.push((start, n))
+    out
+}
+
+@inline
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b >= 128u8
+}
+
+priv fn matches_marker_word(line: str, pos: u64, end: u64, word: str) -> bool {
+    let wlen = word.len()
+    if pos + wlen > end { return false }
+    for k in 0..wlen {
+        if ascii_lower(line.byte(pos + k)) != word.byte(k) { return false }
+    }
+    if pos + wlen == end { return true }
+    !is_word_byte(line.byte(pos + wlen))
+}
+
+/// Classifies a single line as `(is_region_start, is_region_end)`.
+/// Recognizes `#region`/`#endregion`, `// #region`/`// #endregion`, `// region`/`// endregion`,
+/// and `/* #region */`/`/* #endregion */` (or `/* region */`/`/* endregion */`).
+pub fn classify_region_marker(line: str) -> (bool, bool) {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+    let has_prefix = false
+    if i + 1u64 < n && line.byte(i) == 47u8 && line.byte(i + 1u64) == 47u8 {
+        has_prefix = true
+        i += 2u64
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+        if i < n && line.byte(i) == 35u8 {
+            i += 1u64
+            while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+        }
+    } else if i + 1u64 < n && line.byte(i) == 47u8 && line.byte(i + 1u64) == 42u8 {
+        has_prefix = true
+        i += 2u64
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+        if i < n && line.byte(i) == 35u8 {
+            i += 1u64
+            while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+        }
+    } else if i < n && line.byte(i) == 35u8 {
+        has_prefix = true
+        i += 1u64
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+    }
+    if !has_prefix { return (false, false) }
+    if matches_marker_word(line, i, n, "endregion") { return (false, true) }
+    if matches_marker_word(line, i, n, "region") { return (true, false) }
+    (false, false)
+}
+
+priv fn region_ranges_for_lines(text: str, spans: [(u64, u64)]) -> Vec<FoldingRange> {
+    let stack: Vec<u64> = []
+    let out: Vec<FoldingRange> = []
+    for line_idx in 0..spans.len {
+        let (lo, hi) = spans[line_idx]
+        let (is_start, is_end) = classify_region_marker(text[lo..hi])
+        if is_start {
+            stack.push(line_idx)
+        } else if is_end && stack.len() > 0u64 {
+            let start_line = stack.pop() ?? line_idx
+            if line_idx > start_line {
+                out.push(FoldingRange {
+                    start_line: start_line
+                    end_line: line_idx
+                    kind: .Region
+                    source: .Marker
+                    collapsed_text: .None
+                    collapsed: false
+                })
+            }
+        }
+    }
+    out.sort_by_key(|r: FoldingRange| -> u64 { r.start_line })
+    out
+}
+
+/// Scans for paired region markers and returns the ranges in document order.
+pub fn scan_region_markers(text: str) -> Vec<FoldingRange> {
+    region_ranges_for_lines(text, split_line_spans(text))
+}
+
+priv fn line_indent_level(line: str, tab_size: u64) -> i64 {
+    let ts = if tab_size == 0u64 { 4u64 } else { tab_size }
+    let indent: u64 = 0u64
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == 32u8 {
+            indent += 1u64
+        } else if b == 9u8 {
+            indent += ts - (indent % ts)
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    if i == n { return -1i64 }
+    indent.to_i64()
+}
+
+priv fn indent_ranges_for_lines(text: str, spans: [(u64, u64)], tab_size: u64) -> Vec<FoldingRange> {
+    let n = spans.len
+    if n < 2u64 { return [] }
+    let p_indent: Vec<i64> = [-1i64]
+    let p_end_above: Vec<u64> = [n]
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+
+    let line = n
+    while line > 0u64 {
+        line -= 1u64
+        let (lo, hi) = spans[line]
+        let indent = line_indent_level(text[lo..hi], tab_size)
+        if indent < 0i64 {
+            if p_end_above.len() > 0u64 { p_end_above[p_end_above.len() - 1u64] = line }
+            continue
+        }
+        let top = p_indent.len() - 1u64
+        if p_indent[top] > indent {
+            while p_indent[p_indent.len() - 1u64] > indent {
+                let _ = p_indent.pop() ?? -1i64
+                let _ = p_end_above.pop() ?? 0u64
+            }
+            let end_above = p_end_above[p_end_above.len() - 1u64]
+            if end_above > line + 1u64 {
+                starts.push(line)
+                ends.push(end_above - 1u64)
+            }
+        }
+        let top2 = p_indent.len() - 1u64
+        if p_indent[top2] == indent {
+            p_end_above[top2] = line
+        } else {
+            p_indent.push(indent)
+            p_end_above.push(line)
+        }
+    }
+
+    let out: Vec<FoldingRange> = Vec.with_capacity(starts.len())
+    let k = starts.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push(FoldingRange {
+            start_line: starts[k]
+            end_line: ends[k]
+            kind: .Other
+            source: .Indent
+            collapsed_text: .None
+            collapsed: false
+        })
+    }
+    out
+}
+
+/// Computes indentation-based fallback folding ranges (0-based lines).
+pub fn scan_indent_folding_ranges(text: str, tab_size: u64) -> Vec<FoldingRange> {
+    indent_ranges_for_lines(text, split_line_spans(text), tab_size)
+}
+
+priv fn sorted_valid_folding_ranges(ranges: [FoldingRange], line_count: u64) -> Vec<FoldingRange> {
+    if line_count < 2u64 || ranges.len == 0u64 { return [] }
+    let valid: Vec<FoldingRange> = []
+    for i in 0..ranges.len {
+        let r = ranges[i].clone()
+        if r.end_line > r.start_line && r.end_line < line_count {
+            valid.push(move r)
+        }
+    }
+    if valid.len() == 0u64 { return [] }
+    valid.sort_by_key(|r: FoldingRange| -> u64 { 0xFFFF_FFFF_FFFF_FFFFu64 - r.end_line })
+    valid.sort_by_key(|r: FoldingRange| -> u64 { r.start_line })
+    valid
+}
+
+priv fn keep_nested_ranges(ranges: [FoldingRange]) -> Vec<FoldingRange> {
+    let out: Vec<FoldingRange> = []
+    let ends: Vec<u64> = []
+    for i in 0..ranges.len {
+        let r = ranges[i]
+        if out.len() > 0u64 && out[out.len() - 1u64].start_line == r.start_line { continue }
+        while ends.len() > 0u64 && ends[ends.len() - 1u64] < r.start_line {
+            let _ = ends.try_pop()
+        }
+        if ends.len() == 0u64 || r.end_line <= ends[ends.len() - 1u64] {
+            ends.push(r.end_line)
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// Deduplicates ranges and discards partial overlaps and out-of-bounds ranges.
+pub fn sanitize_folding_ranges(ranges: [FoldingRange], line_count: u64) -> Vec<FoldingRange> {
+    keep_nested_ranges(sorted_valid_folding_ranges(ranges, line_count))
+}
+
+/// Merges `primary` and `secondary` folding ranges so `primary` ranges always take
+/// precedence and `secondary` ranges are included only when they nest cleanly without
+/// duplicate `start_line` or partial overlaps.
+pub fn merge_folding_ranges(
+    primary: [FoldingRange],
+    secondary: [FoldingRange],
+    line_count: u64,
+) -> Vec<FoldingRange> {
+    let prim = sanitize_folding_ranges(primary, line_count)
+    let sec = sorted_valid_folding_ranges(secondary, line_count)
+    if prim.len() == 0u64 { return keep_nested_ranges(sec) }
+    if sec.len() == 0u64 { return prim }
+
+    // Precompute parent indices and subtree end indices on `prim` for fast O(1)/O(log N) checks.
+    let pn = prim.len()
+    let prim_parents: Vec<i64> = Vec.with_capacity(pn)
+    let prim_subtree_end: Vec<u64> = Vec.filled(pn, 0u64)
+    let p_stack: Vec<u64> = []
+    for i in 0..pn {
+        let cur = prim[i]
+        while p_stack.len() > 0u64 {
+            let top_idx = p_stack[p_stack.len() - 1u64]
+            if prim[top_idx].end_line >= cur.end_line { break }
+            let popped = p_stack.pop() ?? top_idx
+            prim_subtree_end[popped] = i
+        }
+        if p_stack.len() > 0u64 {
+            prim_parents.push(p_stack[p_stack.len() - 1u64].to_i64())
+        } else {
+            prim_parents.push(-1i64)
+        }
+        p_stack.push(i)
+    }
+    while p_stack.len() > 0u64 {
+        let popped = p_stack.pop() ?? 0u64
+        prim_subtree_end[popped] = pn
+    }
+
+    let accepted_sec: Vec<FoldingRange> = []
+    for si in 0..sec.len() {
+        let s = sec[si].clone()
+        // Binary search first index in `prim` with `start_line >= s.start_line`.
+        let lo: u64 = 0u64
+        let hi: u64 = pn
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if prim[mid].start_line < s.start_line { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo < pn && prim[lo].start_line == s.start_line { continue }
+
+        // Check innermost covering range in `prim` before `s.start_line`.
+        let conflict = false
+        if lo > 0u64 {
+            let k: i64 = (lo - 1u64).to_i64()
+            while k >= 0i64 && prim[k.to_u64()].end_line < s.start_line {
+                k = prim_parents[k.to_u64()]
+            }
+            if k >= 0i64 && s.end_line > prim[k.to_u64()].end_line {
+                conflict = true
+            }
+        }
+        if conflict { continue }
+
+        // Check top-level `prim` subtrees starting inside `(s.start_line, s.end_line]`.
+        let j = lo
+        while j < pn && prim[j].start_line <= s.end_line {
+            if prim[j].end_line > s.end_line {
+                conflict = true
+                break
+            }
+            j = prim_subtree_end[j]
+        }
+        if !conflict {
+            accepted_sec.push(move s)
+        }
+    }
+
+    // Resolve conflicts among secondary ranges after filtering against primary ranges.
+    let nested_sec = keep_nested_ranges(accepted_sec)
+    let out: Vec<FoldingRange> = Vec.with_capacity(pn + nested_sec.len())
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < pn && ib < nested_sec.len() {
+        if prim[ia].start_line < nested_sec[ib].start_line {
+            out.push(prim[ia].clone())
+            ia += 1u64
+        } else {
+            out.push(nested_sec[ib].clone())
+            ib += 1u64
+        }
+    }
+    while ia < pn {
+        out.push(prim[ia].clone())
+        ia += 1u64
+    }
+    while ib < nested_sec.len() {
+        out.push(nested_sec[ib].clone())
+        ib += 1u64
+    }
+    out
+}
+
+/// Builds an empty `FoldingStore`.
+pub fn FoldingStore.new() -> FoldingStore {
+    FoldingStore {}
+}
+
+/// Builds a `FoldingStore` from sanitized ranges, computing parent indices and 1-based nesting levels.
+pub fn FoldingStore.from_ranges(move raw_ranges: Vec<FoldingRange>, line_count: u64) -> FoldingStore {
+    let ranges = sanitize_folding_ranges(raw_ranges, line_count)
+    let n = ranges.len()
+    let parents: Vec<i64> = Vec.with_capacity(n)
+    let levels: Vec<u64> = Vec.with_capacity(n)
+    let stack: Vec<u64> = []
+    for i in 0..n {
+        let cur = ranges[i]
+        while stack.len() > 0u64 {
+            let top = stack[stack.len() - 1u64]
+            if ranges[top].start_line <= cur.start_line && ranges[top].end_line >= cur.end_line {
+                break
+            }
+            let _ = stack.try_pop()
+        }
+        if stack.len() > 0u64 {
+            let p = stack[stack.len() - 1u64]
+            parents.push(p.to_i64())
+            levels.push(levels[p] + 1u64)
+        } else {
+            parents.push(-1i64)
+            levels.push(1u64)
+        }
+        stack.push(i)
+    }
+    FoldingStore {
+        ranges: move ranges
+        parents: move parents
+        levels: move levels
+        line_count: line_count
+    }
+}
+
+/// Merges LSP folding ranges, `#region`/`#endregion` markers, and indentation fallback
+/// for `text` (priority: LSP > `#region` markers > indentation fallback).
+pub fn FoldingStore.merge(text: str, lsp_ranges: [FoldingRange], tab_size: u64) -> FoldingStore {
+    let spans = split_line_spans(text)
+    let line_count = spans.len()
+    let markers = region_ranges_for_lines(text, spans)
+    let indents = indent_ranges_for_lines(text, spans, tab_size)
+    let lsp_and_markers = merge_folding_ranges(lsp_ranges, markers, line_count)
+    let all = merge_folding_ranges(lsp_and_markers, indents, line_count)
+    FoldingStore.from_ranges(move all, line_count)
+}
+
+/// Parses LSP `textDocument/foldingRange` JSON and merges with markers and indentation fallback.
+pub fn FoldingStore.merge_json(text: str, lsp_json: str, tab_size: u64) -> Result<FoldingStore, str> {
+    let lsp = match parse_lsp_folding_ranges(lsp_json) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    .Ok(FoldingStore.merge(text, lsp, tab_size))
+}
+
+pub fn FoldingStore.len(s: FoldingStore) -> u64 { s.ranges.len() }
+
+pub fn FoldingStore.parent(s: FoldingStore, idx: u64) -> Option<u64> {
+    if idx >= s.parents.len() { return .None }
+    let p = s.parents[idx]
+    if p >= 0i64 { .Some(p.to_u64()) } else { .None }
+}
+
+pub fn FoldingStore.level(s: FoldingStore, idx: u64) -> u64 {
+    if idx >= s.levels.len() { 0u64 } else { s.levels[idx] }
+}
+
+/// Returns the index of the innermost range containing 0-based `line`, if any.
+pub fn FoldingStore.find_range(s: FoldingStore, line: u64) -> Option<u64> {
+    let n = s.ranges.len()
+    if n == 0u64 { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if s.ranges[mid].start_line <= line { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return .None }
+    let idx: i64 = (lo - 1u64).to_i64()
+    while idx >= 0i64 {
+        let r = s.ranges[idx.to_u64()]
+        if r.start_line <= line && line <= r.end_line { return .Some(idx.to_u64()) }
+        idx = s.parents[idx.to_u64()]
+    }
+    .None
+}
+
+pub fn FoldingStore.set_collapsed(mut s: FoldingStore, idx: u64, collapsed: bool) {
+    if idx < s.ranges.len() {
+        s.ranges[idx].collapsed = collapsed
+    }
+}
+
+pub fn FoldingStore.fold_all(mut s: FoldingStore) {
+    for i in 0..s.ranges.len() { s.ranges[i].collapsed = true }
+}
+
+pub fn FoldingStore.unfold_all(mut s: FoldingStore) {
+    for i in 0..s.ranges.len() { s.ranges[i].collapsed = false }
+}
+
+/// Collapses all folding ranges whose kind is `.Comment`.
+pub fn FoldingStore.fold_all_comments(mut s: FoldingStore) {
+    for i in 0..s.ranges.len() {
+        if s.ranges[i].kind is .Comment { s.ranges[i].collapsed = true }
+    }
+}
+
+/// Collapses all folding ranges whose kind is `.Imports`.
+pub fn FoldingStore.fold_all_imports(mut s: FoldingStore) {
+    for i in 0..s.ranges.len() {
+        if s.ranges[i].kind is .Imports { s.ranges[i].collapsed = true }
+    }
+}
+
+/// Collapses all folding ranges whose kind is `.Region`.
+pub fn FoldingStore.fold_all_regions(mut s: FoldingStore) {
+    for i in 0..s.ranges.len() {
+        if s.ranges[i].kind is .Region { s.ranges[i].collapsed = true }
+    }
+}
+
+/// Collapses all folding ranges at 1-based nesting level `n` (top-level ranges are level 1).
+pub fn FoldingStore.fold_level(mut s: FoldingStore, n: u64) {
+    for i in 0..s.ranges.len() {
+        if s.levels[i] == n { s.ranges[i].collapsed = true }
+    }
+}
+
+/// Expands all folding ranges at 1-based nesting level `n`.
+pub fn FoldingStore.unfold_level(mut s: FoldingStore, n: u64) {
+    for i in 0..s.ranges.len() {
+        if s.levels[i] == n { s.ranges[i].collapsed = false }
+    }
+}
+
+/// Returns the number of currently collapsed folding ranges.
+pub fn FoldingStore.collapsed_count(s: FoldingStore) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..s.ranges.len() {
+        if s.ranges[i].collapsed { count += 1u64 }
+    }
+    count
+}
+
+/// Returns `true` if 0-based `line` is hidden inside any collapsed folding range
+/// (i.e., `r.start_line < line && line <= r.end_line`).
+pub fn FoldingStore.is_line_hidden(s: FoldingStore, line: u64) -> bool {
+    let idx_opt = s.find_range(line)
+    let cur: i64 = match idx_opt {
+        .Some(idx) => idx.to_i64()
+        .None => return false
+    }
+    while cur >= 0i64 {
+        let u = cur.to_u64()
+        let r = s.ranges[u]
+        if r.collapsed && r.start_line < line && line <= r.end_line {
+            return true
+        }
+        cur = s.parents[u]
+    }
+    false
+}

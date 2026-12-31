@@ -1,11 +1,18 @@
 // Translated and modified from RSCode, (c) 2026 Artur Rok, Apache-2.0.
 namespace aorta.app
 
-// colorPicker.css: 240 + 74 header, 8 padding, 25 strips, 8 gaps.
-priv const PICK_W: f32 = 314.0
-priv const PICK_H: f32 = 190.0
-priv const SAT_W: f32 = 232.0
-priv const SAT_H: f32 = 150.0
+// colorPicker.css: geometry constants sourced from mods/colorpicker/popover.blood.
+priv const PICK_W: f32 = aorta.colorpicker.PICKER_W
+priv const PICK_H: f32 = aorta.colorpicker.PICKER_H
+priv const HEADER_H: f32 = aorta.colorpicker.HEADER_H
+priv const SAT_X: f32 = aorta.colorpicker.SAT_X
+priv const SAT_Y: f32 = aorta.colorpicker.SAT_Y
+priv const SAT_W: f32 = aorta.colorpicker.SAT_W
+priv const SAT_H: f32 = aorta.colorpicker.SAT_H
+priv const ALPHA_X: f32 = aorta.colorpicker.ALPHA_X
+priv const HUE_X: f32 = aorta.colorpicker.HUE_X
+priv const STRIP_W: f32 = aorta.colorpicker.STRIP_W
+priv const HEADER_W: f32 = aorta.colorpicker.HEADER_SWATCH_W
 
 @derive(Copy)
 pub struct Picker {
@@ -201,23 +208,29 @@ pub fn picker_input(s: App, b: Buffer, e: ui.InputEvent, width: f32, height: f32
         if e.kind is .Cancel { return .Some(.PickColor(.None,false)) }
         if e.kind is .Key { key, .. } && key == .Escape { return .Some(.PickColor(.None,false)) }
         if e.kind is .Down { button, .. } && button == .Left && inside {
-            if y < 24.0 {
-                if x < 240.0 { p.index = aorta.colorpicker.next_format(p.index) } else { p.color = p.original }
+            if y < HEADER_H {
+                if x < HEADER_W { p.index = aorta.colorpicker.next_format(p.index) } else { p.color = p.original }
                 return .Some(.PickColor(.Some(p),true))
             }
-            if y >= 32.0 && y <= 182.0 {
-                if x >= 8.0 && x <= 240.0 { p.drag = 1 }
-                if x >= 248.0 && x <= 273.0 { p.drag = 2 }
-                if x >= 281.0 && x <= 306.0 { p.drag = 3 }
+            if y >= SAT_Y && y <= SAT_Y+SAT_H {
+                if x >= SAT_X && x <= SAT_X+SAT_W { p.drag = 1 }
+                if x >= ALPHA_X && x <= ALPHA_X+STRIP_W { p.drag = 2 }
+                if x >= HUE_X && x <= HUE_X+STRIP_W { p.drag = 3 }
             }
             if p.drag == 0 { return .Some(.PickColor(.Some(p),false)) }
         }
         if p.drag != 0 && e.kind is .Move | .Down { .. } | .Up { .. } {
             let c = p.color
-            let t = 1.0-fraction((y-32.0)/SAT_H)
-            if p.drag == 1 { p.color = aorta.colorpicker.hsva(c.h,fraction((x-8.0)/SAT_W),t,c.a) }
-            else if p.drag == 2 { p.color.a = (t*1000.0+0.5).to_u64().to_f32()/1000.0 }
-            else { let hue = t*360.0; p.color = aorta.colorpicker.hsva(if hue == 360.0 { 0.0 } else { hue },c.s,c.v,c.a) }
+            if p.drag == 1 {
+                let (sv_s, sv_v) = aorta.colorpicker.sv_from_point(x, y)
+                p.color = aorta.colorpicker.hsva(c.h,sv_s,sv_v,c.a)
+            } else if p.drag == 2 {
+                let t = 1.0 - fraction((y - SAT_Y) / SAT_H)
+                p.color.a = (t * 1000.0 + 0.5).to_u64().to_f32() / 1000.0
+            } else {
+                let hue = aorta.colorpicker.hue_from_point(x, y)
+                p.color = aorta.colorpicker.hsva(hue,c.s,c.v,c.a)
+            }
             let flush = e.kind is .Up { .. }
             if flush { p.drag = 0 }
             return .Some(.PickColor(.Some(p),flush))
@@ -259,6 +272,40 @@ pub fn picker_input(s: App, b: Buffer, e: ui.InputEvent, width: f32, height: f32
     .None
 }
 
+pub fn picker_format_label(index: u64) -> str {
+    match index % aorta.colorpicker.FORMAT_COUNT {
+        0 => "RGB"
+        1 => "HSL"
+        _ => "HEX"
+    }
+}
+
+pub fn picker_pill_colors(orig: aorta.colorpicker.Color) -> (ui.Color, ui.Color, ui.Color) {
+    let ink_rgb = aorta.colorpicker.header_label_ink(orig)
+    let ink = ui.Color.from_rgb(ink_rgb, 1.0)
+    let bg_rgb = if ink_rgb == 0xffffffu32 { 0x000000u32 } else { 0xffffffu32 }
+    (ui.Color.from_rgb(bg_rgb, 0.22), ui.Color.from_rgb(ink_rgb, 0.35), ink)
+}
+
+priv fn draw_checker(mut v: ui.View<Msg>, rx: f32, ry: f32, rw: f32, rh: f32) {
+    let checker = aorta.colorpicker.CHECKER_CELL
+    let row: u64 = 0u64
+    while row.to_f32() * checker < rh {
+        let cy = row.to_f32() * checker
+        let th = if cy + checker > rh { rh - cy } else { checker }
+        let col_i: u64 = 0u64
+        while col_i.to_f32() * checker < rw {
+            let cx = col_i.to_f32() * checker
+            let tw = if cx + checker > rw { rw - cx } else { checker }
+            if aorta.colorpicker.checker_tile_dark(cx + tw * 0.5, cy + th * 0.5) {
+                fill(mut v, rx + cx, ry + cy, tw, th, ui.Color.from_rgb(aorta.colorpicker.checker_color(col_i, row), 1.0))
+            }
+            col_i += 1u64
+        }
+        row += 1u64
+    }
+}
+
 /// Root overlay at the picker's window points: 314 x 190, matching colorPicker.css.
 pub fn draw_picker(s: App, b: Buffer, mut v: ui.View<Msg>) {
     let .Some(p) = s.picker else { return }
@@ -269,53 +316,59 @@ pub fn draw_picker(s: App, b: Buffer, mut v: ui.View<Msg>) {
         v.col("color-picker", ui.Box { w: .Fixed(PICK_W), h: .Fixed(PICK_H) }) { mut v =>
             let white = ui.Color.from_rgb(0xffffff,1.0)
             let black = ui.Color.from_rgb(0,1.0)
-            // editorHoverWidget border, panel, then the 24px header over a 4.5px checkerboard.
+            // editorHoverWidget border, panel, then the 24px header over a clipped 4.5px checkerboard.
             fill(mut v,-1.0,-1.0,PICK_W+2.0,PICK_H+2.0,col(s.pal.edge))
             fill(mut v,0.0,0.0,PICK_W,PICK_H,col(s.pal.raised))
-            fill(mut v,0.0,0.0,PICK_W,24.0,white)
-            let checker = aorta.colorpicker.CHECKER_CELL
-            for j in 0..6u64 {
-                for k in 0..70u64 {
-                    let cx = k.to_f32()*checker
-                    if cx >= PICK_W { break }
-                    let cy = j.to_f32()*checker
-                    if aorta.colorpicker.checker_tile_dark(cx+checker*0.5, cy+checker*0.5) {
-                        fill(mut v,cx,cy,checker,checker,ui.Color.from_rgb(aorta.colorpicker.checker_color(k,j),1.0))
-                    }
-                }
-            }
+            fill(mut v,0.0,0.0,PICK_W,HEADER_H,white)
+            draw_checker(mut v,0.0,0.0,PICK_W,HEADER_H)
             let cur_r = aorta.colorpicker.current_swatch_rect()
             let orig_r = aorta.colorpicker.original_swatch_rect()
             fill(mut v,cur_r.x,cur_r.y,cur_r.w,cur_r.h,ui.Color.from_rgb(c.rgb,c.a))
             fill(mut v,orig_r.x,orig_r.y,orig_r.w,orig_r.h,ui.Color.from_rgb(p.original.rgb,p.original.a))
             let ink = aorta.colorpicker.header_label_ink(c)
             let _ = v.paint_text(aorta.colorpicker.label(c,p.index),ui.PaintText {
-                at: ui.Rect.new(0.0,0.0,240.0,24.0), color: if ink == 0xffffffu32 { white } else { black },
+                at: ui.Rect.new(cur_r.x,cur_r.y,cur_r.w,cur_r.h), color: if ink == 0xffffffu32 { white } else { black },
                 font: ui.Font.aligned(13.0,ui.FACE_MEDIUM,.Center)
             })
-            // Saturation box: white to pure hue across, transparent to black down (white here).
+            // Format cycle pill from popover.blood, with WCAG-contrasting ink over the original swatch.
+            let pill = aorta.colorpicker.format_pill_rect()
+            let (pill_bg, pill_border, pill_ink) = picker_pill_colors(p.original)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(pill.x,pill.y,pill.w,pill.h)
+                fill: pill_bg
+                radius: pill.h * 0.5
+                border_w: 1.0
+                border_color: pill_border
+            })
+            let _ = v.paint_text(picker_format_label(p.index),ui.PaintText {
+                at: ui.Rect.new(pill.x,pill.y,pill.w,pill.h), color: pill_ink,
+                font: ui.Font.aligned(10.0,ui.FACE_MEDIUM,.Center)
+            })
+            // Saturation box: white to pure hue across, transparent to black down.
             let base = aorta.colorpicker.hsva(c.h,1.0,1.0,1.0)
-            fill(mut v,8.0,32.0,SAT_W,SAT_H,white)
+            fill(mut v,SAT_X,SAT_Y,SAT_W,SAT_H,white)
             for i in 0..232u64 {
-                fill(mut v,8.0+i.to_f32(),32.0,1.0,SAT_H,ui.Color.from_rgb(base.rgb,i.to_f32()/231.0))
+                fill(mut v,SAT_X+i.to_f32(),SAT_Y,1.0,SAT_H,ui.Color.from_rgb(base.rgb,i.to_f32()/231.0))
             }
+            // Checkerboard behind the alpha strip so low-opacity colors read clearly.
+            fill(mut v,ALPHA_X,SAT_Y,STRIP_W,SAT_H,white)
+            draw_checker(mut v,ALPHA_X,SAT_Y,STRIP_W,SAT_H)
             for j in 0..150u64 {
-                let dy = 32.0+j.to_f32()
+                let dy = SAT_Y+j.to_f32()
                 let t = j.to_f32()/149.0
-                fill(mut v,8.0,dy,SAT_W,1.0,ui.Color.from_rgb(0,t))
-                fill(mut v,248.0,dy,25.0,1.0,ui.Color.from_rgb(c.rgb,1.0-t))
-                fill(mut v,281.0,dy,25.0,1.0,ui.Color.from_rgb(aorta.colorpicker.hsva((1.0-t)*360.0,1.0,1.0,1.0).rgb,1.0))
+                fill(mut v,SAT_X,dy,SAT_W,1.0,ui.Color.from_rgb(0,t))
+                fill(mut v,ALPHA_X,dy,STRIP_W,1.0,ui.Color.from_rgb(c.rgb,1.0-t))
+                fill(mut v,HUE_X,dy,STRIP_W,1.0,ui.Color.from_rgb(aorta.colorpicker.hue_at_y(dy),1.0))
             }
-            // .slider: capsule geometry from popover.blood, with WCAG core/halo colours
-            // chosen from the current colour so handles stay readable over gradients.
-            let (h_core, h_halo) = aorta.colorpicker.handle_colors(c.rgb)
-            let core_col = ui.Color.from_rgb(h_core,1.0)
-            let halo_col = ui.Color.from_rgb(h_halo,1.0)
-            for i in 0..2u64 {
-                let hr = if i == 0 { aorta.colorpicker.alpha_handle(c.a) } else { aorta.colorpicker.hue_handle(c.h) }
-                fill(mut v,hr.x-1.0,hr.y-1.0,hr.w+2.0,hr.h+2.0,halo_col)
-                fill(mut v,hr.x,hr.y,hr.w,hr.h,core_col)
-            }
+            // .slider: capsule geometry from popover.blood, with WCAG core/halo colours.
+            let (ah_core, ah_halo) = aorta.colorpicker.handle_colors(c.rgb)
+            let ahr = aorta.colorpicker.alpha_handle(c.a)
+            fill(mut v,ahr.x-1.0,ahr.y-1.0,ahr.w+2.0,ahr.h+2.0,ui.Color.from_rgb(ah_halo,1.0))
+            fill(mut v,ahr.x,ahr.y,ahr.w,ahr.h,ui.Color.from_rgb(ah_core,1.0))
+            let (hh_core, hh_halo) = aorta.colorpicker.handle_colors(base.rgb)
+            let hhr = aorta.colorpicker.hue_handle(c.h)
+            fill(mut v,hhr.x-1.0,hhr.y-1.0,hhr.w+2.0,hhr.h+2.0,ui.Color.from_rgb(hh_halo,1.0))
+            fill(mut v,hhr.x,hhr.y,hhr.w,hhr.h,ui.Color.from_rgb(hh_core,1.0))
             // .saturation-selection: 10px reticle at (saturation, value) with a WCAG
             // contrasting core and opposite halo so it reads on light and dark samples.
             let rr = aorta.colorpicker.sv_reticle(c.s,c.v)
@@ -334,6 +387,28 @@ priv fn picker_event(mut s: App, move kind: ui.InputKind, x: f32, y: f32) {
     let column: u64 = 0
     let result = picker_input(s,s.bufs[0],ev,800.0,600.0,40.0,8.0,0,mut column)
     if result is .Some(.PickColor(next,flush)) { s.pick_color(next,flush) }
+}
+
+test "color picker hue handle roundtrips yellow through pointer input" {
+    let s = App {}
+    s.bufs.push(Buffer.new(1,.None,"a.css","x:#ff0000;"))
+    s.active = 0
+    picker_event(mut s,.Move,60.0,8.0)
+    let .Some(picker) = s.picker else { assert false; return }
+    let handle = aorta.colorpicker.hue_handle(60.0)
+    let x = picker.x + HUE_X + STRIP_W * 0.5
+    let y = picker.y + handle.y + handle.h * 0.5
+    picker_event(mut s,.Down { button: .Left, clicks: 1 },x,y)
+    let .Some(yellow) = s.picker else { assert false; return }
+    assert yellow.color.rgb == 0xffff00u32
+    assert (yellow.color.h - 60.0).abs() < 0.001
+    picker_event(mut s,.Up { button: .Left },x,y)
+    assert s.bufs[0].full_text() == "x:#ffff00;"
+
+    let top = picker.y + SAT_Y
+    picker_event(mut s,.Down { button: .Left, clicks: 1 },x,top)
+    let .Some(red) = s.picker else { assert false; return }
+    assert red.color.h == 360.0 && red.color.rgb == 0xff0000u32
 }
 
 test "swatch drag previews and flushes one isolated undo step" {
@@ -490,4 +565,32 @@ test "repeated pointer drags flush once and release the drag each time" {
     let text = s.bufs[0].full_text()
     picker_event(mut s,.Key { key: .Escape, repeat: false },316.0,base+107.0)
     assert s.picker is .None && s.bufs[0].full_text() == text
+}
+
+test "color picker format pill labels, WCAG contrast and clipped popover render" {
+    assert picker_format_label(0u64) == "RGB"
+    assert picker_format_label(1u64) == "HSL"
+    assert picker_format_label(2u64) == "HEX"
+    assert picker_format_label(3u64) == "RGB"
+    let pill = aorta.colorpicker.format_pill_rect()
+    assert pill.x >= HEADER_W && pill.x + pill.w <= PICK_W
+    assert pill.y > 0.0 && pill.y + pill.h < HEADER_H
+    let dark = aorta.colorpicker.rgba(0x0a0a0au32, 1.0)
+    let (_, _, dark_ink) = picker_pill_colors(dark)
+    assert dark_ink == ui.Color.from_rgb(0xffffffu32, 1.0)
+    let light = aorta.colorpicker.rgba(0xfafafau32, 1.0)
+    let (_, _, light_ink) = picker_pill_colors(light)
+    assert light_ink == ui.Color.from_rgb(0u32, 1.0)
+    let clear = aorta.colorpicker.rgba(0x000000u32, 0.0)
+    let (_, _, clear_ink) = picker_pill_colors(clear)
+    assert clear_ink == ui.Color.from_rgb(0u32, 1.0)
+    // Smoke-render the full popover overlay including clipped checkerboards and format pill.
+    let s = App { w: 800.0, h: 600.0 }
+    s.bufs.push(Buffer.new(1u64, .None, "a.css", "x:rgba(16, 32, 200, 0.4);"))
+    s.active = 0u64
+    picker_event(mut s, .Move, 60.0, 8.0)
+    assert s.picker is .Some(_)
+    let v = ui.View.new<Msg>(256, 800.0, 600.0)
+    draw_picker(s, s.bufs[0], mut v)
+    ui.View.finish_build(v)
 }

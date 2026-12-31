@@ -1,0 +1,661 @@
+/// Pure text handling for .http and .rest files.
+namespace aorta.restclient
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// Zero-based, [start_line, end_line) editor range. start_line is the method line.
+pub struct SourceSpan {
+    pub start_line: u64 = 0
+    pub end_line: u64 = 0
+}
+
+pub struct Request {
+    pub name: str = ""
+    pub method: str = "GET"
+    pub url: str = ""
+    pub http_version: str = ""
+    pub headers: Vec<Header> = Vec.new<Header>()
+    pub body: Option<str> = .None
+    pub span: SourceSpan = SourceSpan {}
+}
+
+pub struct RequestFile {
+    pub variables: Map<str, str> = Map.new<str, str>()
+    pub requests: Vec<Request> = Vec.new<Request>()
+}
+
+priv fn horizontal(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn http_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        match c {
+            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | 96u8 | '|' | '~' => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn header_value(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c < 32u8 && c != '\t') || c == 127u8 { return false }
+    }
+    true
+}
+
+priv fn parse_header(line: str) -> Option<Header> {
+    let colon = line.find(":") ?? line.len()
+    if colon == line.len() { return .None }
+    let name = line[0u64..colon].trim_view()
+    let value = line[colon + 1u64..line.len()].trim_view()
+    if !http_token(name) || !header_value(value) { return .None }
+    .Some(Header { name: name.to_owned(), value: value.to_owned() })
+}
+
+// Return the end of the first URL token. Spaces in a {{ template }} are part of that token.
+priv fn target_end(text: str) -> u64 {
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c <= 32u8 || c == 127u8 { break }
+        if c == '{' && i + 1u64 < text.len() && text.byte(i + 1u64) == '{' {
+            let end = text.find_from("}}", i + 2u64) ?? text.len()
+            if end < text.len() {
+                for j in i + 2u64..end {
+                    let inner = text.byte(j)
+                    if (inner < 32u8 && inner != '\t') || inner == 127u8 { return j }
+                }
+                i = end + 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn valid_version(s: str) -> bool {
+    if !s.starts_with("HTTP/") { return false }
+    let digit = false
+    let dot = false
+    for i in 5u64..s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' { digit = true }
+        else if c == '.' && digit && !dot { digit = false; dot = true }
+        else { return false }
+    }
+    digit
+}
+
+priv fn parse_request_line(line: str) -> Option<Request> {
+    let split = 0u64
+    while split < line.len() && !horizontal(line.byte(split)) { split += 1u64 }
+    let method = line[0u64..split]
+    if !http_token(method) { return .None }
+    let rest = line[split..line.len()].trim_view()
+    let end = target_end(rest)
+    if end == 0u64 { return .None }
+    let version = rest[end..rest.len()].trim_view()
+    if !version.is_empty() && !valid_version(version) { return .None }
+    .Some(Request { method: method.clone(), url: rest[0u64..end].clone(), http_version: version.to_owned() })
+}
+
+priv fn add_variable(mut variables: Map<str, str>, line: str) {
+    let eq = line.find("=") ?? line.len()
+    if eq <= 1u64 || eq == line.len() { return }
+    let name = line[1u64..eq].trim_view()
+    if !http_token(name) { return }
+    variables.insert(name.to_owned(), line[eq + 1u64..line.len()].trim_view().to_owned())
+}
+
+// Build continuations separately so each one is visited once, even for a long query.
+priv fn append_query(mut query: std.text.Builder, url: str, line: str) {
+    let payload = line[1u64..line.len()].trim_view()
+    if query.len() > 0u64 {
+        let last = query.view_of()[query.len() - 1u64]
+        if last != '?' && last != '&' { query.push_str("&") }
+    } else {
+        let fragment = url.find("#") ?? url.len()
+        let base = url[0u64..fragment]
+        let question = base.find("?") ?? base.len()
+        if question == base.len() { query.push_str("?") }
+        else if !base.ends_with("?") && !base.ends_with("&") { query.push_str("&") }
+    }
+    query.push_str(payload)
+}
+
+priv fn finish_request(mut request: Request, move query: std.text.Builder, source: str, body_start: u64, section_end: u64) {
+    if query.len() > 0u64 {
+        let fragment = request.url.find("#") ?? request.url.len()
+        let url = std.text.Builder.with_capacity(request.url.len() + query.len())
+        url.push_str(request.url[0u64..fragment])
+        url.push_str(query.finish())
+        url.push_str(request.url[fragment..request.url.len()])
+        request.url = url.finish()
+    }
+    if body_start < section_end { request.body = .Some(source[body_start..section_end].clone()) }
+}
+
+/// Parse complete sections, ignoring malformed preamble/header lines. After the blank line
+/// ending the headers, everything through the next delimiter is literal body text.
+pub fn parse_http(source: str) -> RequestFile {
+    let doc = RequestFile {}
+    let request = Request {}
+    let name = ""
+    let query = std.text.Builder.new()
+    let started = false
+    let query_open = false
+    let body_start = source.len()
+    let line_no = 0u64
+    let pos = if source.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    while pos < source.len() {
+        let first = pos
+        while pos < source.len() && source.byte(pos) != '\r' && source.byte(pos) != '\n' { pos += 1u64 }
+        let raw = source[first..pos]
+        if pos < source.len() && source.byte(pos) == '\r' { pos += 1u64 }
+        if pos < source.len() && source.byte(pos) == '\n' { pos += 1u64 }
+        let row = line_no
+        line_no += 1u64
+        let line = raw.trim_view()
+        if line.starts_with("###") {
+            if started {
+                finish_request(mut request, move query, source, body_start, first)
+                doc.requests.push(move request)
+                request = Request {}
+                query = std.text.Builder.new()
+            }
+            name = line[3u64..line.len()].trim_view().to_owned()
+            started = false
+            body_start = source.len()
+            continue
+        }
+        if started { request.span.end_line = line_no }
+        if body_start != source.len() { continue }
+        if line.starts_with("#") || line.starts_with("//") { continue }
+        if line.starts_with("@") {
+            add_variable(mut doc.variables, line)
+            continue
+        }
+        if !started {
+            if parse_request_line(line.to_owned()) is .Some(head) {
+                request = move head
+                request.name = name.clone()
+                request.span = SourceSpan { start_line: row, end_line: line_no }
+                started = true
+                query_open = true
+            }
+        } else if line.is_empty() {
+            body_start = pos
+        } else if query_open && (line.starts_with("?") || line.starts_with("&")) {
+            append_query(mut query, request.url, line)
+        } else {
+            query_open = false
+            if parse_header(line) is .Some(header) { request.headers.push(move header) }
+        }
+    }
+    if started {
+        finish_request(mut request, move query, source, body_start, source.len())
+        doc.requests.push(move request)
+    }
+    doc
+}
+
+/// Explicit inputs for clock and GUID substitutions. Supply the wall-clock nanoseconds
+/// and a per-request seed at the call site, or fix both for deterministic tests.
+pub struct DynamicVariables {
+    pub unix_ns: i64 = 0i64
+    pub guid_seed: u64 = 0u64
+}
+
+priv struct Expansion {
+    active: Vec<str> = Vec.new<str>()
+    substitutions: u64 = 0u64
+    expanded_bytes: u64 = 0u64
+    guid_state: u64 = 0u64
+}
+
+@overflow(wrap)
+priv fn next_guid_word(mut state: u64) -> u64 {
+    state += 0x9e3779b97f4a7c15u64
+    let mixed = (state ^ (state >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    mixed = (mixed ^ (mixed >> 27u64)) * 0x94d049bb133111ebu64
+    mixed ^ (mixed >> 31u64)
+}
+
+priv fn push_guid(mut out: std.text.Builder, mut seed: u64) {
+    let high = next_guid_word(mut seed)
+    let low = next_guid_word(mut seed)
+    out.push_hex(high >> 32u64, 8u64, .Lower)
+    out.push_str("-")
+    out.push_hex((high >> 16u64) & 0xffffu64, 4u64, .Lower)
+    out.push_str("-")
+    out.push_hex((high & 0x0fffu64) | 0x4000u64, 4u64, .Lower)
+    out.push_str("-")
+    out.push_hex(((low >> 48u64) & 0x3fffu64) | 0x8000u64, 4u64, .Lower)
+    out.push_str("-")
+    out.push_hex(low & 0xffffffffffffu64, 12u64, .Lower)
+}
+
+priv fn push_dynamic(mut out: std.text.Builder, name: str, inputs: DynamicVariables, mut seed: u64) -> bool {
+    match name {
+        "$$timestamp" => {
+            let unit = 1000000000i64
+            let seconds = inputs.unix_ns / unit
+            if inputs.unix_ns % unit < 0i64 { seconds -= 1i64 }
+            out.push_i64(seconds)
+        },
+        "$$isoTimestamp" => {
+            out.push_str(std.time.format_rfc3339(std.time.Timestamp { ns: inputs.unix_ns }))
+        },
+        "$$guid" => { push_guid(mut out, mut seed) },
+        _ => return false,
+    }
+    true
+}
+
+priv fn expand(mut out: std.text.Builder, text: str, file: Map<str, str>, env: Map<str, str>,
+               inputs: DynamicVariables, mut state: Expansion) -> bool {
+    if !state.active.is_empty() {
+        if text.len() > 8388608u64 - state.expanded_bytes { return false }
+        state.expanded_bytes += text.len()
+    }
+    let from = 0u64
+    while from < text.len() {
+        let open = text.find_from("{{", from) ?? text.len()
+        if open == text.len() { break }
+        let close = text.find_from("}}", open + 2u64) ?? text.len()
+        if close == text.len() { break }
+        if state.substitutions >= 65536u64 { return false }
+        state.substitutions += 1u64
+        out.push_str(text[from..open])
+        let name = text[open + 2u64..close].trim_view()
+        from = close + 2u64
+        if push_dynamic(mut out, name, inputs, mut state.guid_state) { continue }
+        let allowed = state.active.len() < 64u64
+        for i in 0..state.active.len() {
+            if state.active[i] == name { allowed = false; break }
+        }
+        if allowed {
+            let local = file.get_view_str(name)
+            let value = if local is .Some(_) { local } else { env.get_view_str(name) }
+            if value is .Some(raw) {
+                state.active.push(name.to_owned())
+                let ok = expand(mut out, raw, file, env, inputs, mut state)
+                let _ = state.active.pop() ?? ""
+                if !ok { return false }
+                continue
+            }
+        }
+        out.push_str(text[open..from])
+    }
+    out.push_str(text[from..text.len()])
+    true
+}
+
+priv fn resolve_field(text: str, file: Map<str, str>, env: Map<str, str>,
+                      inputs: DynamicVariables, mut seed: u64) -> str {
+    if (text.find("{{") ?? text.len()) == text.len() { return text.clone() }
+    let out = std.text.Builder.with_capacity(text.len())
+    let expansion = Expansion { guid_state: seed }
+    if !expand(mut out, text, file, env, inputs, mut expansion) { return text.clone() }
+    seed = expansion.guid_state
+    out.finish()
+}
+
+/// File variables shadow the active environment. Unknown and cyclic references stay literal.
+pub fn resolve_text(text: str, file: Map<str, str>, env: Map<str, str>, inputs: DynamicVariables) -> str {
+    let seed = inputs.guid_seed
+    resolve_field(text, file, env, inputs, mut seed)
+}
+
+/// Resolve the URL, header values and body while preserving the request's source metadata.
+pub fn resolve_request(req: Request, file: Map<str, str>, env: Map<str, str>, inputs: DynamicVariables) -> Request {
+    let seed = inputs.guid_seed
+    let url = resolve_field(req.url, file, env, inputs, mut seed)
+    let headers = Vec.new<Header>()
+    for i in 0..req.headers.len() {
+        let header = req.headers[i]
+        let value = resolve_field(header.value, file, env, inputs, mut seed)
+        headers.push(Header { name: header.name.clone(), value: move value })
+    }
+    let body: Option<str> = if req.body is .Some(raw) { .Some(resolve_field(raw, file, env, inputs, mut seed)) } else { .None }
+    Request {
+        name: req.name.clone(), method: req.method.clone(), url: move url,
+        http_version: req.http_version.clone(), headers: move headers, body: move body,
+        span: SourceSpan { start_line: req.span.start_line, end_line: req.span.end_line },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CurlError {
+    InvalidCommand
+    InvalidArgument
+    UnsupportedOption
+    MissingUrl
+    MultipleUrls
+}
+
+priv fn curl_version_flag(version: str) -> str {
+    match version {
+        "HTTP/1.0" => "--http1.0",
+        "HTTP/1.1" => "--http1.1",
+        "HTTP/2" | "HTTP/2.0" => "--http2",
+        "HTTP/3" | "HTTP/3.0" => "--http3",
+        _ => "",
+    }
+}
+
+/// Export one POSIX-shell command. Returns empty text if the request cannot be represented.
+pub fn to_curl(req: Request) -> str {
+    if !http_token(req.method) || req.url.is_empty() || target_end(req.url) != req.url.len() { return "" }
+    let flag = curl_version_flag(req.http_version)
+    if flag.is_empty() && !req.http_version.is_empty() { return "" }
+    let out = std.text.Builder.new()
+    out.push_str("curl -q --globoff")
+    if !flag.is_empty() { out.push_str(" "); out.push_str(flag) }
+    out.push_str(" -X ")
+    out.push_str(std.os.shell_quote(req.method))
+    for i in 0..req.headers.len() {
+        let header = req.headers[i]
+        if !http_token(header.name) || !header_value(header.value) { return "" }
+        let line = std.text.Builder.with_capacity(header.name.len() + header.value.len() + 2u64)
+        line.push_str(header.name)
+        // cURL uses "Name;" to send an empty value and "Name:" to suppress a header.
+        line.push_str(if header.value.is_empty() { ";" } else { ": " })
+        line.push_str(header.value)
+        out.push_str(" -H ")
+        out.push_str(std.os.shell_quote(line.finish()))
+    }
+    if req.body is .Some(data) {
+        if (data.find("\u{0}") ?? data.len()) < data.len() { return "" }
+        out.push_str(" --data-raw ")
+        out.push_str(std.os.shell_quote(data))
+    }
+    out.push_str(" --url ")
+    out.push_str(std.os.shell_quote(req.url))
+    out.finish()
+}
+
+// A lexer for literal shell words. It recognizes quoting and line continuations and
+// rejects shell operators and expansions that would change the meaning of the command.
+priv fn shell_words(cmd: str) -> Result<Vec<str>, CurlError> {
+    let words = Vec.new<str>()
+    let word = std.text.Builder.new()
+    let quote = 0u8
+    let seen = false
+    let i = 0u64
+    let from = 0u64
+    while i < cmd.len() {
+        let c = cmd.byte(i)
+        if c == 0u8 { return .Err(.InvalidCommand) }
+        if quote != 0u8 && c == quote {
+            word.push_str(cmd[from..i])
+            quote = 0u8
+            i += 1u64
+            from = i
+            continue
+        }
+        if quote == 0u8 && (c == '\'' || c == '"') {
+            word.push_str(cmd[from..i])
+            quote = c
+            seen = true
+            i += 1u64
+            from = i
+            continue
+        }
+        if c == '\\' && quote != '\'' {
+            if i + 1u64 == cmd.len() { return .Err(.InvalidCommand) }
+            let next = cmd.byte(i + 1u64)
+            let crlf = next == '\r' && i + 2u64 < cmd.len() && cmd.byte(i + 2u64) == '\n'
+            if next == '\n' || crlf {
+                seen = seen || i > from
+                word.push_str(cmd[from..i])
+                i += if crlf { 3u64 } else { 2u64 }
+                from = i
+                continue
+            }
+            if quote == 0u8 || next == '"' || next == '\\' || next == '$' || next == 96u8 {
+                word.push_str(cmd[from..i])
+                seen = true
+                from = i + 1u64
+                if next == 0u8 { return .Err(.InvalidCommand) }
+                i += 2u64
+                continue
+            }
+        }
+        if quote != '\'' && (c == '$' || c == 96u8) { return .Err(.InvalidCommand) }
+        if quote == 0u8 {
+            if c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '(' || c == ')' {
+                return .Err(.InvalidCommand)
+            }
+            if c == '#' && !seen && i == from { return .Err(.InvalidCommand) }
+            if std.json.is_ws(c) {
+                if seen || i > from {
+                    word.push_str(cmd[from..i])
+                    words.push(word.finish())
+                    word = std.text.Builder.new()
+                }
+                if c == '\r' || c == '\n' {
+                    if !cmd[i..cmd.len()].trim_view().is_empty() { return .Err(.InvalidCommand) }
+                    return .Ok(move words)
+                }
+                seen = false
+                from = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if quote != 0u8 { return .Err(.InvalidCommand) }
+    if seen || i > from {
+        word.push_str(cmd[from..i])
+        words.push(word.finish())
+    }
+    .Ok(move words)
+}
+
+@derive(Copy, Eq)
+priv enum CurlArg { Method, Header, Data, RawData, Url, Unknown }
+
+priv fn curl_arg(option: str) -> CurlArg {
+    match option {
+        "-X" | "--request" => .Method,
+        "-H" | "--header" => .Header,
+        "-d" | "--data" => .Data,
+        "--data-raw" => .RawData,
+        "--url" => .Url,
+        _ => .Unknown,
+    }
+}
+
+/// Import a single cURL request. Options that imply another transfer or an external input
+/// cannot be represented by Request. No shell or cURL process is invoked.
+pub fn parse_curl(cmd: str) -> Result<Request, CurlError> {
+    let words = match shell_words(cmd) {
+        .Ok(value) => move value,
+        .Err(error) => return .Err(error),
+    }
+    if words.is_empty() || (words[0u64] != "curl" && words[0u64] != "curl.exe") { return .Err(.InvalidCommand) }
+    let req = Request {}
+    let body = std.text.Builder.new()
+    let has_body = false
+    let explicit_method = false
+    let options = true
+    let i = 1u64
+    while i < words.len() {
+        let word = words[i]
+        i += 1u64
+        if options && word.starts_with("-") {
+            match word {
+                "--" => { options = false; continue },
+                "-q" | "--disable" | "-g" | "--globoff" => continue,
+                "--http1.0" => { req.http_version = "HTTP/1.0"; continue },
+                "--http1.1" => { req.http_version = "HTTP/1.1"; continue },
+                "--http2" => { req.http_version = "HTTP/2"; continue },
+                "--http3" => { req.http_version = "HTTP/3"; continue },
+                _ => {},
+            }
+            let split = if word.starts_with("--") { word.find("=") ?? word.len() }
+                        else if word.len() > 2u64 { 2u64 } else { word.len() }
+            if split == 2u64 && word.len() > 2u64 && word.byte(1u64) >= 128u8 { return .Err(.UnsupportedOption) }
+            let arg = curl_arg(word[0u64..split])
+            if arg == .Unknown { return .Err(.UnsupportedOption) }
+            let value = ""
+            if split < word.len() {
+                let start = split + if word.starts_with("--") { 1u64 } else { 0u64 }
+                value = word[start..word.len()].clone()
+            } else {
+                if i == words.len() { return .Err(.InvalidArgument) }
+                value = words[i].clone()
+                i += 1u64
+            }
+            match arg {
+                .Method => {
+                    if !http_token(value) { return .Err(.InvalidArgument) }
+                    req.method = move value
+                    explicit_method = true
+                },
+                .Header => {
+                    if value.ends_with(";") && http_token(value[0u64..value.len() - 1u64]) {
+                        req.headers.push(Header { name: value[0u64..value.len() - 1u64].clone(), value: "" })
+                    } else if parse_header(value) is .Some(header) { req.headers.push(move header) }
+                    else { return .Err(.InvalidArgument) }
+                },
+                .Data | .RawData => {
+                    if arg == .Data && value.starts_with("@") { return .Err(.UnsupportedOption) }
+                    if has_body { body.push_str("&") }
+                    body.push_str(value)
+                    has_body = true
+                },
+                .Url => {
+                    if !req.url.is_empty() { return .Err(.MultipleUrls) }
+                    if value.is_empty() || target_end(value) != value.len() { return .Err(.InvalidArgument) }
+                    req.url = move value
+                },
+                .Unknown => return .Err(.UnsupportedOption),
+            }
+        } else {
+            if !req.url.is_empty() { return .Err(.MultipleUrls) }
+            if word.is_empty() || target_end(word) != word.len() { return .Err(.InvalidArgument) }
+            req.url = word.clone()
+        }
+    }
+    if req.url.is_empty() { return .Err(.MissingUrl) }
+    if has_body {
+        req.body = .Some(body.finish())
+        if !explicit_method { req.method = "POST" }
+    }
+    .Ok(move req)
+}
+
+priv fn newline_indent(mut out: std.text.Builder, depth: u64, width: u64) {
+    let spaces = "                                "
+    let left = depth * width
+    out.push_str("\n")
+    while left >= spaces.len() {
+        out.push_str(spaces)
+        left -= spaces.len()
+    }
+    out.push_str(spaces[0u64..left])
+}
+
+/// Pretty-print one valid JSON value, preserving the exact spelling of strings and numbers.
+/// Unparseable input is returned verbatim. Indent is a number of spaces, capped at 32.
+pub fn format_json_pretty(body: str, indent: u64) -> str {
+    let bytes: [u8] = body
+    let end = 0u64
+    let valid = try { std.json.skip_value(bytes, mut end)?; true } catch { _ => false }
+    if !valid || std.json.skip_ws(bytes, end) != bytes.len() { return body.clone() }
+    let width = if indent <= 32u64 { indent } else { 32u64 }
+    let out = std.text.Builder.with_capacity(body.len())
+    let depth = 0u64
+    let i = std.json.skip_ws(bytes, 0u64)
+    while i < end {
+        let start = i
+        let c = body.byte(i)
+        i += 1u64
+        match c {
+            '{' | '[' => {
+                out.push_byte(c)
+                i = std.json.skip_ws(bytes, i)
+                if body.byte(i) == (if c == '{' { '}' } else { ']' }) {
+                    out.push_str(body[i..i + 1u64])
+                    i += 1u64
+                } else {
+                    depth += 1u64
+                    newline_indent(mut out, depth, width)
+                }
+            },
+            '}' | ']' => {
+                depth -= 1u64
+                newline_indent(mut out, depth, width)
+                out.push_byte(c)
+            },
+            ',' => { out.push_str(","); newline_indent(mut out, depth, width) },
+            ':' => out.push_str(": "),
+            '"' => {
+                while body.byte(i) != '"' {
+                    if body.byte(i) == '\\' { i += 1u64 }
+                    i += 1u64
+                }
+                i += 1u64
+                out.push_str(body[start..i])
+            },
+            _ => {
+                while i < end {
+                    let next = body.byte(i)
+                    if std.json.is_ws(next) || next == ',' || next == ']' || next == '}' { break }
+                    i += 1u64
+                }
+                out.push_str(body[start..i])
+            },
+        }
+        i = std.json.skip_ws(bytes, i)
+    }
+    out.finish()
+}
+
+pub struct ResponseSummary {
+    pub status: u16
+    pub badge_class: str
+    pub duration: str
+    pub size: str
+}
+
+priv fn with_unit(value: u64, scale: u64, unit: str) -> str {
+    let out = std.text.Builder.new()
+    if scale == 1u64 {
+        out.push_u64(value)
+    } else {
+        let hundredths = ((value % scale) * 100u64 + scale / 2u64) / scale
+        out.push_u64(value / scale + hundredths / 100u64)
+        out.push_str(".")
+        if hundredths % 100u64 < 10u64 { out.push_str("0") }
+        out.push_u64(hundredths % 100u64)
+    }
+    out.push_str(unit)
+    out.finish()
+}
+
+/// Formats elapsed milliseconds and the payload size in bytes for response display.
+pub fn ResponseSummary.new(status: u16, elapsed_ms: u64, bytes: u64) -> ResponseSummary {
+    let badge = match status / 100u16 {
+        2u16 => "2xx",
+        3u16 => "3xx",
+        4u16 => "4xx",
+        5u16 => "5xx",
+        _ => "other",
+    }
+    let duration = if elapsed_ms < 1000u64 { with_unit(elapsed_ms, 1u64, " ms") }
+                   else { with_unit(elapsed_ms, 1000u64, " s") }
+    let size = if bytes < 1024u64 { with_unit(bytes, 1u64, " B") }
+               else if bytes < 1048576u64 { with_unit(bytes, 1024u64, " KB") }
+               else { with_unit(bytes, 1048576u64, " MB") }
+    ResponseSummary { status: status, badge_class: badge, duration: move duration, size: move size }
+}

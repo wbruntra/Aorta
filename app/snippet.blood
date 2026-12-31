@@ -157,17 +157,25 @@ fn apply_edits_descending(mut b: Buffer, edits: Vec<aorta.snippet.TextEdit>) {
         }
         sorted[j] = cur
     }
+    let merged = false
     for e in sorted {
-        b.undo_merge = false
-        let _ = b.replace(e.start, e.end, e.text.clone())
+        b.undo_merge = merged
+        if b.replace(e.start, e.end, e.text.clone()) {
+            merged = true
+        }
     }
+    b.undo_merge = false
 }
 
 fn apply_move_edits(mut b: Buffer, edits: Vec<aorta.snippet.TextEdit>) {
+    let merged = false
     for e in edits {
-        b.undo_merge = false
-        let _ = b.replace(e.start, e.end, e.text.clone())
+        b.undo_merge = merged
+        if b.replace(e.start, e.end, e.text.clone()) {
+            merged = true
+        }
     }
+    b.undo_merge = false
 }
 
 fn set_buffer_selection(mut b: Buffer, sels: Vec<aorta.snippet.Sel>) {
@@ -176,7 +184,58 @@ fn set_buffer_selection(mut b: Buffer, sels: Vec<aorta.snippet.Sel>) {
     b.anchor = sel.start()
     b.caret = sel.end()
     b.goal = b.col_of(b.caret)
-    b.multi = .None
+    if sels.len() > 1u64 {
+        let t = b.full_text()
+        let cs = aorta.cursors.cursors_new(t, sels[1].start(), sels[1].end())
+        for k in 2..sels.len() {
+            cs = aorta.cursors.cursors_add(t, cs, sels[k].start(), sels[k].end())
+        }
+        // aorta.cursors treats the last entry as primary, matching b.anchor/b.caret.
+        cs = aorta.cursors.cursors_add(t, cs, sel.start(), sel.end())
+        b.multi = .Some(move cs)
+    } else {
+        b.multi = .None
+    }
+}
+
+/// Collect snippet selections from the buffer, placing the primary cursor at index 0
+/// (the order expected by `aorta.snippet.Session.insert`).
+fn buffer_snippet_sels(b: Buffer, lo: u64, hi: u64) -> Vec<aorta.snippet.Sel> {
+    if b.multi is .Some(cs) && cs.len() > 1u64 {
+        let prim = cs.primary()
+        if prim.lo() == lo && prim.hi() == hi {
+            let out: Vec<aorta.snippet.Sel> = [aorta.snippet.Sel.from_range(prim.lo(), prim.hi())]
+            let all = cs.all()
+            let n = all.len()
+            if n > 1u64 {
+                for k in 0..(n - 1u64) {
+                    let c = all[k]
+                    out.push(aorta.snippet.Sel.from_range(c.lo(), c.hi()))
+                }
+            }
+            return out
+        }
+    }
+    [aorta.snippet.Sel.from_range(lo, hi)]
+}
+
+fn buffer_commit_sels(b: Buffer, end: u64) -> Vec<aorta.snippet.Sel> {
+    if b.multi is .Some(cs) && cs.len() > 1u64 {
+        let prim = cs.primary()
+        if prim.hi() == end {
+            let out: Vec<aorta.snippet.Sel> = [aorta.snippet.Sel.make(prim.hi(), prim.hi())]
+            let all = cs.all()
+            let n = all.len()
+            if n > 1u64 {
+                for k in 0..(n - 1u64) {
+                    let c = all[k]
+                    out.push(aorta.snippet.Sel.make(c.hi(), c.hi()))
+                }
+            }
+            return out
+        }
+    }
+    [aorta.snippet.Sel.make(end, end)]
 }
 
 /// Case-insensitive filter for snippet choice lists: prefix matches first, then substring matches.
@@ -222,12 +281,33 @@ fn snippet_choice_sync(mut s: App) {
             if changed {
                 s.snip.choice_filter = "".clone()
                 s.snip.choice_sel = 0u64
+                // Pre-select the option currently in the buffer (e.g. after Shift+Tab back).
+                if s.has_file() && c.end <= s.bufs[s.active].len() && c.start <= c.end {
+                    let cur = s.bufs[s.active].slice(c.start, c.end)
+                    for idx in 0..s.snip.choice_all_opts.len() {
+                        if s.snip.choice_all_opts[idx] == cur {
+                            s.snip.choice_sel = idx
+                            break
+                        }
+                    }
+                }
             }
             s.snip.choice_opts = filter_choice_options(s.snip.choice_all_opts.clone(), s.snip.choice_filter.clone())
             if s.snip.choice_sel >= s.snip.choice_opts.len() { s.snip.choice_sel = 0u64 }
         }
         .None => snippet_choice_clear(mut s)
     }
+}
+
+/// Cycle the highlighted option in an open snippet choice list, wrapping around.
+pub fn App.snippet_cycle_choice(mut s: App, delta: i64) -> bool {
+    if !s.snip.active || !s.snip.choice_open { return false }
+    let n = s.snip.choice_opts.len()
+    if n == 0u64 { return true }
+    let next = (s.snip.choice_sel.to_i64() + delta) % n.to_i64()
+    if next < 0i64 { next += n.to_i64() }
+    s.snip.choice_sel = next.to_u64()
+    true
 }
 
 pub fn App.snippet_after_insert(mut s: App, session: aorta.snippet.Session, sels: Vec<aorta.snippet.Sel>) {
@@ -260,7 +340,8 @@ pub fn App.insert_snippet_range(mut s: App, start: u64, end: u64, template: str)
         insert_spaces: b.indent_spaces, indent_size: b.indent_size, enforce_final_tabstop: false
     }
     let ctx = snip_ctx(s, lang, .None)
-    let out = aorta.snippet.Session.insert(text, [aorta.snippet.Sel.from_range(lo, hi)], template, opts, ctx)
+    let sels = buffer_snippet_sels(b, lo, hi)
+    let out = aorta.snippet.Session.insert(text, sels, template, opts, ctx)
     apply_edits_descending(mut s.bufs[i], out.edits.clone())
     s.snippet_after_insert(out.session, out.selections.clone())
     true
@@ -271,9 +352,10 @@ pub fn App.snippet_insert_commit(mut s: App, start: u64, end: u64, template: str
     let i = s.active
     let b = s.bufs[i]
     let text = b.full_text()
-    let prefix_len = if end > start { end - start } else { 0u64 }
-    let end = if end <= text.len() { end } else { text.len() }
-    let start = if end >= prefix_len { end - prefix_len } else { 0u64 }
+    let n = text.len()
+    let lo = if start <= n { start } else { n }
+    let hi = if end <= n { end } else { n }
+    let prefix_len = if hi > lo { hi - lo } else { 0u64 }
     let lang = snip_language(b)
     let opts = aorta.snippet.InsertOptions {
         overwrite_before: prefix_len, overwrite_after: 0u64, adjust_whitespace: true
@@ -281,10 +363,10 @@ pub fn App.snippet_insert_commit(mut s: App, start: u64, end: u64, template: str
         insert_spaces: b.indent_spaces, indent_size: b.indent_size, enforce_final_tabstop: false
     }
     let ctx = snip_ctx(s, lang, .None)
-    let out = aorta.snippet.Session.insert(text, [aorta.snippet.Sel.make(end, end)], template, opts, ctx)
+    let sels = buffer_commit_sels(b, hi)
+    let out = aorta.snippet.Session.insert(text, sels, template, opts, ctx)
     apply_edits_descending(mut s.bufs[i], out.edits.clone())
     s.snippet_after_insert(out.session, out.selections.clone())
-    let _ = start
     true
 }
 
@@ -365,7 +447,6 @@ pub fn App.snippet_before_type(mut s: App, text: str) -> bool {
     let ranges = s.snip.session.active_ranges()
     if ranges.len() <= 1u64 { return false }
     let i = s.active
-    s.bufs[i].undo_merge = false
     let collapsed = s.bufs[i].anchor == s.bufs[i].caret
     let order: Vec<u64> = []
     for k in 0..ranges.len() { order.push(k) }
@@ -378,24 +459,32 @@ pub fn App.snippet_before_type(mut s: App, text: str) -> bool {
         }
         order[j] = cur
     }
+    let merged = false
     for k in order {
         let r = ranges[k]
+        s.bufs[i].undo_merge = merged
         if collapsed {
             // After the first character the multi-cursor selections collapse to each stop end;
             // later characters insert there and grow every linked stop.
-            let _ = s.bufs[i].replace(r.1, r.1, text.clone())
-            s.snip.session.on_edit(r.1, r.1, text.len())
+            if s.bufs[i].replace(r.1, r.1, text.clone()) {
+                merged = true
+                s.snip.session.on_edit(r.1, r.1, text.len())
+            }
         } else {
-            let _ = s.bufs[i].replace(r.0, r.1, text.clone())
-            s.snip.session.on_edit(r.0, r.1, text.len())
+            if s.bufs[i].replace(r.0, r.1, text.clone()) {
+                merged = true
+                s.snip.session.on_edit(r.0, r.1, text.len())
+            }
         }
     }
+    s.bufs[i].undo_merge = false
     let after = s.snip.session.active_ranges()
     if !after.is_empty() {
-        let first = after[0]
-        s.bufs[i].anchor = first.1
-        s.bufs[i].caret = first.1
-        s.bufs[i].goal = s.bufs[i].col_of(first.1)
+        let collapsed_sels: Vec<aorta.snippet.Sel> = []
+        for r in after {
+            collapsed_sels.push(aorta.snippet.Sel.make(r.1, r.1))
+        }
+        set_buffer_selection(mut s.bufs[i], collapsed_sels)
     }
     true
 }
@@ -409,12 +498,39 @@ pub fn App.snippet_cancel(mut s: App) {
     if s.snip.pick_open { s.snip.pick_open = false }
 }
 
+fn snippet_ranges_contain(ranges: Vec<(u64, u64)>, lo: u64, hi: u64) -> bool {
+    for r in ranges {
+        if r.0 <= lo && hi <= r.1 { return true }
+    }
+    false
+}
+
 pub fn App.snippet_settle(mut s: App) {
     if !s.has_file() || s.bufs[s.active].id != s.snip.buffer {
         if s.snip.active || s.snip.choice_open {
             s.snip.active = false
             snippet_choice_clear(mut s)
             s.snip.session = aorta.snippet.Session {}
+        }
+        return
+    }
+    if s.snip.active {
+        let ranges = s.snip.session.active_ranges()
+        if !ranges.is_empty() {
+            let b = s.bufs[s.active]
+            let (lo, hi) = b.sel()
+            let inside = snippet_ranges_contain(ranges.clone(), lo, hi)
+            if inside && b.multi is .Some(cs) {
+                for c in cs.all() {
+                    if !snippet_ranges_contain(ranges.clone(), c.lo(), c.hi()) {
+                        inside = false
+                        break
+                    }
+                }
+            }
+            if !inside {
+                s.snippet_cancel()
+            }
         }
     }
 }
@@ -448,14 +564,11 @@ pub fn App.snippet_key(mut s: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs {
                 }
             }
             .Down => {
-                if !s.snip.choice_opts.is_empty() { s.snip.choice_sel = (s.snip.choice_sel + 1u64) % s.snip.choice_opts.len() }
+                let _ = s.snippet_cycle_choice(1i64)
                 return true
             }
             .Up => {
-                if !s.snip.choice_opts.is_empty() {
-                    let n = s.snip.choice_opts.len()
-                    s.snip.choice_sel = if s.snip.choice_sel == 0u64 { n - 1u64 } else { s.snip.choice_sel - 1u64 }
-                }
+                let _ = s.snippet_cycle_choice(-1i64)
                 return true
             }
             .Enter | .Tab => {
@@ -463,6 +576,101 @@ pub fn App.snippet_key(mut s: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs {
                 return true
             }
             _ => ()
+        }
+    }
+    if s.snip.active && !s.snip.pick_open && !s.snip.choice_open && s.bufs[s.active].id == s.snip.buffer && !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift {
+        if key is .Backspace | .Delete {
+            let ranges = s.snip.session.active_ranges()
+            if ranges.len() > 1u64 {
+                let i = s.active
+                let collapsed = s.bufs[i].anchor == s.bufs[i].caret
+                let is_back = key is .Backspace
+                let order: Vec<u64> = []
+                for k in 0..ranges.len() { order.push(k) }
+                for k in 1..order.len() {
+                    let cur = order[k]
+                    let j = k
+                    while j > 0u64 && ranges[order[j - 1u64]].0 < ranges[cur].0 {
+                        order[j] = order[j - 1u64]
+                        j -= 1u64
+                    }
+                    order[j] = cur
+                }
+                let off_in_range: u64 = 0u64
+                if collapsed {
+                    let caret = s.bufs[i].caret
+                    let found = false
+                    for r in ranges.clone() {
+                        if caret >= r.0 && caret <= r.1 {
+                            off_in_range = caret - r.0
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { off_in_range = ranges[0].1 - ranges[0].0 }
+                }
+                let merged = false
+                for k in order {
+                    let r = ranges[k]
+                    if !collapsed {
+                        if r.0 < r.1 {
+                            s.bufs[i].undo_merge = merged
+                            if s.bufs[i].replace(r.0, r.1, "".clone()) {
+                                merged = true
+                                s.snip.session.on_edit(r.0, r.1, 0u64)
+                            }
+                        }
+                    } else {
+                        let span = r.1 - r.0
+                        let pos = r.0 + (if off_in_range <= span { off_in_range } else { span })
+                        if is_back {
+                            if pos > r.0 {
+                                let (base, near) = s.bufs[i].near(pos, pos, 0)
+                                let prev = base + aorta.graphemes.cursor_left(near, pos - base)
+                                let del_lo = if prev >= r.0 { prev } else { r.0 }
+                                if del_lo < pos {
+                                    s.bufs[i].undo_merge = merged
+                                    if s.bufs[i].replace(del_lo, pos, "".clone()) {
+                                        merged = true
+                                        s.snip.session.on_edit(del_lo, pos, 0u64)
+                                    }
+                                }
+                            }
+                        } else {
+                            if pos < r.1 {
+                                let (base, near) = s.bufs[i].near(pos, pos, 0)
+                                let nxt = base + aorta.graphemes.cursor_right(near, pos - base)
+                                let del_hi = if nxt <= r.1 { nxt } else { r.1 }
+                                if pos < del_hi {
+                                    s.bufs[i].undo_merge = merged
+                                    if s.bufs[i].replace(pos, del_hi, "".clone()) {
+                                        merged = true
+                                        s.snip.session.on_edit(pos, del_hi, 0u64)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                s.bufs[i].undo_merge = false
+                let after = s.snip.session.active_ranges()
+                if !after.is_empty() {
+                    let collapsed_sels: Vec<aorta.snippet.Sel> = []
+                    for r in after {
+                        let pos = if !collapsed {
+                            r.1
+                        } else if is_back {
+                            r.1
+                        } else {
+                            let span = r.1 - r.0
+                            r.0 + (if off_in_range <= span { off_in_range } else { span })
+                        }
+                        collapsed_sels.push(aorta.snippet.Sel.make(pos, pos))
+                    }
+                    set_buffer_selection(mut s.bufs[i], collapsed_sels)
+                }
+                return true
+            }
         }
     }
     if key is .Tab && !mods.cmd && !mods.ctrl && !mods.opt {
@@ -486,7 +694,6 @@ pub fn App.snippet_key(mut s: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs {
             let b = s.bufs[i]
             if b.anchor == b.caret {
                 let caret = b.caret
-                let (line_lo, _) = aorta.snippet.line_bounds(b.full_text(), caret)
                 let line = b.row_span(b.row_of(caret))
                 let line_text = b.slice(line.0, line.1)
                 let prefix = aorta.snippet.get_non_whitespace_prefix_bytes(line_text, caret - line.0)
@@ -502,7 +709,6 @@ pub fn App.snippet_key(mut s: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs {
                     }
                     if hit is .Some(sn) {
                         let start = caret - prefix.len()
-                        let _ = line_lo
                         if s.snippet_insert_commit(start, caret, sn.code_snippet.clone()) {
                             s.snippet_record_usage(sn)
                             return true
@@ -517,12 +723,14 @@ pub fn App.snippet_key(mut s: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs {
 
 fn snippet_choose(mut s: App, index: u64) {
     if !s.has_file() || !s.snip.active { return }
+    let i = s.active
+    if s.bufs[i].id != s.snip.buffer { return }
     if index >= s.snip.choice_opts.len() { return }
     let choice = s.snip.choice_opts[index].clone()
-    let i = s.active
     let ranges = s.snip.session.active_ranges()
     if ranges.is_empty() { return }
-    // descending replacement across active ranges
+    let was_last = s.snip.session.is_at_last_placeholder()
+    // descending replacement across active ranges in one undo step
     let order: Vec<u64> = []
     for k in 0..ranges.len() { order.push(k) }
     for k in 1..order.len() {
@@ -534,13 +742,28 @@ fn snippet_choose(mut s: App, index: u64) {
         }
         order[j] = cur
     }
+    let merged = false
     for k in order {
         let r = ranges[k]
-        s.bufs[i].undo_merge = false
-        let _ = s.bufs[i].replace(r.0, r.1, choice.clone())
-        s.snip.session.on_edit(r.0, r.1, choice.len())
+        s.bufs[i].undo_merge = merged
+        if s.bufs[i].replace(r.0, r.1, choice.clone()) {
+            merged = true
+            s.snip.session.on_edit(r.0, r.1, choice.len())
+        }
     }
+    s.bufs[i].undo_merge = false
     snippet_choice_clear(mut s)
+    if was_last {
+        let after = s.snip.session.active_ranges()
+        if !after.is_empty() {
+            let end_sels: Vec<aorta.snippet.Sel> = []
+            for r in after { end_sels.push(aorta.snippet.Sel.make(r.1, r.1)) }
+            set_buffer_selection(mut s.bufs[i], end_sels)
+        }
+        s.snip.active = false
+        s.snip.session = aorta.snippet.Session {}
+        return
+    }
     // jump to the next placeholder after choosing
     let text = s.bufs[i].full_text()
     let out = s.snip.session.next(text)
@@ -776,15 +999,10 @@ pub fn App.snippet_update(mut s: App, move ev: SnipEv, mut cmds: ui.Cmds<Msg>) n
             }
         }
         .ChoiceNext => {
-            if s.snip.choice_open && !s.snip.choice_opts.is_empty() {
-                s.snip.choice_sel = (s.snip.choice_sel + 1u64) % s.snip.choice_opts.len()
-            }
+            let _ = s.snippet_cycle_choice(1i64)
         }
         .ChoicePrev => {
-            if s.snip.choice_open && !s.snip.choice_opts.is_empty() {
-                let n = s.snip.choice_opts.len()
-                s.snip.choice_sel = if s.snip.choice_sel == 0u64 { n - 1u64 } else { s.snip.choice_sel - 1u64 }
-            }
+            let _ = s.snippet_cycle_choice(-1i64)
         }
         .ChoiceAccept => snippet_choose(mut s, s.snip.choice_sel)
         .ChoicePick(i) => snippet_choose(mut s, i)
@@ -793,29 +1011,126 @@ pub fn App.snippet_update(mut s: App, move ev: SnipEv, mut cmds: ui.Cmds<Msg>) n
     cmds.focus(code_id())
 }
 
-// ---------------- drawing ----------------
+// ---------------- highlight metadata & drawing ----------------
 
-/// Draw snippet placeholder ranges for one code row (background highlight + final tabstop border).
+/// Highlight metadata for one tracked snippet tabstop in the active buffer.
+@derive(Copy, Eq, Show)
+pub struct SnippetHighlight {
+    pub start: u64
+    pub end: u64
+    pub index: u64
+    pub active: bool
+    pub is_final: bool
+    pub is_choice: bool
+    pub snippet_idx: u64
+}
+
+/// Active tabstop index (`0` for the final tabstop), or `.None` when no snippet session is active.
+pub fn App.snippet_active_tabstop_index(s: App) -> Option<u64> {
+    if !s.snip.active || !s.has_file() || s.snip.buffer != s.bufs[s.active].id { return .None }
+    if s.snip.session.snippets.is_empty() { return .None }
+    let one = s.snip.session.snippets[0]
+    if one.group_idx < 0 || one.group_idx.to_u64() >= one.groups.len() { return .None }
+    let g = one.groups[one.group_idx.to_u64()]
+    if g.is_empty() { return .None }
+    let node = g[0]
+    if node >= one.ast.nodes.len() { return .None }
+    .Some(one.ast.nodes[node].index)
+}
+
+/// Return highlight metadata for every tracked tabstop range in the active snippet session.
+pub fn App.snippet_highlights(s: App) -> Vec<SnippetHighlight> {
+    let out: Vec<SnippetHighlight> = []
+    if !s.snip.active || !s.has_file() || s.snip.buffer != s.bufs[s.active].id { return out }
+    let blen = s.bufs[s.active].len()
+    for si in 0..s.snip.session.snippets.len() {
+        let one = s.snip.session.snippets[si]
+        for r in one.ranges {
+            if r.node >= one.ast.nodes.len() { continue }
+            let start = if r.start <= blen { r.start } else { blen }
+            let end = if r.end <= blen { r.end } else { blen }
+            if end < start { continue }
+            let idx = one.ast.nodes[r.node].index
+            let is_choice = one.ast.choice_of(r.node) is .Some(_)
+            out.push(SnippetHighlight {
+                start, end, index: idx, active: r.active, is_final: idx == 0u64, is_choice, snippet_idx: si
+            })
+        }
+    }
+    out
+}
+
+/// Return snippet tabstop highlight metadata overlapping the byte span `[a, z]`.
+pub fn App.snippet_highlights_in_span(s: App, a: u64, z: u64) -> Vec<SnippetHighlight> {
+    let out: Vec<SnippetHighlight> = []
+    if !s.snip.active || !s.has_file() || s.snip.buffer != s.bufs[s.active].id { return out }
+    let blen = s.bufs[s.active].len()
+    for si in 0..s.snip.session.snippets.len() {
+        let one = s.snip.session.snippets[si]
+        for r in one.ranges {
+            if r.node >= one.ast.nodes.len() { continue }
+            if r.end < a || r.start > z { continue }
+            if r.end == a && r.start < a { continue }
+            let start = if r.start <= blen { r.start } else { blen }
+            let end = if r.end <= blen { r.end } else { blen }
+            if end < start { continue }
+            let idx = one.ast.nodes[r.node].index
+            let is_choice = one.ast.choice_of(r.node) is .Some(_)
+            out.push(SnippetHighlight {
+                start, end, index: idx, active: r.active, is_final: idx == 0u64, is_choice, snippet_idx: si
+            })
+        }
+    }
+    out
+}
+
+/// Draw snippet placeholder ranges for one code row (background highlight, active stop emphasis,
+/// and final tabstop border) without per-row heap allocation.
 pub fn App.draw_snippet_row(s: App, b: Buffer, row: u64, a: u64, z: u64, x0: f32, y: f32, cell: f32, row_h: f32, mut v: ui.View<Msg>) {
     if !s.snip.active || s.snip.buffer != b.id { return }
     let _ = row
+    let blen = b.len()
+    let painted_any = false
     let dark = s.pal.dark
-    let tab_bg = if dark { aorta.themes.blend(s.pal.bg, aorta.themes.rgb(0x7C7C7C), 77u8) } else { aorta.themes.blend(s.pal.bg, aorta.themes.rgb(0x0A3264), 51u8) }
-    let final_border = if dark { aorta.themes.rgb(0x525252) } else { aorta.themes.blend(s.pal.bg, aorta.themes.rgb(0x0A3264), 128u8) }
-    for one in s.snip.session.snippets.clone() {
-        for r in one.ranges.clone() {
+    let tab_bg = aorta.themes.rgb(0u32)
+    let active_tab_bg = aorta.themes.rgb(0u32)
+    let active_tab_border = aorta.themes.rgb(0u32)
+    let final_border = aorta.themes.rgb(0u32)
+    let active_final_border = aorta.themes.rgb(0u32)
+    for si in 0..s.snip.session.snippets.len() {
+        let one = s.snip.session.snippets[si]
+        for r in one.ranges {
+            if r.node >= one.ast.nodes.len() { continue }
             if r.end < a || r.start > z { continue }
             if r.end == a && r.start < a { continue }
-            let is_final = one.ast.nodes[r.node].index == 0u64
-            let c0 = if r.start <= a { 0u64 } else if r.start <= z { b.col_of(r.start) } else { continue }
-            let c1 = if r.end <= a { 0u64 } else if r.end >= z { b.col_of(z) } else { b.col_of(r.end) }
+            let start = if r.start <= blen { r.start } else { blen }
+            let end = if r.end <= blen { r.end } else { blen }
+            if end < start { continue }
+            let c0 = if start <= a { 0u64 } else if start <= z { b.col_of(start) } else { continue }
+            let c1 = if end <= a { 0u64 } else if end >= z { b.col_of(z) } else { b.col_of(end) }
+            if !painted_any {
+                painted_any = true
+                tab_bg = if dark { aorta.themes.blend(s.pal.bg, aorta.themes.rgb(0x7C7C7C), 77u8) } else { aorta.themes.blend(s.pal.bg, aorta.themes.rgb(0x0A3264), 51u8) }
+                active_tab_bg = if dark { aorta.themes.blend(s.pal.bg, aorta.themes.rgb(0x9C9C9C), 102u8) } else { aorta.themes.blend(s.pal.bg, aorta.themes.rgb(0x0A3264), 77u8) }
+                active_tab_border = if dark { aorta.themes.rgb(0x888888) } else { aorta.themes.blend(s.pal.bg, aorta.themes.rgb(0x0A3264), 140u8) }
+                final_border = if dark { aorta.themes.rgb(0x525252) } else { aorta.themes.blend(s.pal.bg, aorta.themes.rgb(0x0A3264), 128u8) }
+                active_final_border = if dark { aorta.themes.rgb(0x8A8A8A) } else { aorta.themes.blend(s.pal.bg, aorta.themes.rgb(0x0A3264), 180u8) }
+            }
+            let idx = one.ast.nodes[r.node].index
+            let is_final = idx == 0u64
             let w = (c1.to_f32() - c0.to_f32()) * cell
             if w < 2.0 { w = 2.0 }
             let rx = x0 + c0.to_f32() * cell
             if is_final {
+                let bc = if r.active { active_final_border } else { final_border }
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(rx, y + 0.5, w, row_h - 1.0), fill: ui.Color.clear()
-                    border_w: 1.0, border_color: col(final_border)
+                    border_w: 1.0, border_color: col(bc)
+                })
+            } else if r.active {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(rx, y + 0.5, w, row_h - 1.0), fill: col(active_tab_bg)
+                    border_w: 1.0, border_color: col(active_tab_border)
                 })
             } else {
                 fill(mut v, rx, y, w, row_h, col(tab_bg))
@@ -1191,5 +1506,213 @@ test "snippet app: Surround with Snippet uses SELECTION and replaces the selecti
         s.snippet_update(.PickAccept, mut cmds)
         assert s.bufs[0].full_text() == "begin alpha end"
         assert s.snippet_escape()
+    }
+}
+
+test "snippet app: multi-cursor insertion, tab jumping, typing, undo grouping and Escape" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let d = "$"
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("alpha\nbeta")
+        let t = s.bufs[0].full_text()
+        let cs = aorta.cursors.cursors_new(t, 0u64, 5u64)
+        cs = aorta.cursors.cursors_add(t, cs, 6u64, 10u64)
+        s.bufs[0].anchor = 6u64
+        s.bufs[0].caret = 10u64
+        s.bufs[0].multi = .Some(move cs)
+        assert s.insert_snippet_range(6u64, 10u64, "${d}{1:id}=${d}{2:val}$0")
+        assert s.bufs[0].full_text() == "id=val\nid=val"
+        assert s.snip.active
+        assert s.snip.session.snippets.len() == 2u64
+        assert s.bufs[0].multi is .Some(_)
+        assert s.bufs[0].selected() == "id"
+        // Typing replaces active placeholder across both cursors in one undo step.
+        s.update(.Code { ev: .Type { text: "k" }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "k=val\nk=val"
+        s.update(.Code { ev: .Type { text: "1" }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "k1=val\nk1=val"
+        // Tab jumps both cursors to $2, Shift+Tab returns to $1.
+        assert s.snippet_key(.Tab, ui.Mods {})
+        assert s.bufs[0].selected() == "val"
+        assert s.bufs[0].multi is .Some(_)
+        assert s.snippet_key(.Tab, ui.Mods { shift: true })
+        assert s.bufs[0].selected() == "k1"
+        // Escape exits snippet mode cleanly.
+        assert s.snippet_escape()
+        assert !s.snip.active
+        // Single undo reverts "1" at both cursors, next reverts "k", next reverts the whole multi-cursor insert.
+        s.bufs[0].step_history(false)
+        assert s.bufs[0].full_text() == "k=val\nk=val"
+        s.bufs[0].step_history(false)
+        assert s.bufs[0].full_text() == "id=val\nid=val"
+        s.bufs[0].step_history(false)
+        assert s.bufs[0].full_text() == "alpha\nbeta"
+    }
+}
+
+test "snippet app: choice cycling wraps, pre-selects current value and exits cleanly on last stop" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let d = "$"
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        assert s.insert_snippet_range(0u64, 0u64, "${d}{1|red,green,blue|} ${d}{2:done}")
+        assert s.snip.choice_open
+        assert s.snip.choice_sel == 0u64
+        // Cycle forward and wrap around via Down / Up keys.
+        assert s.snippet_key(.Down, ui.Mods {})
+        assert s.snip.choice_sel == 1u64
+        assert s.snippet_key(.Down, ui.Mods {})
+        assert s.snip.choice_sel == 2u64
+        assert s.snippet_key(.Down, ui.Mods {})
+        assert s.snip.choice_sel == 0u64
+        assert s.snippet_key(.Up, ui.Mods {})
+        assert s.snip.choice_sel == 2u64
+        // Accept "blue" via Enter; advances to $2.
+        assert s.snippet_key(.Enter, ui.Mods {})
+        assert s.bufs[0].full_text() == "blue done"
+        assert !s.snip.choice_open
+        assert s.bufs[0].selected() == "done"
+        // Shift+Tab back to $1 pre-selects "blue" (index 2).
+        assert s.snippet_key(.Tab, ui.Mods { shift: true })
+        assert s.snip.choice_open
+        assert s.snip.choice_sel == 2u64
+        assert s.snippet_escape()
+
+        // Choice followed only by implicit final $0 advances to $0 and closes the popup.
+        let s2 = App {}
+        s2.new_file()
+        assert s2.insert_snippet_range(0u64, 0u64, "${d}{1|left,right|}")
+        assert s2.snip.choice_open
+        s2.snippet_update(.ChoiceNext, mut cmds)
+        assert s2.snip.choice_sel == 1u64
+        s2.snippet_update(.ChoiceAccept, mut cmds)
+        assert s2.bufs[0].full_text() == "right"
+        assert !s2.snip.choice_open
+        assert s2.snippet_active_tabstop_index() == .Some(0u64)
+        assert s2.bufs[0].caret == 5u64
+        assert s2.snippet_escape()
+        assert !s2.snip.active
+    }
+}
+
+test "snippet app: active tabstop highlight metadata tracks active, linked, choice and final stops" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let d = "$"
+        let s = App {}
+        s.new_file()
+        assert s.insert_snippet_range(0u64, 0u64, "${d}{1|a,b|}-${d}{1}-${d}{2:end}$0")
+        assert s.snippet_active_tabstop_index() == .Some(1u64)
+        let hl1 = s.snippet_highlights()
+        assert hl1.len() == 4u64
+        let active_count = 0u64
+        let choice_count = 0u64
+        let final_count = 0u64
+        for h in hl1 {
+            if h.active { active_count += 1u64; assert h.index == 1u64 }
+            if h.is_choice { choice_count += 1u64 }
+            if h.is_final { final_count += 1u64; assert h.index == 0u64 && !h.active }
+        }
+        assert active_count == 2u64
+        // Both ${1|a,b|} and its linked mirror ${1} inherit choice metadata.
+        assert choice_count == 2u64
+        assert final_count == 1u64
+        // Span filter excludes later stops on a prefix slice.
+        let pref = s.snippet_highlights_in_span(0u64, 2u64)
+        assert pref.len() == 2u64
+        // Advance to $2, verify active metadata switches to index 2.
+        assert s.snippet_key(.Tab, ui.Mods {})
+        assert s.snippet_active_tabstop_index() == .Some(2u64)
+        for h in s.snippet_highlights() {
+            assert h.active == (h.index == 2u64)
+        }
+        // Advance to $0, verify final tabstop is active.
+        assert s.snippet_key(.Tab, ui.Mods {})
+        assert s.snippet_active_tabstop_index() == .Some(0u64)
+        for h in s.snippet_highlights() {
+            assert h.active == h.is_final
+        }
+        assert s.snippet_escape()
+        assert s.snippet_active_tabstop_index() is .None
+        assert s.snippet_highlights().is_empty()
+    }
+}
+
+test "snippet app: undo_merge reset, linked/multi Backspace/Delete, arrow/Home/End exit, and commit clamping" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let d = "$"
+        // 1. No-op edit in apply_edits_descending / snippet_choose never leaks undo_merge = true.
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        assert s.insert_snippet_range(0u64, 0u64, "${d}{1|same,other|} ${d}{2:end}$0")
+        s.snippet_update(.ChoicePick(0u64), mut cmds) // replacing "same" with "same" is a no-op
+        assert !s.bufs[0].undo_merge
+        s.bufs[0].insert("x")
+        assert !s.bufs[0].undo_merge
+
+        // 2. Linked-mirror Backspace and Delete splice all active ranges and undo cleanly.
+        let lm = App {}
+        lm.new_file()
+        assert lm.insert_snippet_range(0u64, 0u64, "${d}{1:abc}-${d}{1}-$0")
+        assert lm.bufs[0].full_text() == "abc-abc-"
+        // Selected placeholder + Backspace clears all linked mirrors at once.
+        assert lm.snippet_key(.Backspace, ui.Mods {})
+        assert lm.bufs[0].full_text() == "--"
+        assert !lm.bufs[0].undo_merge
+        // Type "xy", then Backspace deletes "y" from both mirrors in one undo step.
+        lm.update(.Code { ev: .Type { text: "xy" }, cell: 8.0 }, mut cmds)
+        assert lm.bufs[0].full_text() == "xy-xy-"
+        assert lm.snippet_key(.Backspace, ui.Mods {})
+        assert lm.bufs[0].full_text() == "x-x-"
+        lm.bufs[0].step_history(false)
+        assert lm.bufs[0].full_text() == "xy-xy-"
+        assert lm.snippet_escape()
+
+        // Multi-cursor Backspace and Delete.
+        let mc = App {}
+        mc.new_file()
+        mc.bufs[0].insert("one\ntwo")
+        let t = mc.bufs[0].full_text()
+        let cs = aorta.cursors.cursors_new(t, 0u64, 3u64)
+        cs = aorta.cursors.cursors_add(t, cs, 4u64, 7u64)
+        mc.bufs[0].anchor = 4u64
+        mc.bufs[0].caret = 7u64
+        mc.bufs[0].multi = .Some(move cs)
+        assert mc.insert_snippet_range(4u64, 7u64, "${d}{1:hi}$0")
+        assert mc.bufs[0].full_text() == "hi\nhi"
+        assert mc.snippet_key(.Delete, ui.Mods {})
+        assert mc.bufs[0].full_text() == "\n"
+        assert mc.snippet_escape()
+
+        // 3. Arrow / Home / End navigation moving outside active placeholder ranges exits snippet mode.
+        let nav = App {}
+        nav.new_file()
+        assert nav.insert_snippet_range(0u64, 0u64, "pre ${d}{1:mid} post$0")
+        assert nav.snip.active
+        // Right collapses selection to end of `mid`, still inside; next Right moves into " post" and exits.
+        nav.update(.Code { ev: .Key { key: .Right, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert nav.snip.active
+        nav.update(.Code { ev: .Key { key: .Right, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert !nav.snip.active
+
+        assert nav.insert_snippet_range(0u64, 0u64, "pre ${d}{1:mid} post$0")
+        assert nav.snip.active
+        nav.update(.Code { ev: .Key { key: .Home, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert !nav.snip.active
+
+        assert nav.insert_snippet_range(0u64, 0u64, "pre ${d}{1:mid} post$0")
+        assert nav.snip.active
+        nav.update(.Code { ev: .Key { key: .End, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert !nav.snip.active
+
+        // 4. Out-of-bounds start/end in snippet_insert_commit are clamped safely.
+        let cl = App {}
+        cl.new_file()
+        cl.bufs[0].insert("abc")
+        assert cl.snippet_insert_commit(100u64, 200u64, "Z$0")
+        assert cl.bufs[0].full_text() == "abcZ"
     }
 }

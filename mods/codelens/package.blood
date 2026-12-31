@@ -1,0 +1,4 @@
+/// Document CodeLens state, virtual rows and LSP JSON-RPC bodies.
+Package {
+    name: "aorta.codelens"
+}

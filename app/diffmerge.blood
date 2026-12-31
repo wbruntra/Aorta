@@ -2326,8 +2326,9 @@ pub fn draw_merge_editor(s: App, mut v: ui.View<Msg>) {
 
 fn diff_icon_button(s: App, mut v: ui.View<Msg>, key: str, glyph: str, label: str, active: bool, move msg: Msg) {
     let tint = if active { col(s.pal.text) } else { col(s.pal.muted) }
-    let bgc = if active { ui.Color.from_rgb(0xFFFFFF, 0.10) } else { ui.Color.clear() }
-    let cell = v.style(ui.Style { bg: .Some(bgc), hover_bg: .Some(ui.Color.from_rgb(0xFFFFFF, 0.06)) })
+    let wash_rgb: u32 = if s.pal.dark { 0xFFFFFF } else { 0x000000 }
+    let bgc = if active { ui.Color.from_rgb(wash_rgb, 0.10) } else { ui.Color.clear() }
+    let cell = v.style(ui.Style { bg: .Some(bgc), hover_bg: .Some(ui.Color.from_rgb(wash_rgb, 0.06)) })
     let stack = v.open_stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(TAB_H), style: cell })
     v.col("icbox", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
         let _ = v.paint_text(glyph, ui.PaintText {
@@ -2336,12 +2337,11 @@ fn diff_icon_button(s: App, mut v: ui.View<Msg>, key: str, glyph: str, label: st
         v.decorative()
     }
     let hit = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.from_rgb(0xFFFFFF, 0.10))
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.from_rgb(wash_rgb, 0.10))
         font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 4.0
     })
     v.button_box("hit", label, .Fill, .Fill, hit, move msg)
     v.end(move stack)
-    let _ = s
 }
 
 /// Diff editor title actions, in the order and with the icons of VS Code's EditorTitle menu

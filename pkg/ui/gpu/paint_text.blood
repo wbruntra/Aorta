@@ -161,10 +161,7 @@ fn emit_paint_texts_at(
 
 namespace ui
 
-/// Draw `text` on the open row, column, or stack, over its background and `paint_rect` marks
-/// and before its children. Like `View.paint_rect`, must be called before emitting any child
-/// node of the enclosing group; the group owns picking, layout, and accessibility.
-pub fn View.paint_text<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) -> bool {
+priv fn View.paint_text_impl<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText, no_ellipsis: bool) -> bool {
     let .Some(node) = v.paint_group() else { return false }
     if !mark.valid() { return false }
     let tlen = text.len()
@@ -205,11 +202,25 @@ pub fn View.paint_text<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) 
             ink_lin: ui.engine.lin_y(mark.color)
             rgb
             face
-            align: text_align_code(mark.font.align)
+            align: if no_ellipsis { ui.engine.RUN_NO_ELLIPSIS } else { text_align_code(mark.font.align) }
             flags
         })
     }
     true
+}
+
+/// Draw `text` on the open row, column, or stack, over its background and `paint_rect` marks
+/// and before its children. Like `View.paint_rect`, must be called before emitting any child
+/// node of the enclosing group; the group owns picking, layout, and accessibility.
+pub fn View.paint_text<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) -> bool {
+    v.paint_text_impl(text, mark, false)
+}
+
+/// Draw left-aligned `text` on the open row, column, or stack without backend `U+2026` ellipsis
+/// truncation (all shaped glyphs emit and are clipped by the clip rect). Uses
+/// `ui.engine.RUN_NO_ELLIPSIS` (`TextRun.align & 0x03 == 3`); leaves `View.paint_text` unchanged.
+pub fn View.paint_text_no_ellipsis<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) -> bool {
+    v.paint_text_impl(text, mark, true)
 }
 
 /// Reserve `Decl.paint_texts` on both the active declaration and the draft buffer.

@@ -37,6 +37,8 @@ const TEXT_W: f32 = 420.0
 const INPUT_H: f32 = 28.0
 /// Placeholder shown in an empty `editor.fontFamily` field (empty = built-in default font).
 const FONT_FAMILY_HINT: str = "e.g. JetBrains Mono, Menlo, Consolas \u{2014} empty = default"
+/// Placeholder shown in an empty `editor.rulers` field (empty = no vertical rulers).
+const RULERS_HINT: str = "e.g. 80, 120 \u{2014} empty = none"
 const CHECKBOX: f32 = 18.0
 const DESC_LINE_H: f32 = 18.0
 const TITLE_H: f32 = 20.0
@@ -1103,11 +1105,13 @@ fn text_control<Msg>(mut v: ui.View<Msg>, page: Page, s: Setting, current: Value
     let has_error = !err.is_empty()
     let focused = page.focus_key == s.key
     let is_font = s.key == "editor.fontFamily"
+    let is_rulers = s.key == "editor.rulers"
+    let is_hinted = is_font || is_rulers
     let empty = shown.is_empty()
     let border = if has_error { look.error_border } else if focused { look.focus_border } else { look.input_border }
     let hover_border = if has_error { look.error_border } else { look.focus_border.with_alpha(0.55) }
-    let ink = if empty && is_font { look.placeholder_fg } else { look.input_fg }
-    let caret = if empty && is_font { look.placeholder_fg } else { look.focus_border }
+    let ink = if empty && is_hinted { look.placeholder_fg } else { look.input_fg }
+    let caret = if empty && is_hinted { look.placeholder_fg } else { look.focus_border }
     let field_st = v.style(ui.Style {
         bg: .Some(look.input_bg), color: .Some(ink), caret_ink: .Some(caret)
         border_w: if focused || has_error { 2.0 } else { 1.0 }, border: .Some(border)
@@ -1116,14 +1120,14 @@ fn text_control<Msg>(mut v: ui.View<Msg>, page: Page, s: Setting, current: Value
     })
     let spec = ui.FieldSpec { w: .Fill, h: .Fixed(INPUT_H), style: field_st }
     let title = setting_title(s.clone())
-    // An empty font-family field shows a concrete example and the empty-means-default rule;
+    // Empty font-family / rulers fields show a concrete example and the empty-means-none rule;
     // the accessible name stays the setting title. Other fields never show an empty value.
-    let placeholder = if is_font { FONT_FAMILY_HINT } else { title.clone() }
+    let placeholder = if is_font { FONT_FAMILY_HINT } else if is_rulers { RULERS_HINT } else { title.clone() }
     v.col("text-control", ui.Box { w: .Fixed(width), h: .Fixed(INPUT_H) }, |mut v| {
         v.field("input", placeholder, shown, spec, |move text| {
             if number { send(.NumberInput { key: s.key.clone(), text: move text }) } else { send(.TextInput { key: s.key.clone(), text: move text }) }
         })
-        if is_font { v.field_name(title.clone()) }
+        if is_hinted { v.field_name(title.clone()) }
     })
 }
 

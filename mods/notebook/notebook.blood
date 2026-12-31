@@ -1,0 +1,677 @@
+/// Native nbformat v4 document model.
+namespace aorta.notebook
+
+pub const MAX_UNDO: u64 = 128u64
+
+@derive(Eq)
+pub enum CellType {
+    Code
+    Markdown
+    Raw
+    Unknown(str)
+}
+
+@derive(Eq)
+pub enum MultilineText {
+    String(str)
+    Lines(Vec<str>)
+}
+
+pub fn MultilineText.text(t: MultilineText) -> str {
+    match t {
+        .String(s) => s.clone(),
+        .Lines(lines) => {
+            let out = std.text.Builder.new()
+            for line in lines { out.push_str(line) }
+            out.finish()
+        }
+    }
+}
+
+/// Each variant retains the complete output object, including arbitrary MIME data,
+/// metadata, extension fields and the original string/array form of stream text.
+@derive(Eq)
+pub enum Output {
+    Stream(std.json.Value)
+    DisplayData(std.json.Value)
+    ExecuteResult(std.json.Value)
+    Error(std.json.Value)
+    Unknown(std.json.Value)
+}
+
+@derive(Eq)
+pub struct Cell {
+    pub cell_type: CellType = .Code
+    pub source: MultilineText = .String("")
+    pub id: Option<str> = .None
+    pub metadata: std.json.Value = empty_object()
+    pub execution_count: Option<std.json.Number> = .None
+    pub outputs: Vec<Output> = []
+    /// Additional fields, including markdown/raw attachments and extension data.
+    pub extra: std.json.Value = empty_object()
+}
+
+pub fn Cell.new(cell_type: CellType, source: str) -> Cell {
+    Cell { cell_type: cell_type.clone(), source: .String(source.clone()) }
+}
+
+struct OutputEdit {
+    index: u64
+    outputs: Vec<Output>
+    execution_count: Option<std.json.Number>
+}
+
+enum Edit {
+    Splice { index: u64, remove_count: u64, insert: Vec<Cell> }
+    Swap { first: u64, second: u64 }
+    Source { index: u64, source: MultilineText }
+    Outputs(Vec<OutputEdit>)
+}
+
+struct HistoryEntry {
+    edit: Edit
+    revision: u64
+}
+
+pub struct Notebook {
+    priv minor: u64 = 5u64
+    priv metadata: std.json.Value = empty_object()
+    priv extra: std.json.Value = empty_object()
+    priv cells: Vec<Cell> = []
+    priv undo_stack: Vec<HistoryEntry> = []
+    priv redo_stack: Vec<HistoryEntry> = []
+    priv revision: u64 = 0u64
+    priv saved_revision: u64 = 0u64
+    priv next_revision: u64 = 1u64
+}
+
+pub fn Notebook.new() -> Notebook { Notebook {} }
+
+pub fn Notebook.nbformat(_n: Notebook) -> u64 { 4u64 }
+pub fn Notebook.nbformat_minor(n: Notebook) -> u64 { n.minor }
+pub fn Notebook.metadata(n: Notebook) -> std.json.Value { n.metadata.clone() }
+pub fn Notebook.cell_count(n: Notebook) -> u64 { n.cells.len() }
+pub fn Notebook.cell_at(n: Notebook, index: u64) -> Option<Cell> {
+    if index >= n.cells.len() { .None } else { .Some(n.cells[index].clone()) }
+}
+
+pub fn Notebook.dirty(n: Notebook) -> bool { n.revision != n.saved_revision }
+pub fn Notebook.mark_saved(mut n: Notebook) { n.saved_revision = n.revision }
+pub fn Notebook.undo_len(n: Notebook) -> u64 { n.undo_stack.len() }
+pub fn Notebook.redo_len(n: Notebook) -> u64 { n.redo_stack.len() }
+
+/// Schema errors are distinct from syntax errors reported by the standard JSON parser.
+@derive(Eq, Show)
+pub struct NotebookFormatError {
+    pub field: str
+    pub expected: str
+}
+
+priv fn empty_object() -> std.json.Value { std.json.object().finish() }
+
+priv fn checked_object(v: std.json.Value, field: str) -> std.json.Value fails { NotebookFormatError } {
+    if v is .Object { return v.clone() }
+    fail NotebookFormatError { field: field.clone(), expected: "object" }
+}
+
+priv fn object_field(v: std.json.Value, key: str) -> std.json.Value fails { NotebookFormatError } {
+    checked_object(v.get(key) ?? empty_object(), key)?
+}
+
+priv fn string_value(v: std.json.Value, field: str) -> str fails { NotebookFormatError } {
+    if v is .Str { value } { return value.clone() }
+    fail NotebookFormatError { field: field.clone(), expected: "string" }
+}
+
+priv fn string_field(v: std.json.Value, key: str, fallback: str) -> str fails { NotebookFormatError } {
+    let raw = v.get(key) ?? std.json.Value.Str { value: fallback.clone() }
+    string_value(raw, key)?
+}
+
+priv fn uint_field(v: std.json.Value, key: str, fallback: u64) -> u64 fails { NotebookFormatError } {
+    let raw = v.get(key) ?? number_value(fallback)
+    if raw is .Number { value } {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(value.text)?) } catch { _ => .None }
+        if parsed is .Some(n) { return n }
+    }
+    fail NotebookFormatError { field: key.clone(), expected: "unsigned integer" }
+}
+
+priv fn number_value(n: u64) -> std.json.Value {
+    .Number { value: std.json.Number { text: "${n}" } }
+}
+
+priv fn optional_count(v: std.json.Value) -> Option<std.json.Number> fails { NotebookFormatError } {
+    match v.get("execution_count") ?? std.json.Value.Null {
+        .Null => .None,
+        .Number { value } => .Some(value.clone()),
+        _ => fail NotebookFormatError { field: "execution_count", expected: "number or null" },
+    }
+}
+
+priv fn list_field(v: std.json.Value, key: str) -> buf<std.json.Value> fails { NotebookFormatError } {
+    let raw = v.get(key) ?? std.json.Value.List { items: std.buf.new<std.json.Value>() }
+    if raw is .List { items } { return items.clone() }
+    fail NotebookFormatError { field: key.clone(), expected: "array" }
+}
+
+priv fn read_multiline(v: std.json.Value, field: str) -> MultilineText fails { NotebookFormatError } {
+    match v {
+        .Str { value } => .String(value.clone()),
+        .List { items } => {
+            let lines: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                lines.push(string_value(items.get(i), field)?)
+            }
+            .Lines(lines)
+        },
+        _ => fail NotebookFormatError { field: field.clone(), expected: "string or array of strings" },
+    }
+}
+
+priv fn multiline_field(v: std.json.Value, key: str) -> MultilineText fails { NotebookFormatError } {
+    read_multiline(v.get(key) ?? std.json.Value.Str { value: "" }, key)?
+}
+
+priv fn multiline_value(t: MultilineText) -> std.json.Value {
+    match t {
+        .String(value) => .Str { value: value.clone() },
+        .Lines(lines) => {
+            let items = std.buf.new<std.json.Value>()
+            for line in lines { items.push(std.json.Value.Str { value: line.clone() }) }
+            .List { items }
+        },
+    }
+}
+
+priv fn with_text(form: MultilineText, text: str) -> MultilineText {
+    if form is .String { return .String(text.clone()) }
+    let lines: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..text.len() {
+        if text.byte(i) == 10u8 {
+            lines.push(text[start..i + 1u64].clone())
+            start = i + 1u64
+        }
+    }
+    if start < text.len() { lines.push(text[start..text.len()].clone()) }
+    .Lines(lines)
+}
+
+/// Copy fields other than the keys owned by the typed model.
+priv fn append_extra(mut out: std.json.ObjectBuilder, raw: std.json.Value, reserved: [str]) {
+    if raw is .Object { keys, values } {
+        let len = std.num.min<u64>(keys.len(), values.len())
+        for i in 0u64..len {
+            let key = keys.get(i)
+            let include = true
+            for field in reserved {
+                if key == field { include = false }
+            }
+            if include { out.push(key, values.get(i)) }
+        }
+    }
+}
+
+priv fn extra_fields(raw: std.json.Value, reserved: [str]) -> std.json.Value {
+    let out = std.json.object()
+    append_extra(mut out, raw, reserved)
+    out.finish()
+}
+
+/// Interpret an output object. Unrecognized output types retain their payload.
+pub fn Output.from_json(raw: std.json.Value) -> Output fails { NotebookFormatError } {
+    let _ = checked_object(raw, "outputs")?
+    match string_field(raw, "output_type", "")? {
+        "stream" => {
+            let _ = string_field(raw, "name", "stdout")?
+            let _ = multiline_field(raw, "text")?
+            .Stream(raw.clone())
+        },
+        "display_data" => {
+            let _ = object_field(raw, "data")?
+            let _ = object_field(raw, "metadata")?
+            .DisplayData(raw.clone())
+        },
+        "execute_result" => {
+            let _ = object_field(raw, "data")?
+            let _ = object_field(raw, "metadata")?
+            let _ = optional_count(raw)?
+            .ExecuteResult(raw.clone())
+        },
+        "error" => {
+            let _ = string_field(raw, "ename", "")?
+            let _ = string_field(raw, "evalue", "")?
+            let items = list_field(raw, "traceback")?
+            for i in 0u64..items.len() { let _ = string_value(items.get(i), "traceback")? }
+            .Error(raw.clone())
+        },
+        _ => .Unknown(raw.clone()),
+    }
+}
+
+pub fn Output.json(output: Output) -> std.json.Value {
+    match output {
+        .Stream(raw) | .DisplayData(raw) | .ExecuteResult(raw) | .Error(raw) | .Unknown(raw) => raw.clone(),
+    }
+}
+
+pub fn Output.stream_name(output: Output) -> Option<str> {
+    if output is .Stream(raw) { return .Some(string_field(raw, "name", "stdout") ?? "stdout") }
+    .None
+}
+
+pub fn Output.stream_text(output: Output) -> Option<MultilineText> {
+    if output is .Stream(raw) { return .Some(multiline_field(raw, "text") ?? .String("")) }
+    .None
+}
+
+pub fn Output.ename(output: Output) -> Option<str> {
+    if output is .Error(raw) { return .Some(string_field(raw, "ename", "") ?? "") }
+    .None
+}
+
+pub fn Output.evalue(output: Output) -> Option<str> {
+    if output is .Error(raw) { return .Some(string_field(raw, "evalue", "") ?? "") }
+    .None
+}
+
+pub fn Output.traceback(output: Output) -> Option<Vec<str>> {
+    if output is .Error(raw) {
+        let value = raw.get("traceback") ?? std.json.Value.Null
+        match read_multiline(value, "traceback") ?? .Lines([]) {
+            .Lines(lines) => return .Some(lines.clone()),
+            .String(_) => return .Some([]),
+        }
+    }
+    .None
+}
+
+pub fn Output.execution_count(output: Output) -> Option<std.json.Number> {
+    if output is .ExecuteResult(raw) { return optional_count(raw) ?? .None }
+    .None
+}
+
+priv fn read_cell(raw: std.json.Value) -> Cell fails { NotebookFormatError } {
+    let _ = checked_object(raw, "cells")?
+    let cell_type: CellType = match string_field(raw, "cell_type", "raw")? {
+        "code" => .Code,
+        "markdown" => .Markdown,
+        "raw" => .Raw,
+        other => .Unknown(other.clone()),
+    }
+    let id: Option<str> = match raw.get("id") ?? std.json.Value.Null {
+        .Null => .None,
+        value => .Some(string_value(value, "id")?),
+    }
+    let c = Cell {
+        cell_type: cell_type.clone(),
+        source: multiline_field(raw, "source")?,
+        id,
+        metadata: object_field(raw, "metadata")?,
+    }
+    if cell_type is .Code {
+        c.execution_count = optional_count(raw)?
+        let items = list_field(raw, "outputs")?
+        for i in 0u64..items.len() {
+            c.outputs.push(Output.from_json(items.get(i))?)
+        }
+        c.extra = extra_fields(raw, ["cell_type", "id", "source", "metadata", "execution_count", "outputs"])
+    } else {
+        c.extra = extra_fields(raw, ["cell_type", "id", "source", "metadata"])
+    }
+    c
+}
+
+/// Parse complete JSON. Missing document/cell fields get defaults, while malformed
+/// syntax or incompatible field shapes return a diagnostic.
+pub fn Notebook.parse(text: str) -> Notebook fails { std.json.Bad, NotebookFormatError } {
+    let root = checked_object(std.json.Value.parse(text)?, "notebook")?
+    if uint_field(root, "nbformat", 4u64)? != 4u64 {
+        fail NotebookFormatError { field: "nbformat", expected: "4" }
+    }
+    let items = list_field(root, "cells")?
+    let cells: Vec<Cell> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() { cells.push(read_cell(items.get(i))?) }
+    Notebook {
+        minor: uint_field(root, "nbformat_minor", 0u64)?,
+        metadata: object_field(root, "metadata")?,
+        extra: extra_fields(root, ["nbformat", "nbformat_minor", "metadata", "cells"]),
+        cells,
+    }
+}
+
+priv fn cell_json(c: Cell) -> std.json.Value {
+    let out = std.json.object()
+    let kind = match c.cell_type {
+        .Code => "code",
+        .Markdown => "markdown",
+        .Raw => "raw",
+        .Unknown(value) => value.clone(),
+    }
+    out.push("cell_type", .Str { value: kind })
+    if c.id is .Some(id) { out.push("id", .Str { value: id.clone() }) }
+    out.push("source", multiline_value(c.source))
+    out.push("metadata", c.metadata)
+    if c.cell_type is .Code {
+        let count: std.json.Value = match c.execution_count {
+            .None => .Null,
+            .Some(value) => .Number { value: value.clone() },
+        }
+        out.push("execution_count", count)
+        let items = std.buf.new<std.json.Value>()
+        for output in c.outputs { items.push(output.json()) }
+        out.push("outputs", .List { items })
+        append_extra(mut out, c.extra, ["cell_type", "id", "source", "metadata", "execution_count", "outputs"])
+    } else {
+        append_extra(mut out, c.extra, ["cell_type", "id", "source", "metadata"])
+    }
+    out.finish()
+}
+
+pub fn Notebook.serialize(n: Notebook) -> str {
+    let out = std.json.object()
+    out.push("nbformat", number_value(n.nbformat()))
+    out.push("nbformat_minor", number_value(n.nbformat_minor()))
+    out.push("metadata", n.metadata)
+    let items = std.buf.new<std.json.Value>()
+    for cell in n.cells { items.push(cell_json(cell)) }
+    out.push("cells", .List { items })
+    append_extra(mut out, n.extra, ["nbformat", "nbformat_minor", "metadata", "cells"])
+    std.json.Value.encode(out.finish())
+}
+
+/// Apply an edit and return its inverse. Only the affected cells or fields enter history.
+priv fn apply_edit(mut n: Notebook, edit: Edit) -> Edit {
+    match edit {
+        .Splice { index, remove_count, insert } => {
+            let removed: Vec<Cell> = Vec.with_capacity(remove_count)
+            for _ in 0u64..remove_count {
+                let .Some(cell) = n.cells.try_remove(index) else { assert false }
+                removed.push(cell)
+            }
+            let offset = index
+            for cell in insert {
+                try { n.cells.insert(offset, cell.clone())? } catch { _ => assert false }
+                offset += 1u64
+            }
+            .Splice { index, remove_count: insert.len(), insert: removed }
+        },
+        .Swap { first, second } => {
+            n.cells.swap(first, second)
+            .Swap { first, second }
+        },
+        .Source { index, source } => {
+            let previous = n.cells[index].source.clone()
+            n.cells[index].source = source.clone()
+            .Source { index, source: previous }
+        },
+        .Outputs(changes) => {
+            let previous: Vec<OutputEdit> = Vec.with_capacity(changes.len())
+            for change in changes {
+                let i = change.index
+                previous.push(OutputEdit {
+                    index: i,
+                    outputs: n.cells[i].outputs.clone(),
+                    execution_count: n.cells[i].execution_count.clone(),
+                })
+                n.cells[i].outputs = change.outputs.clone()
+                n.cells[i].execution_count = change.execution_count.clone()
+            }
+            .Outputs(previous)
+        },
+    }
+}
+
+priv fn apply_new(mut n: Notebook, edit: Edit) -> bool {
+    let inverse = apply_edit(mut n, edit)
+    if n.undo_stack.len() == MAX_UNDO { let _ = n.undo_stack.try_remove(0u64) }
+    n.undo_stack.push(HistoryEntry { edit: inverse, revision: n.revision })
+    n.revision = n.next_revision
+    n.next_revision += 1u64
+    n.redo_stack.clear()
+    true
+}
+
+pub fn Notebook.undo(mut n: Notebook) -> bool {
+    let .Some(entry) = n.undo_stack.try_pop() else { return false }
+    let inverse = apply_edit(mut n, entry.edit)
+    n.redo_stack.push(HistoryEntry { edit: inverse, revision: n.revision })
+    n.revision = entry.revision
+    true
+}
+
+pub fn Notebook.redo(mut n: Notebook) -> bool {
+    let .Some(entry) = n.redo_stack.try_pop() else { return false }
+    let inverse = apply_edit(mut n, entry.edit)
+    n.undo_stack.push(HistoryEntry { edit: inverse, revision: n.revision })
+    n.revision = entry.revision
+    true
+}
+
+priv fn has_id(n: Notebook, id: str) -> bool {
+    for cell in n.cells {
+        if cell.id is .Some(existing) {
+            if existing == id { return true }
+        }
+    }
+    false
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.len() == 0u64 || id.len() > 64u64 { return false }
+    for i in 0u64..id.len() {
+        let c = id.byte(i)
+        let digit = c >= 48u8 && c <= 57u8
+        let upper = c >= 65u8 && c <= 90u8
+        let lower = c >= 97u8 && c <= 122u8
+        if !(digit || upper || lower || c == 45u8 || c == 95u8) { return false }
+    }
+    true
+}
+
+priv fn new_id(n: Notebook, existing: Option<str>) -> Option<str> {
+    if existing is .Some(id) {
+        if valid_id(id) && !has_id(n, id) { return .Some(id.clone()) }
+    }
+    if n.minor < 5u64 { return .None }
+    let suffix = n.next_revision
+    loop {
+        let id = "aorta-${suffix}"
+        if !has_id(n, id) { return .Some(id) }
+        suffix += 1u64
+    }
+}
+
+pub fn Notebook.insert_cell(mut n: Notebook, index: u64, cell: Cell) -> bool {
+    if index > n.cells.len() { return false }
+    let added = cell.clone()
+    added.id = new_id(n, cell.id)
+    apply_new(mut n, .Splice { index, remove_count: 0u64, insert: [added] })
+}
+
+pub fn Notebook.delete_cell(mut n: Notebook, index: u64) -> bool {
+    if index >= n.cells.len() { return false }
+    apply_new(mut n, .Splice { index, remove_count: 1u64, insert: [] })
+}
+
+pub fn Notebook.move_cell_up(mut n: Notebook, index: u64) -> bool {
+    if index == 0u64 || index >= n.cells.len() { return false }
+    apply_new(mut n, .Swap { first: index, second: index - 1u64 })
+}
+
+pub fn Notebook.move_cell_down(mut n: Notebook, index: u64) -> bool {
+    if index >= n.cells.len() || index + 1u64 >= n.cells.len() { return false }
+    apply_new(mut n, .Swap { first: index, second: index + 1u64 })
+}
+
+pub fn Notebook.change_cell_type(mut n: Notebook, index: u64, cell_type: CellType) -> bool {
+    if index >= n.cells.len() || n.cells[index].cell_type == cell_type { return false }
+    let cell = n.cells[index].clone()
+    cell.cell_type = cell_type.clone()
+    cell.execution_count = .None
+    cell.outputs.clear()
+    // Attachments are a feature of markdown/raw cells.
+    if cell_type is .Code { cell.extra = extra_fields(cell.extra, ["attachments", "execution_count", "outputs"]) }
+    apply_new(mut n, .Splice { index, remove_count: 1u64, insert: [cell] })
+}
+
+/// Reject offsets that are out of range or inside a UTF-8 scalar.
+pub fn Notebook.split_cell_at(mut n: Notebook, index: u64, byte_offset: u64) -> bool {
+    if index >= n.cells.len() { return false }
+    let text = n.cells[index].source.text()
+    if byte_offset > text.len() { return false }
+    if byte_offset < text.len() && (text.byte(byte_offset) & 0xC0u8) == 0x80u8 { return false }
+    let left = n.cells[index].clone()
+    let right = Cell {
+        cell_type: left.cell_type.clone(),
+        source: with_text(left.source, text[byte_offset..text.len()].clone()),
+        id: new_id(n, .None),
+    }
+    left.source = with_text(left.source, text[0u64..byte_offset].clone())
+    apply_new(mut n, .Splice { index, remove_count: 1u64, insert: [left, right] })
+}
+
+/// Concatenate the sources verbatim and keep the leading cell's other fields.
+pub fn Notebook.join_with_next(mut n: Notebook, index: u64) -> bool {
+    if index >= n.cells.len() || index + 1u64 >= n.cells.len() { return false }
+    let cell = n.cells[index].clone()
+    let left = cell.source.text()
+    let right = n.cells[index + 1u64].source.text()
+    cell.source = with_text(cell.source, "${left}${right}")
+    apply_new(mut n, .Splice { index, remove_count: 2u64, insert: [cell] })
+}
+
+pub fn Notebook.set_source(mut n: Notebook, index: u64, source: str) -> bool {
+    if index >= n.cells.len() || n.cells[index].source.text() == source { return false }
+    apply_new(mut n, .Source { index, source: with_text(n.cells[index].source, source) })
+}
+
+pub fn Notebook.set_outputs(mut n: Notebook, index: u64, outputs: Vec<Output>) -> bool {
+    if index >= n.cells.len() || n.cells[index].cell_type != .Code || n.cells[index].outputs == outputs {
+        return false
+    }
+    let change = OutputEdit { index, outputs: outputs.clone(), execution_count: n.cells[index].execution_count.clone() }
+    apply_new(mut n, .Outputs([change]))
+}
+
+priv fn needs_clear(c: Cell) -> bool {
+    c.cell_type is .Code && (!c.outputs.is_empty() || c.execution_count is .Some)
+}
+
+pub fn Notebook.clear_outputs(mut n: Notebook, index: u64) -> bool {
+    if index >= n.cells.len() || !needs_clear(n.cells[index]) { return false }
+    apply_new(mut n, .Outputs([OutputEdit { index, outputs: [], execution_count: .None }]))
+}
+
+/// Clear every code cell's outputs and execution count as one undoable edit.
+pub fn Notebook.clear_all_outputs(mut n: Notebook) -> bool {
+    let changes: Vec<OutputEdit> = []
+    for index in 0u64..n.cells.len() {
+        if needs_clear(n.cells[index]) {
+            changes.push(OutputEdit { index, outputs: [], execution_count: .None })
+        }
+    }
+    if changes.is_empty() { return false }
+    apply_new(mut n, .Outputs(changes))
+}
+
+/// Select the best supported representation from a Jupyter MIME bundle.
+pub fn pick_mime(data: std.json.Value) -> Option<str> {
+    let priority: [str] = ["image/png", "text/html", "text/markdown", "text/plain"]
+    for mime in priority {
+        let found: Option<std.json.Value> = try { .Some(data.get(mime)?) } catch { _ => .None }
+        if found is .Some { return .Some(mime.clone()) }
+    }
+    .None
+}
+
+pub fn Output.preferred_mime(output: Output) -> Option<str> {
+    match output {
+        .DisplayData(raw) | .ExecuteResult(raw) => pick_mime(raw.get("data") ?? std.json.Value.Null),
+        _ => .None,
+    }
+}
+
+/// Decode a UTF-8 encoded C1 control. Its first byte is never a continuation.
+priv fn c1_at(text: str, i: u64) -> u8 {
+    if text.byte(i) == 0xC2u8 && i + 1u64 < text.len() {
+        let c = text.byte(i + 1u64)
+        if c >= 0x80u8 && c <= 0x9Fu8 { return c }
+    }
+    0u8
+}
+
+priv fn csi_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && text.byte(i) >= 0x30u8 && text.byte(i) <= 0x3Fu8 { i += 1u64 }
+    while i < text.len() && text.byte(i) >= 0x20u8 && text.byte(i) <= 0x2Fu8 { i += 1u64 }
+    if i < text.len() && text.byte(i) >= 0x40u8 && text.byte(i) <= 0x7Eu8 { i += 1u64 }
+    i
+}
+
+priv fn control_string_end(text: str, start: u64, osc: bool) -> u64 {
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if osc && c == 7u8 { return i + 1u64 }
+        if c1_at(text, i) == 0x9Cu8 { return i + 2u64 }
+        if c == 27u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 92u8 { return i + 2u64 }
+        if c == 10u8 || c == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn escape_end(text: str, start: u64) -> u64 {
+    if start >= text.len() { return start }
+    match text.byte(start) {
+        91u8 => csi_end(text, start + 1u64),
+        93u8 => control_string_end(text, start + 1u64, true),
+        80u8 | 88u8 | 94u8 | 95u8 => control_string_end(text, start + 1u64, false),
+        _ => {
+            let i = start
+            while i < text.len() && text.byte(i) >= 0x20u8 && text.byte(i) <= 0x2Fu8 { i += 1u64 }
+            if i < text.len() && text.byte(i) >= 0x30u8 && text.byte(i) <= 0x7Eu8 { i += 1u64 }
+            i
+        },
+    }
+}
+
+/// Strip ANSI control sequences for display. Slices only at ASCII or UTF-8 scalar boundaries.
+pub fn strip_ansi(text: str) -> str {
+    let out = std.text.Builder.new()
+    let i = 0u64
+    let start = 0u64
+    while i < text.len() {
+        let c1 = c1_at(text, i)
+        if text.byte(i) != 27u8 && c1 == 0u8 {
+            i += 1u64
+            continue
+        }
+        if i > start { out.push_str(text[start..i]) }
+        i = match c1 {
+            0u8 => escape_end(text, i + 1u64),
+            0x9Bu8 => csi_end(text, i + 2u64),
+            0x9Du8 => control_string_end(text, i + 2u64, true),
+            0x90u8 | 0x98u8 | 0x9Eu8 | 0x9Fu8 => control_string_end(text, i + 2u64, false),
+            _ => i + 2u64,
+        }
+        start = i
+    }
+    if start == 0u64 { return text.clone() }
+    if start < text.len() { out.push_str(text[start..text.len()]) }
+    out.finish()
+}
+
+pub fn Output.plain_stream(output: Output) -> Option<str> {
+    let .Some(text) = output.stream_text() else { return .None }
+    .Some(strip_ansi(text.text()))
+}
+
+pub fn Output.plain_traceback(output: Output) -> Option<Vec<str>> {
+    let .Some(lines) = output.traceback() else { return .None }
+    let plain: Vec<str> = Vec.with_capacity(lines.len())
+    for line in lines { plain.push(strip_ansi(line)) }
+    .Some(plain)
+}

@@ -1,0 +1,537 @@
+/// Native test suite for `aorta.vim`.
+namespace aorta.vim
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn run_seq(mut s: State, text: str, caret: u64, seq: str) -> Outcome {
+    s.feed(text, caret, caret, seq)
+}
+
+test "all exported types satisfy std.Storable" {
+    needs_storable<Mode>()
+    needs_storable<AccentRole>()
+    needs_storable<Operator>()
+    needs_storable<FindKind>()
+    needs_storable<TextObjScope>()
+    needs_storable<Pending>()
+    needs_storable<KeyKind>()
+    needs_storable<Key>()
+    needs_storable<Span>()
+    needs_storable<Register>()
+    needs_storable<Command>()
+    needs_storable<ModeBadge>()
+    needs_storable<Snapshot>()
+    needs_storable<Outcome>()
+    needs_storable<State>()
+}
+
+test "mode badge descriptor and pending keys reflect state and accent role" {
+    let s = State.new()
+    let b0 = s.badge()
+    assert b0.label == "NORMAL"
+    assert b0.pending == ""
+    assert b0.role == .Neutral
+    assert b0.role_key == "vim.normal"
+    assert b0.command_line == ""
+    assert s.badge_text() == "NORMAL"
+
+    // Accumulate count + operator: `2d`
+    let o1 = s.feed("hello world", 0u64, 0u64, "2d")
+    assert !o1.changed
+    let b1 = s.badge()
+    assert b1.label == "NORMAL"
+    assert b1.pending == "2d"
+    assert s.badge_text() == "NORMAL 2d"
+
+    // Operator count: `2d3`
+    let _ = s.press(o1.text, o1.anchor, o1.caret, Key.ch("3"))
+    assert s.badge().pending == "2d3"
+
+    // Esc clears pending state back to bare NORMAL
+    let _ = s.press(o1.text, o1.anchor, o1.caret, Key.esc())
+    assert s.badge().pending == ""
+
+    // Insert badge
+    let _ = s.press("hi", 0u64, 0u64, Key.ch("i"))
+    assert s.badge().label == "INSERT"
+    assert s.badge().role == .Success
+    assert s.badge().role_key == "vim.insert"
+
+    // Visual badge
+    let _ = s.press("hi", 0u64, 0u64, Key.esc())
+    let _ = s.press("hi", 0u64, 0u64, Key.ch("v"))
+    assert s.badge().label == "VISUAL"
+    assert s.badge().role == .Accent
+    assert s.badge().role_key == "vim.visual"
+
+    // VisualLine badge
+    let _ = s.press("hi", 0u64, 0u64, Key.ch("V"))
+    assert s.badge().label == "V-LINE"
+    assert s.badge().role == .Warning
+    assert s.badge().role_key == "vim.visual_line"
+
+    // Command badge
+    let _ = s.feed("hi", 0u64, 0u64, ":wq")
+    let bc = s.badge()
+    assert bc.label == "COMMAND"
+    assert bc.role == .Info
+    assert bc.role_key == "vim.command"
+    assert bc.command_line == ":wq"
+    assert s.badge_text() == "COMMAND :wq"
+}
+
+test "basic motions h j k l and count prefix accumulation" {
+    let text = "0123456\nshort\nabcdefg\nhij\nklm\nnop\nqrs"
+    let s = State.new()
+
+    // 4l moves to '4'
+    let o = run_seq(mut s, text, 0u64, "4l")
+    assert o.caret == 4u64
+    // 2h moves back to '2'
+    o = run_seq(mut s, text, o.caret, "2h")
+    assert o.caret == 2u64
+    // 5j moves down 5 lines (line 6: "nop"), preserving column 2 -> 'p'
+    o = run_seq(mut s, text, o.caret, "5j")
+    assert text[o.caret..(o.caret + 1u64)] == "p"
+    // 2k moves up 2 lines (line 4: "hij"), preserving column 2 -> 'j'
+    o = run_seq(mut s, text, o.caret, "2k")
+    assert text[o.caret..(o.caret + 1u64)] == "j"
+    // Horizontal movement resets desired column; vertical through shorter line restores it.
+    o = run_seq(mut s, text, 0u64, "5ljj")
+    assert text[o.caret..(o.caret + 1u64)] == "f"
+    // '$' sets sticky end-of-line across j/k
+    o = run_seq(mut s, text, 0u64, "$$j")
+    assert text[o.caret..(o.caret + 1u64)] == "t"
+    o = run_seq(mut s, text, o.caret, "j")
+    assert text[o.caret..(o.caret + 1u64)] == "g"
+}
+
+test "word motions w b e and line anchors 0 ^ $ gg G" {
+    let text = "  foo bar_baz, qux!\n    second\nthird"
+    let s = State.new()
+
+    // '^' jumps to 'foo'
+    let o = run_seq(mut s, text, 0u64, "^")
+    assert o.caret == 2u64
+    // '0' jumps back to column 0
+    o = run_seq(mut s, text, o.caret, "0")
+    assert o.caret == 0u64
+    // '$' jumps to '!'
+    o = run_seq(mut s, text, o.caret, "$")
+    assert text[o.caret..(o.caret + 1u64)] == "!"
+
+    // 'w' steps across keyword and punctuation runs
+    o = run_seq(mut s, text, 2u64, "w")
+    assert text[o.caret..(o.caret + 3u64)] == "bar"
+    o = run_seq(mut s, text, o.caret, "w")
+    assert text[o.caret..(o.caret + 1u64)] == ","
+    // '3w' from 'foo' lands on 'qux'
+    o = run_seq(mut s, text, 2u64, "3w")
+    assert text[o.caret..(o.caret + 3u64)] == "qux"
+
+    // 'e' lands on end of word
+    o = run_seq(mut s, text, 2u64, "e")
+    assert o.caret == 4u64
+    o = run_seq(mut s, text, o.caret, "e")
+    assert o.caret == 12u64
+
+    // 'b' moves back word by word
+    o = run_seq(mut s, text, 15u64, "b")
+    assert text[o.caret..(o.caret + 1u64)] == ","
+    o = run_seq(mut s, text, o.caret, "2b")
+    assert text[o.caret..(o.caret + 3u64)] == "foo"
+
+    // 'G' and 'gg' and '<count>G' / '<count>gg'
+    o = run_seq(mut s, text, 0u64, "G")
+    assert text[o.caret..(o.caret + 5u64)] == "third"
+    o = run_seq(mut s, text, o.caret, "gg")
+    assert text[o.caret..(o.caret + 3u64)] == "foo"
+    o = run_seq(mut s, text, o.caret, "2G")
+    assert text[o.caret..(o.caret + 6u64)] == "second"
+    o = run_seq(mut s, text, o.caret, "3gg")
+    assert text[o.caret..(o.caret + 5u64)] == "third"
+}
+
+test "character find motions f F t T with counts" {
+    let text = "abxcxdxex"
+    let s = State.new()
+
+    let o = run_seq(mut s, text, 0u64, "fx")
+    assert o.caret == 2u64
+    o = run_seq(mut s, text, 0u64, "2fx")
+    assert o.caret == 4u64
+    o = run_seq(mut s, text, 0u64, "tx")
+    assert o.caret == 1u64
+    o = run_seq(mut s, text, 8u64, "Fx")
+    assert o.caret == 6u64
+    o = run_seq(mut s, text, 8u64, "2Fx")
+    assert o.caret == 4u64
+    o = run_seq(mut s, text, 8u64, "Tx")
+    assert o.caret == 7u64
+    // Missing char leaves caret unchanged.
+    o = run_seq(mut s, text, 0u64, "fz")
+    assert o.caret == 0u64
+}
+
+test "matching bracket % motion handles nesting and multiline" {
+    let text = "fn f(a, (b, c)) { [1, 2] }"
+    let s = State.new()
+
+    // Forward from outer '('
+    let o = run_seq(mut s, text, 4u64, "%")
+    assert o.caret == 14u64
+    // Backward from outer ')'
+    o = run_seq(mut s, text, o.caret, "%")
+    assert o.caret == 4u64
+    // Seek forward on the line from index 0 to first '(' then jump to its match
+    o = run_seq(mut s, text, 0u64, "%")
+    assert o.caret == 14u64
+    // Delete inside/including matched braces via d%
+    o = run_seq(mut s, text, 16u64, "d%")
+    assert o.text == "fn f(a, (b, c)) "
+    assert o.changed
+}
+
+test "normal insert entries i a I A o O and Esc stepping back" {
+    let s = State.new()
+    let o = s.feed("  hi", 2u64, 2u64, "iX")
+    o = s.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "  Xhi"
+    assert o.caret == 2u64
+    assert s.mode == .Normal
+
+    let s2 = State.new()
+    o = s2.feed("hi", 0u64, 0u64, "a!")
+    o = s2.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "h!i"
+    assert o.caret == 1u64
+
+    let s3 = State.new()
+    o = s3.feed("  hi", 3u64, 3u64, "I>")
+    o = s3.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "  >hi"
+
+    let s4 = State.new()
+    o = s4.feed("  hi", 2u64, 2u64, "A!")
+    o = s4.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "  hi!"
+
+    let s5 = State.new()
+    o = s5.feed("one\ntwo", 0u64, 0u64, "omid")
+    o = s5.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "one\nmid\ntwo"
+
+    let s6 = State.new()
+    o = s6.feed("one\ntwo", 0u64, 0u64, "Otop")
+    o = s6.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "top\none\ntwo"
+}
+
+test "x dd yy cc p P with counts and linewise/charwise registers" {
+    let s = State.new()
+    // 4x deletes 4 chars
+    let o = s.feed("abcdef", 1u64, 1u64, "4x")
+    assert o.text == "af"
+    assert s.reg.text == "bcde"
+    assert !s.reg.linewise
+    // P pastes before 'f'
+    o = s.feed(o.text, o.anchor, o.caret, "P")
+    assert o.text == "abcdef"
+
+    // 2dd deletes 2 lines and p pastes below
+    let s2 = State.new()
+    o = s2.feed("one\ntwo\nthree\nfour", 0u64, 0u64, "2dd")
+    assert o.text == "three\nfour"
+    assert s2.reg.linewise
+    assert s2.reg.text == "one\ntwo\n"
+    o = s2.feed(o.text, o.anchor, o.caret, "p")
+    assert o.text == "three\none\ntwo\nfour"
+
+    // yy + P pastes above
+    let s3 = State.new()
+    o = s3.feed("alpha\nbeta", 0u64, 0u64, "yyjP")
+    assert o.text == "alpha\nalpha\nbeta"
+
+    // cc replaces current line and enters Insert mode
+    let s4 = State.new()
+    o = s4.feed("old\nkeep", 0u64, 0u64, "ccnew")
+    o = s4.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "new\nkeep"
+    assert s4.mode == .Normal
+
+    // Delete last line without trailing newline drops preceding newline
+    let s5 = State.new()
+    o = s5.feed("one\ntwo", 4u64, 4u64, "dd")
+    assert o.text == "one"
+    assert s5.reg.text == "two\n"
+}
+
+test "operators d c y > < with motions" {
+    // dw and 2dw
+    let s = State.new()
+    let o = s.feed("one two three", 0u64, 0u64, "dw")
+    assert o.text == "two three"
+    assert s.reg.text == "one "
+
+    let s2 = State.new()
+    o = s2.feed("one two three", 0u64, 0u64, "2dw")
+    assert o.text == "three"
+
+    // cw preserves trailing whitespace (matches Vim)
+    let s3 = State.new()
+    o = s3.feed("one two", 0u64, 0u64, "cwONE")
+    o = s3.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "ONE two"
+
+    // d$ deletes to end of line
+    let s4 = State.new()
+    o = s4.feed("hello world", 5u64, 5u64, "d$")
+    assert o.text == "hello"
+
+    // yw + $p
+    let s5 = State.new()
+    o = s5.feed("hi there", 0u64, 0u64, "yw$$p")
+    assert o.text == "hi therehi "
+
+    // df, deletes through comma inclusive
+    let s6 = State.new()
+    o = s6.feed("a,b,c", 0u64, 0u64, "df,")
+    assert o.text == "b,c"
+
+    // >> and << and 2>>
+    let s7 = State.new()
+    o = s7.feed("a\nb\nc", 0u64, 0u64, "2>>")
+    assert o.text == "    a\n    b\nc"
+    o = s7.feed(o.text, o.anchor, o.caret, "2<<")
+    assert o.text == "a\nb\nc"
+
+    // >j indents two lines
+    let s8 = State.new()
+    o = s8.feed("x\ny\nz", 0u64, 0u64, ">j")
+    assert o.text == "    x\n    y\nz"
+}
+
+test "text objects iw aw i( a( i{ a{ i\" a\"" {
+    // iw / aw
+    let s = State.new()
+    let o = s.feed("foo  bar baz", 6u64, 6u64, "diw")
+    assert o.text == "foo   baz"
+    assert s.reg.text == "bar"
+
+    let s2 = State.new()
+    o = s2.feed("foo bar baz", 4u64, 4u64, "daw")
+    assert o.text == "foo baz"
+    assert s2.reg.text == "bar "
+
+    // i( / a(
+    let s3 = State.new()
+    o = s3.feed("call(a, (b))", 5u64, 5u64, "ci(x")
+    o = s3.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "call(x)"
+
+    let s4 = State.new()
+    o = s4.feed("call(a, b)", 6u64, 6u64, "da(")
+    assert o.text == "call"
+
+    // i{ / a{ across lines
+    let s5 = State.new()
+    o = s5.feed("{\n  body\n}", 4u64, 4u64, "di{")
+    assert o.text == "{}"
+
+    let s6 = State.new()
+    o = s6.feed("x { a } y", 4u64, 4u64, "da{")
+    assert o.text == "x  y"
+
+    // i" / a" skipping escaped quotes
+    let s7 = State.new()
+    o = s7.feed("let s = \"a\\\"b\"", 10u64, 10u64, "ci\"ok")
+    o = s7.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "let s = \"ok\""
+
+    let s8 = State.new()
+    o = s8.feed("x=\"hi\" y", 4u64, 4u64, "da\"")
+    assert o.text == "x= y"
+}
+
+test "undo u and redo Ctrl+R including insert sessions" {
+    let s = State.new()
+    let o = s.feed("hello", 0u64, 0u64, "x")
+    assert o.text == "ello"
+    o = s.feed(o.text, o.anchor, o.caret, "x")
+    assert o.text == "llo"
+
+    // Undo twice
+    o = s.feed(o.text, o.anchor, o.caret, "u")
+    assert o.text == "ello"
+    o = s.feed(o.text, o.anchor, o.caret, "u")
+    assert o.text == "hello"
+
+    // Redo with Ctrl+R
+    o = s.press(o.text, o.anchor, o.caret, Key.ctrl_ch("r"))
+    assert o.text == "ello"
+    o = s.press(o.text, o.anchor, o.caret, Key.ctrl_ch("r"))
+    assert o.text == "llo"
+
+    // Entire insert burst undoes in one step
+    let s2 = State.new()
+    let i0 = s2.feed("base", 4u64, 4u64, "a!")
+    i0 = s2.feed(i0.text, i0.anchor, i0.caret, "ok")
+    i0 = s2.press(i0.text, i0.anchor, i0.caret, Key.esc())
+    assert i0.text == "base!ok"
+    i0 = s2.feed(i0.text, i0.anchor, i0.caret, "u")
+    assert i0.text == "base"
+
+    // Counted undo/redo
+    let s3 = State.new()
+    let c0 = s3.feed("abcdef", 0u64, 0u64, "xxx")
+    assert c0.text == "def"
+    c0 = s3.feed(c0.text, c0.anchor, c0.caret, "2u")
+    assert c0.text == "bcdef"
+}
+
+test "visual and visual-line modes with delete yank change indent" {
+    let s = State.new()
+    // Select "ell" with vll and delete
+    let o = s.feed("hello", 1u64, 1u64, "vll")
+    assert s.mode == .Visual
+    let sp = s.selection_span(o.text, o.anchor, o.caret)
+    assert o.text[sp.start..sp.end] == "ell"
+    o = s.press(o.text, o.anchor, o.caret, Key.ch("d"))
+    assert o.text == "ho"
+    assert s.mode == .Normal
+
+    // Visual text object viw + y + p
+    let s2 = State.new()
+    o = s2.feed("one two", 5u64, 5u64, "viwy")
+    assert s2.reg.text == "two"
+    assert s2.mode == .Normal
+
+    // Visual-line Vj + d deletes two lines
+    let s3 = State.new()
+    o = s3.feed("l1\nl2\nl3", 0u64, 0u64, "Vjd")
+    assert o.text == "l3"
+    assert s3.reg.linewise
+    assert s3.mode == .Normal
+
+    // Visual-line Vj + > indents two lines
+    let s4 = State.new()
+    o = s4.feed("l1\nl2\nl3", 0u64, 0u64, "Vj>")
+    assert o.text == "    l1\n    l2\nl3"
+}
+
+test "command mode ex-commands :w :q :wq :q! :<line> and Esc cancel" {
+    let text = "line1\nline2\nline3\nline4"
+    let s = State.new()
+
+    let o = s.feed(text, 0u64, 0u64, ":w")
+    o = s.press(o.text, o.anchor, o.caret, Key.enter())
+    assert o.command == .Write
+    assert s.mode == .Normal
+
+    o = s.feed(text, 0u64, 0u64, ":q")
+    o = s.press(o.text, o.anchor, o.caret, Key.enter())
+    assert o.command == .Quit
+
+    o = s.feed(text, 0u64, 0u64, ":wq")
+    o = s.press(o.text, o.anchor, o.caret, Key.enter())
+    assert o.command == .WriteQuit
+
+    o = s.feed(text, 0u64, 0u64, ":q!")
+    o = s.press(o.text, o.anchor, o.caret, Key.enter())
+    assert o.command == .ForceQuit
+
+    // Jump to line 3
+    o = s.feed(text, 0u64, 0u64, ":3")
+    o = s.press(o.text, o.anchor, o.caret, Key.enter())
+    assert o.command == .GotoLine(3u64)
+    assert text[o.caret..(o.caret + 5u64)] == "line3"
+
+    // Out-of-range line clamps to last line
+    o = s.feed(text, 0u64, 0u64, ":999")
+    o = s.press(o.text, o.anchor, o.caret, Key.enter())
+    assert text[o.caret..(o.caret + 5u64)] == "line4"
+
+    // Unknown command reports .Unknown
+    o = s.feed(text, 0u64, 0u64, ":bogus")
+    o = s.press(o.text, o.anchor, o.caret, Key.enter())
+    assert o.command == .Unknown
+
+    // Esc cancels without emitting command
+    o = s.feed(text, 0u64, 0u64, ":wq")
+    o = s.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.command == .None
+    assert s.mode == .Normal
+    assert s.cmd_buf == ""
+
+    // Backspace deletes last char and exits when empty
+    o = s.feed(text, 0u64, 0u64, ":w")
+    o = s.press(o.text, o.anchor, o.caret, Key.backspace())
+    assert s.mode == .Command
+    assert s.cmd_buf == ""
+    o = s.press(o.text, o.anchor, o.caret, Key.backspace())
+    assert s.mode == .Normal
+}
+
+test "UTF-8 and extended grapheme safety across motions, edits, find, and command mode" {
+    let text = "αβγ 😀 e\u{0301}x"
+    let s = State.new()
+
+    // Stepping right with `l` moves by whole grapheme clusters and never splits bytes.
+    let o = run_seq(mut s, text, 0u64, "l")
+    assert text.is_char_boundary(o.caret)
+    assert o.caret == 2u64
+    o = run_seq(mut s, text, o.caret, "3l")
+    assert text.is_char_boundary(o.caret)
+    assert text[o.caret..(o.caret + 4u64)] == "😀"
+
+    // Deleting the emoji with `x` removes all 4 bytes as one unit.
+    o = s.feed(text, o.anchor, o.caret, "x")
+    assert o.text == "αβγ  e\u{0301}x"
+    assert s.reg.text == "😀"
+
+    // Finding a multibyte character with `f` works accurately.
+    o = run_seq(mut s, text, 0u64, "f😀")
+    assert text[o.caret..(o.caret + 4u64)] == "😀"
+
+    // Deleting combining sequence `e\u{0301}` as a single grapheme cluster.
+    let comb = "ae\u{0301}z"
+    let s2 = State.new()
+    o = s2.feed(comb, 0u64, 0u64, "lx")
+    assert o.text == "az"
+    assert s2.reg.text == "e\u{0301}"
+
+    // Non-boundary input offset snaps safely left.
+    let s3 = State.new()
+    o = s3.press("a😀b", 3u64, 3u64, Key.ch("x"))
+    assert o.text == "ab"
+    assert s3.reg.text == "😀"
+}
+
+test "compound operator counts, counted paste, and CRLF preservation" {
+    // 2d3w deletes 6 words
+    let s = State.new()
+    let o = s.feed("a b c d e f g", 0u64, 0u64, "2d3w")
+    assert o.text == "g"
+    assert s.reg.text == "a b c d e f "
+
+    // 3p repeats charwise paste 3 times
+    let s2 = State.new()
+    o = s2.feed("xy", 0u64, 0u64, "x3p")
+    assert o.text == "yxxx"
+
+    // CRLF preserved on `o` and `dd`
+    let s3 = State.new()
+    o = s3.feed("one\r\ntwo\r\nthree", 0u64, 0u64, "omid")
+    o = s3.press(o.text, o.anchor, o.caret, Key.esc())
+    assert o.text == "one\r\nmid\r\ntwo\r\nthree"
+    o = s3.feed(o.text, o.anchor, o.caret, "dd")
+    assert o.text == "one\r\ntwo\r\nthree"
+    assert s3.reg.linewise
+    assert s3.reg.text == "mid\r\n"
+
+    // Delete last CRLF line without trailing newline drops preceding CRLF
+    let s4 = State.new()
+    o = s4.feed("one\r\ntwo", 5u64, 5u64, "dd")
+    assert o.text == "one"
+    assert s4.reg.text == "two\r\n"
+}

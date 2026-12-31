@@ -69,25 +69,32 @@ pub fn alpha_from_point(x: f32, y: f32) -> f32 {
     rounded.to_f32() / 1000.0
 }
 
-/// Hue bar handle in the same capsule geometry as the alpha handle.
+/// Hue bar capsule centered on the corresponding color in the gradient.
 pub fn hue_handle(h: f32) -> Rect {
     let hue = if !(h >= 0.0) { 0.0 } else if h > 360.0 { 360.0 } else { h }
-    let pos = hue / 360.0
-    Rect { x: HUE_X - HANDLE_INSET, y: SAT_Y + pos * (SAT_H - HANDLE_H), w: HANDLE_W, h: HANDLE_H }
+    let pos = 1.0 - hue / 360.0
+    Rect { x: HUE_X - HANDLE_INSET, y: SAT_Y + pos * SAT_H - HANDLE_H * 0.5, w: HANDLE_W, h: HANDLE_H }
 }
 
-/// Hue at a picker-local y coordinate; the bottom edge wraps to 0 like the drag handler.
+/// Hue at a picker-local y coordinate, from 360° at the top to 0° at the bottom.
 pub fn hue_from_point(x: f32, y: f32) -> f32 {
     let _ = x
-    let t = clamp01_pop((y - SAT_Y) / (SAT_H - HANDLE_H))
-    let hue = t * 360.0
-    if hue >= 360.0 { 0.0 } else { hue }
+    (1.0 - clamp01_pop((y - SAT_Y) / SAT_H)) * 360.0
 }
 
 /// Pure hue color painted at a picker-local y on the vertical hue bar.
 pub fn hue_at_y(y: f32) -> u32 {
-    let t = clamp01_pop((y - SAT_Y) / SAT_H)
-    hsva((1.0 - t) * 360.0, 1.0, 1.0, 1.0).rgb
+    hsva(hue_from_point(HUE_X, y), 1.0, 1.0, 1.0).rgb
+}
+
+test "hue capsule center roundtrips through input and gradient" {
+    let handle = hue_handle(60.0)
+    let y = handle.y + handle.h * 0.5
+    assert (y - (SAT_Y + SAT_H * 5.0 / 6.0)).abs() < 0.001
+    assert (hue_from_point(HUE_X, y) - 60.0).abs() < 0.001
+    assert hue_at_y(y) == 0xffff00u32
+    assert hue_from_point(HUE_X, SAT_Y) == 360.0
+    assert hue_from_point(HUE_X, SAT_Y + SAT_H) == 0.0
 }
 
 /// Header current-color swatch and original-color swatch rects.

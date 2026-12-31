@@ -1,0 +1,7 @@
+/// `aorta.vim`: native Vim modal editing engine with Normal, Insert, Visual, VisualLine, and
+/// Command modes, count prefixes, operators, motions, text objects, registers, undo/redo, and
+/// ex-commands. Pure owned state (`std.Storable`); the app feeds keys and applies results.
+Package {
+    name: "aorta.vim"
+    deps: [Dep { name: "aorta.graphemes" }]
+}

@@ -116,7 +116,10 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 #define UI_FACE_TABULAR_MONO 6u
 #define UI_FACE_USER         16u
 #define UI_FACE_SLOTS   256u
-// TextRun.align: bits 0..1 horizontal align (0..2), bit 2 trim cap, bit 3 banded (clip lane 1
+#ifndef UI_RUN_NO_ELLIPSIS
+#define UI_RUN_NO_ELLIPSIS 0x03u  // left-aligned, and never cut with an ellipsis
+#endif
+// TextRun.align: bits 0..1 horizontal align (0..2; 3 = UI_RUN_NO_ELLIPSIS), bit 2 trim cap, bit 3 banded (clip lane 1
 // holds draw band), bits 4..5 backdrop polarity, bit 6 clip-indexed, bit 7 overlay.
 #ifndef UI_RUN_ON_LIGHT
 #define UI_RUN_ON_LIGHT 0x10u

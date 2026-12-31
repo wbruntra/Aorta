@@ -8,19 +8,22 @@
 
   const EDITORS = [
     { id: 'aorta', name: 'Aorta', color: '#ff4538' },
-    { id: 'vscode', name: 'VS Code', color: '#8e877c' },
     { id: 'rscode', name: 'RS Code', color: '#f3eee3' },
+    { id: 'vscodium', name: 'VSCodium', color: '#6b655d' },
+    { id: 'vscode', name: 'VS Code', color: '#8e877c' },
   ];
 
   const EDITOR_META = {
-    macos: { aorta: '0.1.0', vscode: '1.151.1', rscode: '1.151.0.5' },
-    windows: { aorta: '0.0.23.0', vscode: '1.151.1', rscode: '1.151.0.5' },
+    macos: { aorta: '0.1.7', rscode: '1.151.0.5', vscodium: '1.143.17232', vscode: '1.151.1' },
+    windows: { aorta: '0.1.2', rscode: '1.151.0.5', vscodium: '', vscode: '1.151.1' },
   };
 
-  // values are medians in the order { aorta, vscode, rscode }.
+  // values are medians in the order [aorta, rscode, vscodium, vscode] (null = not measured on platform).
   const m = (kind, label, definition, values, unit, decimals, note) => ({
     kind, label, definition, values, unit, decimals, note: note || '',
   });
+  const mw = (kind, label, definition, [aorta, vscode, rscode], unit, decimals, note) =>
+    m(kind, label, definition, [aorta, rscode, null, vscode], unit, decimals, note);
 
   const WINDOWS_GROUPS = [
     {
@@ -28,15 +31,15 @@
       label: 'Workspace · generated 901-file git repository',
       method: 'Bounded run: 3 measured runs per editor, 30–45 s idle window, warm primed profile, CPU-quiet ready rule. Timing carries background-load noise; memory is less sensitive.',
       metrics: [
-        m('window', 'Window visible', 'Stopwatch start to the first visible, captioned, resizable top-level window.', [307.35, 170.64, 369.86], 'ms', 2),
-        m('ready', 'Ready, CPU quiet', 'First 2 s stretch where the process tree uses under 10% of one core.', [807.35, 4170.64, 2371.86], 'ms', 2),
-        m('cpu', 'CPU until ready', 'Summed kernel + user CPU time of the live process tree at the first quiet sample.', [0.359, 6.297, 1.516], 's CPU', 3),
-        m('idle', 'Idle CPU, 30–45 s', 'Tree CPU delta across the 15 s idle window, as a share of one core.', [0.104, 4.163, 0.104], '% of one core', 3),
-        m('peak_ws', 'Peak working set', 'Largest 250 ms-sampled sum of working set over every process in the tree.', [127.25, 1559.41, 328.78], 'MiB', 2),
-        m('peak_priv', 'Peak private bytes', 'Largest 250 ms-sampled sum of committed private memory over the process tree.', [159.88, 1313.42, 533.22], 'MiB', 2),
-        m('end_ws', 'End working set', 'Tree working set at 45 s, the end of the idle window.', [116.30, 1179.06, 276.98], 'MiB', 2),
-        m('end_priv', 'End private bytes', 'Tree private bytes at 45 s, the end of the idle window.', [157.38, 895.04, 463.64], 'MiB', 2),
-        m('quit', 'Quit (WM_CLOSE)', 'Close message to every tracked process of the tree having exited.', [173.33, 163.27, 101.38], 'ms', 2),
+        mw('window', 'Window visible', 'Stopwatch start to the first visible, captioned, resizable top-level window.', [307.35, 170.64, 369.86], 'ms', 2),
+        mw('ready', 'Ready, CPU quiet', 'First 2 s stretch where the process tree uses under 10% of one core.', [807.35, 4170.64, 2371.86], 'ms', 2),
+        mw('cpu', 'CPU until ready', 'Summed kernel + user CPU time of the live process tree at the first quiet sample.', [0.359, 6.297, 1.516], 's CPU', 3),
+        mw('idle', 'Idle CPU, 30–45 s', 'Tree CPU delta across the 15 s idle window, as a share of one core.', [0.104, 4.163, 0.104], '% of one core', 3),
+        mw('peak_ws', 'Peak working set', 'Largest 250 ms-sampled sum of working set over every process in the tree.', [127.25, 1559.41, 328.78], 'MiB', 2),
+        mw('peak_priv', 'Peak private bytes', 'Largest 250 ms-sampled sum of committed private memory over the process tree.', [159.88, 1313.42, 533.22], 'MiB', 2),
+        mw('end_ws', 'End working set', 'Tree working set at 45 s, the end of the idle window.', [116.30, 1179.06, 276.98], 'MiB', 2),
+        mw('end_priv', 'End private bytes', 'Tree private bytes at 45 s, the end of the idle window.', [157.38, 895.04, 463.64], 'MiB', 2),
+        mw('quit', 'Quit (WM_CLOSE)', 'Close message to every tracked process of the tree having exited.', [173.33, 163.27, 101.38], 'ms', 2),
       ],
     },
     {
@@ -44,12 +47,12 @@
       label: 'Empty launch, cold · fresh profile each run',
       method: 'Bounded run: 3 measured runs, brand-new isolated profile every launch, 8 s settle. “Cold” means a fresh profile — the OS file cache was not purged.',
       metrics: [
-        m('window', 'Window visible', 'Stopwatch start to the first visible, captioned window at least 400 × 250 px.', [327.53, 274.08, 379.94], 'ms', 2),
-        m('ready', 'Ready, CPU quiet', 'First 2 s stretch of quiet CPU after the window appears.', [327.53, 4703.69, 1879.94], 'ms', 2),
-        m('cpu', 'CPU until ready', 'Summed kernel + user CPU time of the live process tree at first quiet sample.', [0.234, 7.156, 1.297], 's CPU', 3),
-        m('peak_ws', 'Peak working set', 'Largest 250 ms-sampled tree working set from launch through the settle window.', [113.01, 1635.90, 296.52], 'MiB', 2),
-        m('settled_ws', 'Settled working set', 'Tree working set at ready + 8 s settle.', [113.01, 1578.45, 279.89], 'MiB', 2),
-        m('quit', 'Quit (WM_CLOSE)', 'Close message to the whole tracked process tree having exited.', [171.92, 198.00, 120.71], 'ms', 2, 'VS Code: median of 2 clean exits. A third run timed out and was force-killed.'),
+        mw('window', 'Window visible', 'Stopwatch start to the first visible, captioned window at least 400 × 250 px.', [327.53, 274.08, 379.94], 'ms', 2),
+        mw('ready', 'Ready, CPU quiet', 'First 2 s stretch of quiet CPU after the window appears.', [327.53, 4703.69, 1879.94], 'ms', 2),
+        mw('cpu', 'CPU until ready', 'Summed kernel + user CPU time of the live process tree at first quiet sample.', [0.234, 7.156, 1.297], 's CPU', 3),
+        mw('peak_ws', 'Peak working set', 'Largest 250 ms-sampled tree working set from launch through the settle window.', [113.01, 1635.90, 296.52], 'MiB', 2),
+        mw('settled_ws', 'Settled working set', 'Tree working set at ready + 8 s settle.', [113.01, 1578.45, 279.89], 'MiB', 2),
+        mw('quit', 'Quit (WM_CLOSE)', 'Close message to the whole tracked process tree having exited.', [171.92, 198.00, 120.71], 'ms', 2, 'VS Code: median of 2 clean exits. A third run timed out and was force-killed.'),
       ],
     },
     {
@@ -57,12 +60,12 @@
       label: 'Empty launch, warm · copied primed profile',
       method: 'Bounded run: 3 measured runs, profile primed by two untimed warm launches, 8 s settle, 2 s warm-up hold.',
       metrics: [
-        m('window', 'Window visible', 'Stopwatch start to the first visible, captioned window at least 400 × 250 px.', [313.31, 183.41, 374.55], 'ms', 2),
-        m('ready', 'Ready, CPU quiet', 'First 2 s stretch of quiet CPU after the window appears.', [313.31, 4183.41, 1865.41], 'ms', 2),
-        m('cpu', 'CPU until ready', 'Summed kernel + user CPU time of the live process tree at first quiet sample.', [0.234, 7.156, 0.906], 's CPU', 3),
-        m('peak_ws', 'Peak working set', 'Largest 250 ms-sampled tree working set from launch through the settle window.', [110.85, 1546.64, 268.36], 'MiB', 2),
-        m('settled_ws', 'Settled working set', 'Tree working set at ready + 8 s settle.', [110.85, 1359.32, 259.00], 'MiB', 2),
-        m('quit', 'Quit (WM_CLOSE)', 'Close message to the whole tracked process tree having exited.', [182.97, 154.03, 143.69], 'ms', 2),
+        mw('window', 'Window visible', 'Stopwatch start to the first visible, captioned window at least 400 × 250 px.', [313.31, 183.41, 374.55], 'ms', 2),
+        mw('ready', 'Ready, CPU quiet', 'First 2 s stretch of quiet CPU after the window appears.', [313.31, 4183.41, 1865.41], 'ms', 2),
+        mw('cpu', 'CPU until ready', 'Summed kernel + user CPU time of the live process tree at first quiet sample.', [0.234, 7.156, 0.906], 's CPU', 3),
+        mw('peak_ws', 'Peak working set', 'Largest 250 ms-sampled tree working set from launch through the settle window.', [110.85, 1546.64, 268.36], 'MiB', 2),
+        mw('settled_ws', 'Settled working set', 'Tree working set at ready + 8 s settle.', [110.85, 1359.32, 259.00], 'MiB', 2),
+        mw('quit', 'Quit (WM_CLOSE)', 'Close message to the whole tracked process tree having exited.', [182.97, 154.03, 143.69], 'ms', 2),
       ],
     },
     {
@@ -70,10 +73,10 @@
       label: 'Open 5 MiB text file · warm profile',
       method: 'Bounded run: 3 measured runs, primed profile, 2 s settle. “File ready” is the first moment the window is responsive and its title names the file.',
       metrics: [
-        m('file_ready', 'File ready: named + responsive', 'Window answers WM_NULL and its title contains the opened file name.', [358.79, 747.92, 456.50], 'ms', 2),
-        m('ready', 'Ready, CPU quiet', 'First 2 s stretch of quiet CPU after launch with the file open.', [2297.63, 4177.62, 1969.59], 'ms', 2),
-        m('end_ws', 'Working set at end', 'Tree working set at ready + 2 s settle.', [128.26, 1505.41, 309.57], 'MiB', 2),
-        m('end_priv', 'Private bytes at end', 'Tree private bytes at ready + 2 s settle.', [171.36, 1254.93, 547.79], 'MiB', 2),
+        mw('file_ready', 'File ready: named + responsive', 'Window answers WM_NULL and its title contains the opened file name.', [358.79, 747.92, 456.50], 'ms', 2),
+        mw('ready', 'Ready, CPU quiet', 'First 2 s stretch of quiet CPU after launch with the file open.', [2297.63, 4177.62, 1969.59], 'ms', 2),
+        mw('end_ws', 'Working set at end', 'Tree working set at ready + 2 s settle.', [128.26, 1505.41, 309.57], 'MiB', 2),
+        mw('end_priv', 'Private bytes at end', 'Tree private bytes at ready + 2 s settle.', [171.36, 1254.93, 547.79], 'MiB', 2),
       ],
     },
     {
@@ -81,10 +84,10 @@
       label: 'Open 20 MiB text file · warm profile',
       method: 'Bounded run: 3 measured runs, primed profile, 2 s settle. The 20 MiB fixture is 20,971,603 bytes (~190k lines).',
       metrics: [
-        m('file_ready', 'File ready: named + responsive', 'Window answers WM_NULL and its title contains the opened file name.', [411.74, 772.72, 569.27], 'ms', 2),
-        m('ready', 'Ready, CPU quiet', 'First 2 s stretch of quiet CPU after launch with the file open.', [9305.39, 4191.99, 2494.21], 'ms', 2),
-        m('end_ws', 'Working set at end', 'Tree working set at ready + 2 s settle.', [163.08, 1620.89, 377.50], 'MiB', 2),
-        m('end_priv', 'Private bytes at end', 'Tree private bytes at ready + 2 s settle.', [211.95, 1389.89, 560.08], 'MiB', 2),
+        mw('file_ready', 'File ready: named + responsive', 'Window answers WM_NULL and its title contains the opened file name.', [411.74, 772.72, 569.27], 'ms', 2),
+        mw('ready', 'Ready, CPU quiet', 'First 2 s stretch of quiet CPU after launch with the file open.', [9305.39, 4191.99, 2494.21], 'ms', 2),
+        mw('end_ws', 'Working set at end', 'Tree working set at ready + 2 s settle.', [163.08, 1620.89, 377.50], 'MiB', 2),
+        mw('end_priv', 'Private bytes at end', 'Tree private bytes at ready + 2 s settle.', [211.95, 1389.89, 560.08], 'MiB', 2),
       ],
     },
   ];
@@ -92,20 +95,21 @@
   const MACOS_GROUP = {
     id: 'workspace',
     label: 'Workspace · real VS Code checkout',
-    method: 'Measured with RSCode’s own bench on a 10-core Apple M5 MacBook Pro, macOS 27.4: one warm-up plus five measured runs in rotation, warm file cache, 60–90 s idle window, 513 MB microsoft/vscode 1.151.0 checkout.',
+    method: 'Measured with RSCode’s own bench on a 10-core Apple M5 MacBook Pro, macOS 27.4: one warm-up plus five measured runs in rotation, warm file cache, 60–90 s idle window, 513 MB microsoft/vscode 1.151.0 checkout (v0.1.7 Dec 31 run; VS Code 1.151.1 reference from same M5 machine).',
     metrics: [
-      m('window', 'Window visible', 'Launch to the first on-screen layer-0 window wider than 400 pt.', [0.18, 0.26, 0.34], 's', 2),
-      m('ready', 'Ready, CPU quiet', 'Four consecutive quiet 0.5 s samples: tree CPU grows by under 0.05 s each.', [1.87, 11.29, 0.89], 's', 2),
-      m('cpu', 'CPU until ready', 'Summed tree CPU time at the start of the first quiet sample.', [0.44, 5.79, 0.92], 's CPU', 2),
-      m('idle', 'Idle CPU, 60–90 s', 'Tree CPU delta across the 30 s idle window, as a share of one core.', [0.2, 0.4, 0.1], '% of one core', 1),
-      m('quit', 'Quit', 'Quit Apple event until every process in the tree is gone.', [0.12, 1.18, 0.12], 's', 2),
-      m('peak_ws', 'Peak memory, footprint', 'Largest sampled tree phys_footprint from launch through the end of idle.', [165, 1253, 247], 'MiB', 0),
-      m('peak_rss', 'Peak memory, RSS', 'Largest sampled tree resident set size from launch through the end of idle.', [110, 1900, 355], 'MiB', 0),
-      m('sum_peak_ws', 'Sum of per-process peak footprint', 'Kernel lifetime phys_footprint peak summed over every process ever in the tree.', [166, 1574, 336], 'MiB', 0),
-      m('sum_peak_rss', 'Sum of per-process peak RSS', 'Kernel lifetime RSS peak summed over every process ever in the tree.', [110, 2259, 538], 'MiB', 0),
-      m('end_ws', 'Memory at 90 s, footprint', 'Tree phys_footprint at the end of the 60–90 s idle window.', [82, 700, 180], 'MiB', 0),
-      m('end_rss', 'Memory at 90 s, RSS', 'Tree resident set size at the end of the 60–90 s idle window.', [110, 1584, 306], 'MiB', 0),
-      m('exthost', 'Extension host footprint', 'phys_footprint of the extension host process; Aorta runs none.', [0, 104, 77], 'MiB', 0, 'Aorta has no extension-host process, so its footprint is 0 MiB.'),
+      m('bundle', 'App bundle size', 'Installed macOS arm64 .app bundle size on disk.', [15, 388, 583, 940], 'MiB', 0),
+      m('window', 'Window visible', 'Launch to the first on-screen layer-0 window wider than 400 pt.', [0.20, 0.39, 0.33, 0.26], 's', 2),
+      m('ready', 'Ready, CPU quiet', 'Four consecutive quiet 0.5 s samples: tree CPU grows by under 0.05 s each.', [1.85, 2.00, 6.81, 11.29], 's', 2),
+      m('cpu', 'CPU until ready', 'Summed tree CPU time at the start of the first quiet sample.', [0.41, 1.38, 4.18, 5.79], 's CPU', 2),
+      m('idle', 'Idle CPU, 60–90 s', 'Tree CPU delta across the 30 s idle window, as a share of one core.', [0.1, 0.3, 0.3, 0.4], '% of one core', 1),
+      m('quit', 'Quit', 'Quit Apple event until every process in the tree is gone.', [0.11, 0.11, 0.12, 1.18], 's', 2),
+      m('peak_ws', 'Peak memory, footprint', 'Largest sampled tree phys_footprint from launch through the end of idle.', [133, 269, 852, 1253], 'MiB', 0),
+      m('peak_rss', 'Peak memory, RSS', 'Largest sampled tree resident set size from launch through the end of idle.', [120, 369, 1441, 1900], 'MiB', 0),
+      m('sum_peak_ws', 'Sum of per-process peak footprint', 'Kernel lifetime phys_footprint peak summed over every process ever in the tree.', [138, 380, 1191, 1574], 'MiB', 0),
+      m('sum_peak_rss', 'Sum of per-process peak RSS', 'Kernel lifetime RSS peak summed over every process ever in the tree.', [120, 587, 2012, 2259], 'MiB', 0),
+      m('end_ws', 'Memory at 90 s, footprint', 'Tree phys_footprint at the end of the 60–90 s idle window.', [57, 184, 411, 700], 'MiB', 0),
+      m('end_rss', 'Memory at 90 s, RSS', 'Tree resident set size at the end of the 60–90 s idle window.', [115, 325, 1220, 1584], 'MiB', 0),
+      m('exthost', 'Extension host footprint', 'phys_footprint of the extension host process; Aorta runs none.', [0, 77, 84, 104], 'MiB', 0, 'Aorta runs no extension-host process, so its footprint is 0 MiB.'),
     ],
   };
 
@@ -480,8 +484,9 @@
       this.current = { group, metric };
       const meta = EDITOR_META[this.platform];
       const values = metric.values;
-      const max = Math.max(...values, 0);
-      const min = Math.min(...values);
+      const present = values.filter((v) => v !== null && v !== undefined);
+      const max = Math.max(...present, 0);
+      const min = Math.min(...present);
 
       this.shadowRoot.getElementById('context').textContent =
         `${PLATFORMS[this.platform].label} · ${group.label}`;
@@ -501,10 +506,15 @@
       scaleValue.textContent = `${format(max, metric.decimals)} ${metric.unit}`;
       scaleTag.append(scaleLabel, scaleValue);
 
-      const shares = values.map((value) => (max > 0 ? Math.max(0, Math.min(1, value / max)) : 0));
+      const shares = values.map((value) => (value !== null && value !== undefined && max > 0 ? Math.max(0, Math.min(1, value / max)) : 0));
       let summary = `${metric.label} on ${PLATFORMS[this.platform].label}, lower is better. `;
       this.rows.forEach((row, index) => {
         const value = values[index];
+        if (value === null || value === undefined) {
+          row.root.hidden = true;
+          return;
+        }
+        row.root.hidden = false;
         const share = shares[index];
         const isFastest = value === min;
         row.version.textContent = meta[row.editor.id];

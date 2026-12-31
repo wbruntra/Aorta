@@ -1,0 +1,493 @@
+/// Tests for `aorta.hierarchy`: Call Hierarchy & Type Hierarchy tree state, cycle detection,
+/// depth cap, direction switching, virtualized row projection, keyboard navigation, and
+/// LSP JSON-RPC round-trips.
+namespace aorta.hierarchy
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn make_item(name: str, kind: u64, uri: str, line: u64, detail: str) -> HierarchyItem {
+    HierarchyItem {
+        name: name.clone()
+        detail: detail.clone()
+        kind: kind
+        uri: uri.clone()
+        range: Range.span(line, 0, line + 2, 1)
+        selection_range: Range.span(line, 4, line, 4 + name.len())
+        tags: []
+        data_json: .None
+    }
+}
+
+priv fn make_call_child(name: str, uri: str, line: u64, call_lines: Vec<u64>) -> HierarchyChild {
+    let ranges: Vec<Range> = []
+    let i: u64 = 0
+    while i < call_lines.len() {
+        let ln = call_lines[i]
+        ranges.push(Range.span(ln, 8, ln, 16))
+        i += 1
+    }
+    HierarchyChild {
+        item: make_item(name, 12, uri, line, "")
+        call_site: CallSite.new(ranges)
+    }
+}
+
+test "storable: HierarchyTree and related types satisfy std.Storable" {
+    needs_storable<HierarchyKind>()
+    needs_storable<Position>()
+    needs_storable<Range>()
+    needs_storable<HierarchyItem>()
+    needs_storable<CallSite>()
+    needs_storable<HierarchyNode>()
+    needs_storable<HierarchyTree>()
+    needs_storable<VisibleRow>()
+    needs_storable<VisibleWindow>()
+    needs_storable<NavAction>()
+    needs_storable<NavOutcome>()
+    assert MAX_DEPTH == 32
+}
+
+test "incoming calls lazy expansion and collapse" {
+    let root = make_item("parse_expr", 12, "file:///C:/repo/src/parser.blood", 10, "fn parse_expr()")
+    let tree = HierarchyTree.from_single(.IncomingCalls, root)
+    assert tree.len() == 1
+    assert tree.selected == .Some(0)
+
+    // First expand on unloaded root requests fetch.
+    assert tree.expand(0) == .NeedsFetch
+    let rows_loading = tree.visible_rows()
+    assert rows_loading.len() == 1
+    assert rows_loading[0].chevron == .Loading
+
+    // Populate incoming callers.
+    let caller_a = make_call_child("parse_stmt", "file:///C:/repo/src/parser.blood", 40, [42, 48])
+    let caller_b = make_call_child("main", "file:///C:/repo/src/main.blood", 5, [9])
+    assert tree.set_children(0, [caller_a, caller_b])
+    assert tree.len() == 3
+
+    let rows = tree.visible_rows()
+    assert rows.len() == 3
+    assert rows[0].name == "parse_expr" && rows[0].depth == 0 && rows[0].chevron == .Expanded
+    assert rows[1].name == "parse_stmt" && rows[1].depth == 1 && rows[1].call_site_count == 2
+    assert rows[2].name == "main" && rows[2].depth == 1 && rows[2].call_site_count == 1
+
+    // Expanding caller_a again needs fetch for depth 2.
+    assert tree.expand(1) == .NeedsFetch
+    assert tree.set_children(1, [])
+    let rows_after_leaf = tree.visible_rows()
+    assert rows_after_leaf[1].chevron == .None
+
+    // Collapse root hides children and preserves root selection if child was selected.
+    assert tree.select_node(2)
+    assert tree.collapse(0)
+    assert tree.selected == .Some(0)
+    assert tree.visible_count() == 1
+}
+
+test "outgoing calls expansion and fail_load recovery" {
+    let root = make_item("render_frame", 6, "file:///src/renderer.rs", 20, "impl Renderer")
+    let tree = HierarchyTree.from_single(.OutgoingCalls, root)
+
+    assert tree.expand(0) == .NeedsFetch
+    assert tree.expand(0) == .AlreadyLoading
+    assert tree.fail_load(0)
+    assert !tree.nodes[0].expanded
+    assert tree.nodes[0].load_state is .Unloaded
+
+    assert tree.expand(0) == .NeedsFetch
+    let c1 = OutgoingCall {
+        to: make_item("draw_rect", 12, "file:///src/gpu.rs", 80, "")
+        call_site: CallSite.new([Range.span(24, 4, 24, 13), Range.span(29, 4, 29, 13), Range.span(35, 4, 35, 13)])
+    }
+    let c2 = OutgoingCall {
+        to: make_item("flush", 12, "file:///src/gpu.rs", 120, "")
+        call_site: CallSite.new([Range.span(40, 4, 40, 9)])
+    }
+    assert tree.set_outgoing_calls(0, [c1, c2])
+    let rows = tree.visible_rows()
+    assert rows.len() == 3
+    assert rows[1].name == "draw_rect" && rows[1].call_site_badge == "3"
+    assert rows[2].name == "flush" && rows[2].call_site_badge == "1"
+}
+
+test "recursive cycle detection marks cycles without infinite expansion" {
+    let root = make_item("eval", 12, "file:///C:/proj/eval.blood", 10, "")
+    let tree = HierarchyTree.from_single(.OutgoingCalls, root)
+    assert tree.expand(0) == .NeedsFetch
+
+    // Direct self-recursion: eval -> eval, plus mutual recursion: eval -> eval_binop -> eval.
+    let self_call = make_call_child("eval", "file:///c:/proj/eval.blood", 10, [15])
+    let binop_call = make_call_child("eval_binop", "file:///C:/proj/eval.blood", 30, [20])
+    assert tree.set_children(0, [self_call, binop_call])
+
+    // Node 1 (direct self-recursion) is marked as cycle and cannot expand.
+    assert tree.nodes[1].is_cycle
+    assert !tree.can_expand(1)
+    assert tree.expand(1) == .Blocked
+
+    // Node 2 (eval_binop) is not a cycle and expands to eval -> marked cycle at depth 2.
+    assert !tree.nodes[2].is_cycle
+    assert tree.expand(2) == .NeedsFetch
+    let back_to_root = make_call_child("eval", "file:///C:/proj/eval.blood", 10, [33])
+    assert tree.set_children(2, [back_to_root])
+    assert tree.nodes[3].is_cycle
+    assert tree.expand(3) == .Blocked
+
+    let rows = tree.visible_rows()
+    assert rows.len() == 4
+    assert rows[1].is_cycle && rows[1].chevron == .None
+    assert rows[3].is_cycle && rows[3].chevron == .None
+}
+
+test "diamond DAG shares nodes across branches without false cycle flags" {
+    let root = make_item("main", 12, "file:///src/main.rs", 1, "")
+    let tree = HierarchyTree.from_single(.OutgoingCalls, root)
+    assert tree.expand(0) == .NeedsFetch
+    let left = make_call_child("left_fn", "file:///src/main.rs", 10, [3])
+    let right = make_call_child("right_fn", "file:///src/main.rs", 20, [4])
+    assert tree.set_children(0, [left, right])
+
+    assert tree.expand(1) == .NeedsFetch
+    let shared_1 = make_call_child("shared_leaf", "file:///src/util.rs", 50, [12])
+    assert tree.set_children(1, [shared_1])
+    assert !tree.nodes[3].is_cycle
+
+    assert tree.expand(2) == .NeedsFetch
+    let shared_2 = make_call_child("shared_leaf", "file:///src/util.rs", 50, [22])
+    assert tree.set_children(2, [shared_2])
+    assert !tree.nodes[4].is_cycle
+}
+
+test "depth cap enforces MAX_DEPTH = 32" {
+    let root = make_item("f0", 12, "file:///src/chain.blood", 0, "")
+    let tree = HierarchyTree.from_single(.OutgoingCalls, root)
+    let cur: u64 = 0
+    while cur < MAX_DEPTH {
+        assert tree.expand(cur) == .NeedsFetch
+        let next_name = "f${cur + 1}"
+        let child = make_call_child(next_name, "file:///src/chain.blood", (cur + 1) * 5, [cur * 5 + 2])
+        assert tree.set_children(cur, [child])
+        cur = tree.len() - 1
+    }
+    assert tree.nodes[cur].depth == MAX_DEPTH
+    assert !tree.can_expand(cur)
+    assert tree.expand(cur) == .Blocked
+    let extra = make_call_child("too_deep", "file:///src/chain.blood", 999, [998])
+    assert !tree.set_children(cur, [extra])
+}
+
+test "direction toggle switches Incoming <-> Outgoing and Supertypes <-> Subtypes" {
+    let root = make_item("handle", 12, "file:///src/app.blood", 12, "")
+    let tree = HierarchyTree.from_single(.IncomingCalls, root)
+    assert tree.expand(0) == .NeedsFetch
+    assert tree.set_children(0, [make_call_child("caller", "file:///src/app.blood", 50, [52])])
+    assert tree.len() == 2
+
+    let dir = tree.toggle_direction()
+    assert dir == .OutgoingCalls
+    assert tree.kind == .OutgoingCalls
+    assert tree.len() == 1
+    assert !tree.nodes[0].expanded
+    assert tree.nodes[0].load_state is .Unloaded
+    assert tree.selected == .Some(0)
+
+    assert tree.toggle_direction() == .IncomingCalls
+
+    let type_root = make_item("Widget", 5, "file:///src/ui.blood", 1, "")
+    let ttree = HierarchyTree.from_single(.Supertypes, type_root)
+    assert ttree.kind.is_type()
+    assert ttree.toggle_direction() == .Subtypes
+    assert ttree.toggle_direction() == .Supertypes
+}
+
+test "supertypes and subtypes hierarchy workflow" {
+    let base = make_item("Drawable", 11, "file:///src/gfx.blood", 1, "trait Drawable")
+    let tree = HierarchyTree.from_single(.Subtypes, base)
+    assert tree.expand(0) == .NeedsFetch
+
+    let button = make_item("Button", 23, "file:///src/button.blood", 14, "struct Button")
+    let panel = make_item("Panel", 5, "file:///src/panel.blood", 29, "class Panel")
+    assert tree.set_type_children(0, [button, panel])
+
+    let rows = tree.visible_rows()
+    assert rows.len() == 3
+    assert rows[0].kind_badge == "iface" && rows[0].call_site_badge == ""
+    assert rows[1].kind_badge == "struct" && rows[1].subtitle == "button.blood:15"
+    assert rows[2].kind_badge == "class" && rows[2].subtitle == "panel.blood:30"
+
+    // Focus on Button and switch to Supertypes.
+    assert tree.focus_node(1)
+    assert tree.nodes[0].item.name == "Button"
+    assert tree.toggle_direction() == .Supertypes
+    assert tree.expand(0) == .NeedsFetch
+    assert tree.set_type_children(0, [base])
+    let super_rows = tree.visible_rows()
+    assert super_rows.len() == 2
+    assert super_rows[1].name == "Drawable"
+}
+
+test "virtualized flat projection: indentation, badges, subtitle, and slice windowing" {
+    let root = make_item("init", 12, "file:///C:/My%20App/src/boot.blood", 9, "")
+    let tree = HierarchyTree.from_single(.IncomingCalls, root)
+    let _ = tree.expand(0)
+    let c1 = make_call_child("start_a", "file:///C:/My%20App/src/entry.blood", 19, [21, 22, 23])
+    let c2 = make_call_child("start_b", "file:///C:/My%20App/src/entry.blood", 39, [41])
+    let c3 = make_call_child("start_c", "file:///C:/My%20App/src/entry.blood", 59, [])
+    assert tree.set_children(0, [c1, c2, c3])
+
+    let _ = tree.expand(1)
+    assert tree.set_children(1, [make_call_child("os_entry", "file:///C:/My%20App/src/os.blood", 0, [4])])
+
+    // Expected flat order: init(0), start_a(1), os_entry(2), start_b(1), start_c(1) -> 5 rows.
+    let all = tree.visible_rows()
+    assert all.len() == 5
+    assert all[0].depth == 0 && all[0].subtitle == "boot.blood:10" && all[0].kind_badge == "fn"
+    assert all[1].depth == 1 && all[1].call_site_count == 3 && all[1].call_site_badge == "3"
+    assert all[2].depth == 2 && all[2].name == "os_entry" && all[2].subtitle == "os.blood:1"
+    assert all[3].depth == 1 && all[3].name == "start_b" && all[3].call_site_badge == "1"
+    assert all[4].depth == 1 && all[4].name == "start_c" && all[4].call_site_badge == ""
+
+    let win = tree.visible_slice(1, 2)
+    assert win.total_rows == 5
+    assert win.offset == 1
+    assert win.rows.len() == 2
+    assert win.rows[0].name == "start_a"
+    assert win.rows[1].name == "os_entry"
+
+    // Out-of-bounds slice returns empty rows cleanly.
+    let empty_win = tree.visible_slice(99, 10)
+    assert empty_win.total_rows == 5 && empty_win.rows.is_empty()
+}
+
+test "keyboard navigation: up, down, left, right, home, end, page, scroll" {
+    let root = make_item("root_fn", 12, "file:///src/a.blood", 0, "")
+    let tree = HierarchyTree.from_single(.OutgoingCalls, root)
+    let _ = tree.expand(0)
+    let _ = tree.set_children(0, [
+        make_call_child("child_1", "file:///src/a.blood", 10, [2])
+        make_call_child("child_2", "file:///src/a.blood", 20, [3])
+        make_call_child("child_3", "file:///src/a.blood", 30, [4])
+    ])
+
+    assert tree.selected == .Some(0)
+    let o1 = tree.on_nav(.Down)
+    assert o1.changed && tree.selected == .Some(1)
+
+    // Right on collapsed unloaded child_1 triggers fetch.
+    let o2 = tree.on_nav(.Right)
+    assert o2.fetch_node == .Some(1)
+    let _ = tree.set_children(1, [make_call_child("grandchild", "file:///src/b.blood", 5, [12])])
+
+    // Right on already-expanded child_1 moves into grandchild.
+    let o3 = tree.on_nav(.Right)
+    assert o3.changed && o3.fetch_node.is_none() && tree.selected == .Some(4)
+
+    // Left on collapsed grandchild moves up to parent child_1.
+    let o4 = tree.on_nav(.Left)
+    assert o4.changed && tree.selected == .Some(1)
+
+    // Left on expanded child_1 collapses it.
+    let o5 = tree.on_nav(.Left)
+    assert o5.changed && !tree.nodes[1].expanded && tree.selected == .Some(1)
+
+    // End, PageUp, Home, Up, PageDown.
+    let _ = tree.on_nav(.End)
+    assert tree.selected == .Some(3)
+    tree.scroll_into_view(2)
+    let w = tree.visible_window(2)
+    assert w.offset == 2 && w.rows.len() == 2 && w.rows[1].selected
+
+    let _ = tree.on_nav(.PageUp(2))
+    assert tree.selected == .Some(1)
+    let _ = tree.on_nav(.Home)
+    assert tree.selected == .Some(0)
+    let _ = tree.on_nav(.PageDown(10))
+    assert tree.selected == .Some(3)
+
+    let jump = tree.selected_jump()
+    assert jump is .Some(j) && j.uri == "file:///src/a.blood" && j.call_site.count() == 1
+
+    let td = tree.on_nav(.ToggleDirection)
+    assert td.direction_toggled && tree.kind == .IncomingCalls
+}
+
+test "LSP JSON-RPC request builders for all 6 hierarchy methods" {
+    let uri = "file:///C:/proj/main.blood"
+    let pos = Position.new(12, 8)
+
+    let req_prep_call = build_prepare_call_hierarchy_request(1, uri, pos)
+    let v1 = std.json.Value.parse(req_prep_call) ?? .Null
+    assert v1.get_view("method").and_then { move x => x.as_str() } == .Some("textDocument/prepareCallHierarchy")
+    assert v1.get_view("id").and_then { move x => x.as_u64() } == .Some(1)
+
+    let req_prep_type = build_prepare_type_hierarchy_request(2, uri, pos)
+    let v2 = std.json.Value.parse(req_prep_type) ?? .Null
+    assert v2.get_view("method").and_then { move x => x.as_str() } == .Some("textDocument/prepareTypeHierarchy")
+
+    let item = HierarchyItem {
+        name: "MyType\"Quote"
+        detail: "struct"
+        kind: 23
+        uri: uri
+        range: Range.span(10, 0, 20, 1)
+        selection_range: Range.span(10, 7, 10, 19)
+        tags: [1]
+        data_json: .Some("{\"token\":42}")
+    }
+
+    let req_in = build_incoming_calls_request(3, item)
+    let v3 = std.json.Value.parse(req_in) ?? .Null
+    assert v3.get_view("method").and_then { move x => x.as_str() } == .Some("callHierarchy/incomingCalls")
+    let p3 = v3.get_view("params")
+    assert p3 is .Some(_)
+    if p3 is .Some(params3) {
+        if params3.get_view("item") is .Some(it3) {
+            assert it3.get_view("name").and_then { move x => x.as_str() } == .Some("MyType\"Quote")
+        } else {
+            assert false
+        }
+    }
+
+    let req_out = build_outgoing_calls_request(4, item)
+    let v4 = std.json.Value.parse(req_out) ?? .Null
+    assert v4.get_view("method").and_then { move x => x.as_str() } == .Some("callHierarchy/outgoingCalls")
+
+    let req_sup = build_supertypes_request(5, item)
+    let v5 = std.json.Value.parse(req_sup) ?? .Null
+    assert v5.get_view("method").and_then { move x => x.as_str() } == .Some("typeHierarchy/supertypes")
+
+    let req_sub = build_subtypes_request(6, item)
+    let v6 = std.json.Value.parse(req_sub) ?? .Null
+    assert v6.get_view("method").and_then { move x => x.as_str() } == .Some("typeHierarchy/subtypes")
+}
+
+test "LSP JSON round-trip: prepareCallHierarchy and incomingCalls/outgoingCalls" {
+    let item = HierarchyItem {
+        name: "compute"
+        detail: "fn(u64) -> u64"
+        kind: 12
+        uri: "file:///C:/repo/calc.blood"
+        range: Range.span(10, 0, 18, 1)
+        selection_range: Range.span(10, 3, 10, 10)
+        tags: [1]
+        data_json: .Some("{\"id\":7}")
+    }
+    let item_json = encode_hierarchy_item(item)
+    let prep_payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[$item_json]}"
+    let prep = parse_prepare_call_hierarchy(prep_payload)
+    assert prep.status == .Ok
+    assert prep.items.len() == 1
+    assert prep.items[0].name == "compute"
+    assert prep.items[0].is_deprecated()
+    assert prep.items[0].data_json == .Some("{\"id\":7}")
+    assert prep.items[0].selection_range == item.selection_range
+
+    let caller_json = encode_hierarchy_item(make_item("driver", 12, "file:///C:/repo/main.blood", 2, ""))
+    let in_payload = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{\"from\":$caller_json,\"fromRanges\":[{\"start\":{\"line\":4,\"character\":4},\"end\":{\"line\":4,\"character\":11}}]}]}"
+    let in_resp = parse_incoming_calls(in_payload)
+    assert in_resp.status == .Ok
+    assert in_resp.calls.len() == 1
+    assert in_resp.calls[0].from.name == "driver"
+    assert in_resp.calls[0].call_site.count() == 1
+
+    let callee_json = encode_hierarchy_item(make_item("helper", 12, "file:///C:/repo/util.blood", 30, ""))
+    let out_payload = "[{\"to\":$callee_json,\"fromRanges\":[{\"start\":{\"line\":12,\"character\":2},\"end\":{\"line\":12,\"character\":8}},{\"start\":{\"line\":14,\"character\":2},\"end\":{\"line\":14,\"character\":8}}]}]"
+    let out_resp = parse_outgoing_calls(out_payload)
+    assert out_resp.status == .Ok
+    assert out_resp.calls.len() == 1
+    assert out_resp.calls[0].to.name == "helper"
+    assert out_resp.calls[0].call_site.count() == 2
+}
+
+test "LSP JSON round-trip: prepareTypeHierarchy, supertypes, and subtypes" {
+    let iface = make_item("Stream", 11, "file:///src/io.blood", 4, "trait Stream")
+    let impl_a = make_item("FileStream", 23, "file:///src/fs.blood", 12, "struct FileStream")
+    let prep = parse_prepare_type_hierarchy("{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":[${encode_hierarchy_item(iface)}]}")
+    assert prep.status == .Ok && prep.items.len() == 1 && prep.items[0].name == "Stream"
+
+    let sup = parse_supertypes("{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":[${encode_hierarchy_item(iface)}]}")
+    assert sup.status == .Ok && sup.items.len() == 1 && sup.items[0].kind == 11
+
+    let sub = parse_subtypes("{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":[${encode_hierarchy_item(impl_a)}]}")
+    assert sub.status == .Ok && sub.items.len() == 1 && sub.items[0].name == "FileStream"
+
+    let unified = parse_hierarchy_children(.Subtypes, "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":[${encode_hierarchy_item(impl_a)}]}")
+    assert unified.status == .Ok && unified.children.len() == 1
+}
+
+test "graceful handling of null, empty, RPC error, and malformed payloads" {
+    let p_empty = parse_prepare_call_hierarchy("")
+    assert p_empty.status == .Malformed && p_empty.items.is_empty()
+
+    let p_bad_json = parse_prepare_type_hierarchy("{not json")
+    assert p_bad_json.status == .Malformed && p_bad_json.items.is_empty()
+
+    let p_null = parse_incoming_calls("null")
+    assert p_null.status == .NullResult && p_null.calls.is_empty()
+
+    let p_rpc_null = parse_outgoing_calls("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}")
+    assert p_rpc_null.status == .NullResult && p_rpc_null.calls.is_empty()
+
+    let p_empty_arr = parse_supertypes("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]}")
+    assert p_empty_arr.status == .Ok && p_empty_arr.items.is_empty()
+
+    let p_err = parse_subtypes("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    assert p_err.status == .RpcError { code: -32601, message: "Method not found" } && p_err.items.is_empty()
+
+    let p_wrong_type = parse_prepare_call_hierarchy("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":42}")
+    assert p_wrong_type.status == .Malformed && p_wrong_type.items.is_empty()
+
+    // Array with one malformed item and one valid item skips the bad one without trapping.
+    let valid_item = encode_hierarchy_item(make_item("good", 12, "file:///a.blood", 1, ""))
+    let partial = parse_prepare_call_hierarchy("[{\"name\":\"broken\"},42,$valid_item]")
+    assert partial.status == .Ok
+    assert partial.items.len() == 1
+    assert partial.items[0].name == "good"
+}
+
+test "hierarchy item data_json rejects invalid JSON injection during encoding" {
+    let dirty = HierarchyItem {
+        name: "x"
+        kind: 12
+        uri: "file:///a.blood"
+        range: Range.span(0, 0, 0, 1)
+        selection_range: Range.span(0, 0, 0, 1)
+        data_json: .Some("not-valid-json, \"injected\": true")
+    }
+    let encoded = encode_hierarchy_item(dirty)
+    let parsed = std.json.Value.parse(encoded) ?? .Null
+    assert parsed.is_object()
+    assert parsed.get_view("injected").is_none()
+    assert parsed.get_view("data").is_none()
+}
+
+test "unicode and percent-encoded URI subtitles and symbol badges" {
+    let item = make_item("greet", 12, "file:///C:/dir%20with%20spaces/h%C3%A9llo.blood?v=1#top", 0, "")
+    assert format_subtitle(item) == "h\u{e9}llo.blood:1"
+    assert symbol_kind_badge(12) == "fn"
+    assert symbol_kind_badge(6) == "method"
+    assert symbol_kind_badge(23) == "struct"
+    assert symbol_kind_badge(11) == "iface"
+    assert symbol_kind_badge(999) == "sym"
+}
+
+test "LSP JSON-RPC decoded response feeds directly into HierarchyTree" {
+    let root = make_item("run", 12, "file:///src/app.blood", 5, "")
+    let tree = HierarchyTree.from_single(.IncomingCalls, root)
+    assert tree.expand(0) == .NeedsFetch
+
+    let req = build_hierarchy_request(77, tree.kind, tree.nodes[0].item)
+    assert req.contains("\"callHierarchy/incomingCalls\"")
+
+    let caller = encode_hierarchy_item(make_item("main", 12, "file:///src/main.blood", 0, ""))
+    let resp_json = "{\"jsonrpc\":\"2.0\",\"id\":77,\"result\":[{\"from\":$caller,\"fromRanges\":[{\"start\":{\"line\":3,\"character\":4},\"end\":{\"line\":3,\"character\":7}}]}]}"
+    let decoded = parse_hierarchy_children(tree.kind, resp_json)
+    assert decoded.status == .Ok
+    assert tree.set_children(0, decoded.children)
+
+    let rows = tree.visible_rows()
+    assert rows.len() == 2
+    assert rows[1].name == "main"
+    assert rows[1].call_site_badge == "1"
+    assert rows[1].subtitle == "main.blood:1"
+}

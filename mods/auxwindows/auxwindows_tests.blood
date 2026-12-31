@@ -1,0 +1,628 @@
+/// Comprehensive native test suite for `aorta.auxwindows`.
+namespace aorta.auxwindows
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn two_monitors() -> Vec<Monitor> {
+    [
+        Monitor { x: -1920, y: 0, w: 1920, h: 1080 },
+        Monitor { x: 0, y: 0, w: 1920, h: 1080 },
+    ]
+}
+
+priv fn three_monitors_with_top() -> Vec<Monitor> {
+    [
+        Monitor { x: -1920, y: 0, w: 1920, h: 1080 },
+        Monitor { x: 0, y: -1080, w: 1920, h: 1080 },
+        Monitor { x: 0, y: 0, w: 1920, h: 1080 },
+    ]
+}
+
+test "auxwindows.WindowManager satisfies Storable and initializes main window" {
+    needs_storable<WindowManager>()
+    let s = WindowManager.new()
+    assert s.window_count() == 1u64
+    assert s.aux_window_count() == 0u64
+    assert s.contains_window(WindowId.main())
+    assert WindowId.main().is_main()
+    assert !WindowId.new(1u64).is_main()
+    assert s.window_ids() == [WindowId.main()]
+    assert s.focused_window() == .Some(WindowId.main())
+    assert s.most_recent_window() == .Some(WindowId.main())
+    assert s.mru_order() == [WindowId.main()]
+    assert s.bounds_of(WindowId.main()) == .Some(WindowBounds { x: 0, y: 0, w: 1280, h: 800, maximized: false })
+    assert s.tab_count(WindowId.main()) == 0u64
+    assert s.tab_order_of(WindowId.main()) == []
+    assert s.active_tab_of(WindowId.main()).is_none()
+    assert s.title_of(WindowId.main()) == "Main Window"
+    assert !s.is_always_on_top(WindowId.main())
+    assert s.command_count() == 0u64
+    assert s.last_command().is_none()
+
+    let small_main = WindowManager.new_with(WindowBounds { x: 50, y: 60, w: 100, h: 80, maximized: true })
+    let mb = small_main.bounds_of(WindowId.main())
+    assert mb == .Some(WindowBounds { x: 50, y: 60, w: MIN_WINDOW_WIDTH, h: MIN_WINDOW_HEIGHT, maximized: true })
+}
+
+test "auxwindows.WindowBounds geometry and Monitor.bounds helpers" {
+    let a = WindowBounds { x: 10, y: 20, w: 100, h: 50, maximized: false }
+    assert a.right() == 110 && a.bottom() == 70
+    assert !a.maximized_flag()
+    assert a.contains(10, 20)
+    assert a.contains(109, 69)
+    assert !a.contains(110, 20)
+    assert !a.contains(10, 70)
+    assert !a.contains(9, 20)
+
+    let neg = WindowBounds { x: -1920, y: -1080, w: 1920, h: 1080, maximized: true }
+    assert neg.right() == 0 && neg.bottom() == 0
+    assert neg.maximized_flag()
+    assert neg.contains(-1920, -1080) && neg.contains(-1, -1)
+    assert !neg.contains(0, 0)
+
+    let m = Monitor { x: -1920, y: 0, w: 1920, h: 1080 }
+    assert m.bounds() == WindowBounds { x: -1920, y: 0, w: 1920, h: 1080, maximized: false }
+    assert WindowBounds.intersects(
+        WindowBounds { x: 0, y: 0, w: 100, h: 100 },
+        WindowBounds { x: 99, y: 99, w: 10, h: 10 },
+    )
+    assert !WindowBounds.intersects(
+        WindowBounds { x: 0, y: 0, w: 100, h: 100 },
+        WindowBounds { x: 100, y: 0, w: 10, h: 10 },
+    )
+}
+
+test "auxwindows.should_tear_off respects threshold on all four edges and rejects degenerate bounds" {
+    let wb = WindowBounds { x: 100, y: 200, w: 800, h: 600 }
+    // Inside window never tears off.
+    assert !should_tear_off(100, 200, wb, 24)
+    assert !should_tear_off(500, 500, wb, 24)
+    assert !should_tear_off(899, 799, wb, 24)
+
+    // Left edge (x = 100): within 24px stays docked, 25px past edge tears off.
+    assert !should_tear_off(76, 400, wb, 24)
+    assert should_tear_off(75, 400, wb, 24)
+
+    // Right edge (right = 900, first outside pixel is 900): 923 is 24px outside, 924 is 25px.
+    assert !should_tear_off(923, 400, wb, 24)
+    assert should_tear_off(924, 400, wb, 24)
+
+    // Top edge (y = 200): 176 is 24px outside, 175 is 25px.
+    assert !should_tear_off(400, 176, wb, 24)
+    assert should_tear_off(400, 175, wb, 24)
+
+    // Bottom edge (bottom = 800, first outside pixel is 800): 823 is 24px outside, 824 is 25px.
+    assert !should_tear_off(400, 823, wb, 24)
+    assert should_tear_off(400, 824, wb, 24)
+
+    // Zero or negative threshold tears off immediately outside.
+    assert !should_tear_off(100, 200, wb, 0)
+    assert should_tear_off(99, 200, wb, 0)
+    assert should_tear_off(900, 200, wb, -5)
+
+    // Degenerate zero/negative window bounds never trigger tear-off.
+    assert !should_tear_off(0, 0, WindowBounds { x: 0, y: 0, w: 0, h: 600 }, 0)
+    assert !should_tear_off(0, 0, WindowBounds { x: 0, y: 0, w: 800, h: -1 }, 0)
+}
+
+test "auxwindows.clamp_to_monitors handles negative-X/Y monitors, off-screen bounds, and tiny displays" {
+    let mons = three_monitors_with_top()
+
+    // Fully inside negative-X left monitor.
+    let left_ok = clamp_to_monitors(WindowBounds { x: -1600, y: 120, w: 800, h: 600, maximized: false }, mons.clone())
+    assert left_ok == WindowBounds { x: -1600, y: 120, w: 800, h: 600, maximized: false }
+
+    // Off the far-left edge of negative-X monitor: clamped to x = -1920.
+    let far_left = clamp_to_monitors(WindowBounds { x: -2600, y: 100, w: 800, h: 600, maximized: true }, mons.clone())
+    assert far_left == WindowBounds { x: -1920, y: 100, w: 800, h: 600, maximized: true }
+
+    // Above-primary negative-Y monitor, clipped at top & right: clamped inside [0,-1080,1920,1080].
+    let top_mon = clamp_to_monitors(WindowBounds { x: 1500, y: -1300, w: 800, h: 600 }, mons.clone())
+    assert top_mon == WindowBounds { x: 1120, y: -1080, w: 800, h: 600, maximized: false }
+
+    // Tiny monitor smaller than MIN_WINDOW_WIDTH/HEIGHT clamps window size to monitor size.
+    let tiny: Vec<Monitor> = [Monitor { x: 100, y: 50, w: 320, h: 200 }]
+    let shrunk = clamp_to_monitors(WindowBounds { x: 0, y: 0, w: 800, h: 600 }, tiny)
+    assert shrunk == WindowBounds { x: 100, y: 50, w: 320, h: 200, maximized: false }
+
+    // Empty or non-positive monitor list only enforces minimum window size.
+    let no_mons = clamp_to_monitors(WindowBounds { x: -500, y: -300, w: 100, h: 100 }, [Monitor { x: 0, y: 0, w: 0, h: 0 }])
+    assert no_mons == WindowBounds { x: -500, y: -300, w: MIN_WINDOW_WIDTH, h: MIN_WINDOW_HEIGHT, maximized: false }
+}
+
+test "auxwindows.detach_tab onto negative-X secondary monitor creates clamped aux window and emits commands" {
+    let s = WindowManager.new()
+    let mons = two_monitors()
+    assert s.open_tab(WindowId.main(), 10u64)
+    assert s.open_tab(WindowId.main(), 20u64)
+    assert s.sync_buffer_revision(10u64, 4u64)
+    s.clear_commands()
+
+    let detached = s.detach_tab(WindowId.main(), 10u64, -1500, 150, mons)
+    assert detached == .Some(WindowId.new(1u64))
+    let aux1 = WindowId.new(1u64)
+
+    assert s.window_count() == 2u64
+    assert s.aux_window_count() == 1u64
+    assert s.tab_order_of(WindowId.main()) == [20u64]
+    assert s.active_tab_of(WindowId.main()) == .Some(20u64)
+    assert s.tab_order_of(aux1) == [10u64]
+    assert s.active_tab_of(aux1) == .Some(10u64)
+    assert s.bounds_of(aux1) == .Some(WindowBounds { x: -1500, y: 150, w: DEFAULT_AUX_WIDTH, h: DEFAULT_AUX_HEIGHT, maximized: false })
+    assert s.focused_window() == .Some(aux1)
+
+    // Buffer 10 stays alive with refcount 1 and LSP open; no ReleaseLspBuffer emitted.
+    assert s.buffer_ref_count(10u64) == 1u64
+    assert s.is_lsp_open(10u64)
+    assert s.windows_showing_buffer(10u64) == [aux1]
+    assert s.command_count_for(.CreateOsWindow) == 1u64
+    assert s.command_count_for(.ReleaseLspBuffer) == 0u64
+    assert s.has_command(.SyncBufferRev, aux1, 10u64)
+    assert s.has_command(.FocusOsWindow, aux1, 0u64)
+    let cmds = s.commands()
+    assert cmds[0u64].kind == .CreateOsWindow && cmds[0u64].window == aux1
+    assert cmds[0u64].bounds == WindowBounds { x: -1500, y: 150, w: DEFAULT_AUX_WIDTH, h: DEFAULT_AUX_HEIGHT, maximized: false }
+    assert cmds[1u64].kind == .SyncBufferRev && cmds[1u64].revision == 4u64
+}
+
+test "auxwindows.detach_tab clamps off-edge drop coordinates on negative-X monitor" {
+    let s = WindowManager.new()
+    let mons: Vec<Monitor> = [Monitor { x: -1920, y: 0, w: 1920, h: 1080 }]
+    assert s.open_tab(WindowId.main(), 1u64)
+    let aux = s.detach_tab(WindowId.main(), 1u64, -200, 900, mons) ?? WindowId.main()
+    assert !aux.is_main()
+    // Right edge would be 600 > 0, bottom edge would be 1500 > 1080; clamped to [-800, 480].
+    assert s.bounds_of(aux) == .Some(WindowBounds { x: -800, y: 480, w: DEFAULT_AUX_WIDTH, h: DEFAULT_AUX_HEIGHT, maximized: false })
+    // Detaching non-existent tab or from unknown window fails cleanly.
+    assert s.detach_tab(WindowId.main(), 999u64, 0, 0, []).is_none()
+    assert s.detach_tab(WindowId.new(42u64), 1u64, 0, 0, []).is_none()
+}
+
+test "auxwindows.detach_tab from single-tab aux auto-closes source aux without releasing LSP" {
+    let s = WindowManager.new()
+    let mons = two_monitors()
+    assert s.open_tab(WindowId.main(), 50u64)
+    let aux1 = s.detach_tab(WindowId.main(), 50u64, 100, 100, mons.clone()) ?? WindowId.main()
+    s.clear_commands()
+
+    let aux2 = s.detach_tab(aux1, 50u64, -1200, 200, mons) ?? WindowId.main()
+    assert aux2 == WindowId.new(2u64)
+    assert !s.contains_window(aux1)
+    assert s.contains_window(aux2)
+    assert s.window_count() == 2u64
+    assert s.focused_window() == .Some(aux2)
+    assert s.buffer_ref_count(50u64) == 1u64
+    assert s.is_lsp_open(50u64)
+    assert s.command_count_for(.ReleaseLspBuffer) == 0u64
+    assert s.has_command(.CloseOsWindow, aux1, 0u64)
+    assert s.has_command(.CreateOsWindow, aux2, 0u64)
+}
+
+test "auxwindows.shared buffer ref-counting delays ReleaseLspBuffer until last window closes it" {
+    let s = WindowManager.new()
+    assert s.open_tab(WindowId.main(), 100u64)
+    assert s.open_tab(WindowId.main(), 200u64)
+    let aux1 = s.open_aux_window(WindowBounds { x: 100, y: 100, w: 600, h: 400 }, [])
+    let aux2 = s.open_aux_window(WindowBounds { x: 200, y: 200, w: 600, h: 400 }, [])
+    assert s.open_tab(aux1, 100u64)
+    assert s.open_tab(aux2, 100u64)
+    assert s.open_tab(aux2, 300u64)
+
+    assert s.buffer_ref_count(100u64) == 3u64
+    assert s.windows_showing_buffer(100u64) == [WindowId.main(), aux1, aux2]
+    assert s.is_lsp_open(100u64)
+    assert s.buffer_ref_count(300u64) == 1u64
+
+    s.clear_commands()
+    // Closing in aux1 leaves Main and aux2 showing 100: refcount 2, LSP remains open, aux1 auto-closes.
+    assert s.close_tab(aux1, 100u64)
+    assert s.buffer_ref_count(100u64) == 2u64
+    assert s.is_lsp_open(100u64)
+    assert s.command_count_for(.ReleaseLspBuffer) == 0u64
+    assert !s.contains_window(aux1)
+    assert s.has_command(.CloseOsWindow, aux1, 0u64)
+
+    // Closing in aux2 leaves Main showing 100: refcount 1, LSP still open.
+    s.clear_commands()
+    assert s.close_tab(aux2, 100u64)
+    assert s.buffer_ref_count(100u64) == 1u64
+    assert s.windows_showing_buffer(100u64) == [WindowId.main()]
+    assert s.is_lsp_open(100u64)
+    assert s.command_count_for(.ReleaseLspBuffer) == 0u64
+
+    // Closing in Main drops last reference: refcount 0, lsp_open false, ReleaseLspBuffer emitted.
+    s.clear_commands()
+    assert s.close_tab(WindowId.main(), 100u64)
+    assert s.buffer_ref_count(100u64) == 0u64
+    assert s.windows_showing_buffer(100u64) == []
+    assert !s.is_lsp_open(100u64)
+    assert s.command_count_for(.ReleaseLspBuffer) == 1u64
+    assert s.has_command(.ReleaseLspBuffer, WindowId.main(), 100u64)
+}
+
+test "auxwindows.shared buffer revision syncing and reopen preserves revision" {
+    let s = WindowManager.new()
+    assert s.note_buffer_changed(999u64) == 0u64
+    assert !s.sync_buffer_revision(999u64, 5u64)
+
+    assert s.open_tab(WindowId.main(), 77u64)
+    let aux = s.open_aux_window(WindowBounds { x: 20, y: 20, w: 600, h: 400 }, [])
+    assert s.open_tab(aux, 77u64)
+    s.clear_commands()
+
+    let r1 = s.note_buffer_changed(77u64)
+    let r2 = s.note_buffer_changed(77u64)
+    assert r1 == 1u64 && r2 == 2u64
+    assert s.buffer_revision(77u64) == 2u64
+    assert s.command_count_for(.SyncBufferRev) == 4u64
+    let cmds = s.commands()
+    assert s.command_count_for(.ChangeLspBuffer) == 2u64
+    assert cmds[3u64] == WindowCommand { kind: .ChangeLspBuffer, window: WindowId.main(), buf_id: 77u64, revision: 2u64 }
+    assert cmds[4u64] == WindowCommand { kind: .SyncBufferRev, window: WindowId.main(), buf_id: 77u64, revision: 2u64 }
+    assert cmds[5u64] == WindowCommand { kind: .SyncBufferRev, window: aux, buf_id: 77u64, revision: 2u64 }
+
+    // Close in both windows, then reopen: revision 2 is preserved and LSP reopens.
+    assert s.close_tab(aux, 77u64)
+    assert s.close_tab(WindowId.main(), 77u64)
+    assert !s.is_lsp_open(77u64)
+    s.clear_commands()
+    assert s.open_tab(WindowId.main(), 77u64)
+    assert s.is_lsp_open(77u64)
+    assert s.buffer_revision(77u64) == 2u64
+    assert s.last_command() == .Some(WindowCommand { kind: .SyncBufferRev, window: WindowId.main(), buf_id: 77u64, revision: 2u64 })
+}
+
+test "auxwindows.open_tab duplicates only activate and close_tab keeps main window alive" {
+    let s = WindowManager.new()
+    assert s.open_tab(WindowId.main(), 1u64)
+    assert s.open_tab(WindowId.main(), 2u64)
+    assert s.open_tab(WindowId.main(), 3u64)
+    assert s.active_tab_of(WindowId.main()) == .Some(3u64)
+
+    s.clear_commands()
+    // Re-opening tab 1 in the same window activates it without duplicating or emitting SyncBufferRev.
+    assert s.open_tab(WindowId.main(), 1u64)
+    assert s.tab_order_of(WindowId.main()) == [1u64, 2u64, 3u64]
+    assert s.active_tab_of(WindowId.main()) == .Some(1u64)
+    assert s.buffer_ref_count(1u64) == 1u64
+    assert s.command_count() == 0u64
+
+    // Closing non-active tab keeps active tab 1.
+    assert s.close_tab(WindowId.main(), 3u64)
+    assert s.active_tab_of(WindowId.main()) == .Some(1u64)
+
+    // Closing active tab 1 falls right to 2; closing 2 leaves main empty and alive.
+    assert s.close_tab(WindowId.main(), 1u64)
+    assert s.active_tab_of(WindowId.main()) == .Some(2u64)
+    assert s.close_tab(WindowId.main(), 2u64)
+    assert s.tab_order_of(WindowId.main()) == []
+    assert s.active_tab_of(WindowId.main()).is_none()
+    assert s.contains_window(WindowId.main())
+    assert s.window_count() == 1u64
+    assert s.command_count_for(.CloseOsWindow) == 0u64
+
+    // Unknown window / unknown tab operations return false.
+    assert !s.open_tab(WindowId.new(99u64), 1u64)
+    assert !s.close_tab(WindowId.main(), 999u64)
+    assert !s.activate_tab(WindowId.main(), 999u64)
+}
+
+test "auxwindows.move_tab_between_windows transfers, deduplicates, reorders, and auto-closes empty aux" {
+    let s = WindowManager.new()
+    assert s.open_tab(WindowId.main(), 10u64)
+    assert s.open_tab(WindowId.main(), 20u64)
+    let aux1 = s.open_aux_window(WindowBounds { x: 50, y: 50, w: 600, h: 400 }, [])
+    assert s.open_tab(aux1, 30u64)
+    assert s.open_tab(aux1, 40u64)
+    assert s.open_tab(aux1, 20u64)
+    assert s.buffer_ref_count(20u64) == 2u64
+
+    // Reorder within aux1: move 20 from index 2 to index 0.
+    assert s.move_tab_between_windows(aux1, aux1, 20u64, 0u64)
+    assert s.tab_order_of(aux1) == [20u64, 30u64, 40u64]
+    assert s.active_tab_of(aux1) == .Some(20u64)
+
+    // Move duplicate 20 from aux1 to Main: Main does not duplicate 20, refcount drops 2 -> 1.
+    assert s.move_tab_between_windows(aux1, WindowId.main(), 20u64, 0u64)
+    assert s.tab_order_of(WindowId.main()) == [10u64, 20u64]
+    assert s.active_tab_of(WindowId.main()) == .Some(20u64)
+    assert s.tab_order_of(aux1) == [30u64, 40u64]
+    assert s.buffer_ref_count(20u64) == 1u64
+    assert s.is_lsp_open(20u64)
+
+    // Move 30 into Main at index 1 (between 10 and 20), then move 40 with clamped index 99.
+    assert s.move_tab_between_windows(aux1, WindowId.main(), 30u64, 1u64)
+    assert s.tab_order_of(WindowId.main()) == [10u64, 30u64, 20u64]
+
+    let _ = s.focus_window(aux1)
+    s.clear_commands()
+    assert s.move_tab_between_windows(aux1, WindowId.main(), 40u64, 99u64)
+    assert s.tab_order_of(WindowId.main()) == [10u64, 30u64, 20u64, 40u64]
+    // aux1 became empty and held focus: auto-closed and focus fell back to Main.
+    assert !s.contains_window(aux1)
+    assert s.focused_window() == .Some(WindowId.main())
+    assert s.has_command(.CloseOsWindow, aux1, 0u64)
+    assert s.has_command(.FocusOsWindow, WindowId.main(), 0u64)
+}
+
+test "auxwindows.redock_window returns unique tabs to main, skips duplicates, and closes aux" {
+    let s = WindowManager.new()
+    assert s.open_tab(WindowId.main(), 1u64)
+    assert s.open_tab(WindowId.main(), 2u64)
+    let aux = s.open_aux_window(WindowBounds { x: 100, y: 100, w: 600, h: 400 }, [])
+    assert s.open_tab(aux, 2u64)
+    assert s.open_tab(aux, 3u64)
+    assert s.open_tab(aux, 4u64)
+    s.clear_commands()
+
+    assert !s.redock_window(WindowId.main())
+    assert !s.redock_window(WindowId.new(77u64))
+    assert s.redock_window(aux)
+
+    assert !s.contains_window(aux)
+    assert s.window_count() == 1u64
+    assert s.tab_order_of(WindowId.main()) == [1u64, 2u64, 3u64, 4u64]
+    assert s.buffer_ref_count(2u64) == 1u64
+    assert s.buffer_ref_count(3u64) == 1u64
+    assert s.buffer_ref_count(4u64) == 1u64
+    assert s.is_lsp_open(2u64) && s.is_lsp_open(3u64) && s.is_lsp_open(4u64)
+    assert s.focused_window() == .Some(WindowId.main())
+    assert s.has_command(.CloseOsWindow, aux, 0u64)
+    assert s.command_count_for(.ReleaseLspBuffer) == 0u64
+}
+
+test "auxwindows.redock_all merges all auxiliary windows back into main in window order" {
+    let s = WindowManager.new()
+    assert s.open_tab(WindowId.main(), 1u64)
+    assert s.open_tab(WindowId.main(), 2u64)
+    assert s.open_tab(WindowId.main(), 3u64)
+    let aux1 = s.detach_tab(WindowId.main(), 2u64, 200, 100, []) ?? WindowId.main()
+    let aux2 = s.detach_tab(WindowId.main(), 3u64, 400, 150, []) ?? WindowId.main()
+    assert !aux1.is_main() && !aux2.is_main()
+    assert s.open_tab(aux1, 4u64)
+    assert s.open_tab(aux2, 5u64)
+    assert s.aux_window_count() == 2u64
+    s.clear_commands()
+
+    let redocked = s.redock_all()
+    assert redocked == 2u64
+    assert s.aux_window_count() == 0u64
+    assert s.window_count() == 1u64
+    assert s.tab_order_of(WindowId.main()) == [1u64, 2u64, 4u64, 3u64, 5u64]
+    assert s.command_count_for(.CloseOsWindow) == 2u64
+    assert s.focused_window() == .Some(WindowId.main())
+}
+
+test "auxwindows.close_window releases only unshared buffers and falls back MRU focus" {
+    let s = WindowManager.new()
+    assert s.open_tab(WindowId.main(), 10u64)
+    let aux1 = s.open_aux_window(WindowBounds { x: 100, y: 100, w: 500, h: 400 }, [])
+    let aux2 = s.open_aux_window(WindowBounds { x: 200, y: 200, w: 500, h: 400 }, [])
+    assert s.open_tab(aux1, 10u64)
+    assert s.open_tab(aux1, 20u64)
+    assert s.open_tab(aux2, 30u64)
+    // Make MRU order: aux1 (most recent), aux2, Main.
+    assert s.focus_window(aux2)
+    assert s.focus_window(aux1)
+    assert s.mru_order() == [aux1, aux2, WindowId.main()]
+
+    assert !s.close_window(WindowId.main())
+    s.clear_commands()
+    assert s.close_window(aux1)
+    assert !s.contains_window(aux1)
+    // Buffer 10 is still in Main (not released); buffer 20 was only in aux1 (released).
+    assert s.is_lsp_open(10u64) && s.buffer_ref_count(10u64) == 1u64
+    assert !s.is_lsp_open(20u64) && s.buffer_ref_count(20u64) == 0u64
+    assert s.has_command(.ReleaseLspBuffer, aux1, 20u64)
+    assert !s.has_command(.ReleaseLspBuffer, aux1, 10u64)
+    assert s.has_command(.CloseOsWindow, aux1, 0u64)
+    // Focus falls back to aux2 (next in MRU), not Main.
+    assert s.focused_window() == .Some(aux2)
+    assert s.mru_order() == [aux2, WindowId.main()]
+}
+
+test "auxwindows.MRU focus order, monotonic ids, properties, and close_empty_aux_windows" {
+    let s = WindowManager.new()
+    let a1 = s.open_aux_window(WindowBounds { x: 10, y: 10, w: 500, h: 400 }, [])
+    let a2 = s.open_aux_window(WindowBounds { x: 20, y: 20, w: 500, h: 400 }, [])
+    assert a1 == WindowId.new(1u64) && a2 == WindowId.new(2u64)
+    assert s.mru_order() == [a2, a1, WindowId.main()]
+
+    assert s.set_always_on_top(a1, true)
+    assert s.is_always_on_top(a1) && !s.is_always_on_top(a2)
+    assert s.set_title(a1, "Inspector")
+    assert s.title_of(a1) == "Inspector"
+    assert s.set_bounds(a1, WindowBounds { x: -3000, y: 50, w: 500, h: 400 }, two_monitors())
+    assert s.bounds_of(a1) == .Some(WindowBounds { x: -1920, y: 50, w: 500, h: 400, maximized: false })
+
+    // Give a1 a tab so only a2 is empty, then close empty aux windows; main stays alive even empty.
+    assert s.open_tab(a1, 5u64)
+    assert s.focus_window(WindowId.main())
+    assert s.mru_order() == [WindowId.main(), a2, a1]
+    assert s.close_empty_aux_windows() == 1u64
+    assert !s.contains_window(a2)
+    assert s.contains_window(a1) && s.contains_window(WindowId.main())
+
+    // Next allocated id never reuses 2.
+    let a3 = s.open_aux_window(WindowBounds { x: 30, y: 30, w: 500, h: 400 }, [])
+    assert a3 == WindowId.new(3u64)
+}
+
+test "auxwindows.JSON layout persistence round-trips state, negative monitors, revisions, and MRU focus" {
+    let mons = two_monitors()
+    let s = WindowManager.new_with(WindowBounds { x: 40, y: 40, w: 1200, h: 800 })
+    assert s.open_tab(WindowId.main(), 10u64)
+    assert s.open_tab(WindowId.main(), 20u64)
+    assert s.activate_tab(WindowId.main(), 10u64)
+    let aux = s.detach_tab(WindowId.main(), 20u64, -1500, 120, mons.clone()) ?? WindowId.main()
+    assert !aux.is_main()
+    assert s.open_tab(aux, 10u64)
+    assert s.set_always_on_top(aux, true)
+    assert s.set_title(aux, "Floating Docs")
+    assert s.set_bounds(aux, WindowBounds { x: -1500, y: 120, w: 900, h: 640, maximized: true }, mons.clone())
+    assert s.sync_buffer_revision(10u64, 9u64)
+    assert s.sync_buffer_revision(20u64, 3u64)
+    assert s.focus_window(WindowId.main())
+
+    let json = s.to_layout_json()
+    let restored_opt = WindowManager.from_layout_json(json, mons)
+    assert restored_opt is .Some(_)
+    let r = restored_opt ?? WindowManager.new()
+
+    assert r.window_count() == 2u64
+    assert r.bounds_of(WindowId.main()) == .Some(WindowBounds { x: 40, y: 40, w: 1200, h: 800, maximized: false })
+    assert r.bounds_of(aux) == .Some(WindowBounds { x: -1500, y: 120, w: 900, h: 640, maximized: true })
+    assert r.tab_order_of(WindowId.main()) == [10u64]
+    assert r.tab_order_of(aux) == [20u64, 10u64]
+    assert r.active_tab_of(aux) == .Some(10u64)
+    assert r.is_always_on_top(aux)
+    assert r.title_of(aux) == "Floating Docs"
+    assert r.buffer_ref_count(10u64) == 2u64 && r.buffer_revision(10u64) == 9u64 && r.is_lsp_open(10u64)
+    assert r.buffer_ref_count(20u64) == 1u64 && r.buffer_revision(20u64) == 3u64 && r.is_lsp_open(20u64)
+    assert r.focused_window() == .Some(WindowId.main())
+    assert r.mru_order() == [WindowId.main(), aux]
+    assert r.has_command(.CreateOsWindow, aux, 0u64)
+    assert r.has_command(.FocusOsWindow, WindowId.main(), 0u64)
+    // Next window id continues past restored max id.
+    let next_aux = r.open_aux_window(WindowBounds { x: 0, y: 0, w: 500, h: 400 }, [])
+    assert next_aux == WindowId.new(2u64)
+}
+
+test "auxwindows.JSON restore clamps aux onto currently connected monitors, prunes empty aux, and strips BOM" {
+    let two = two_monitors()
+    let s = WindowManager.new()
+    assert s.open_tab(WindowId.main(), 1u64)
+    let aux1 = s.detach_tab(WindowId.main(), 1u64, -1400, 100, two) ?? WindowId.main()
+    assert !aux1.is_main()
+    let empty_aux = s.open_aux_window(WindowBounds { x: 100, y: 100, w: 500, h: 400 }, [])
+    let raw_json = s.to_layout_json()
+    let json = "\u{FEFF}${raw_json}"
+
+    // Secondary -1920 monitor is now disconnected: only primary [0, 0, 1920, 1080] remains.
+    let primary_only: Vec<Monitor> = [Monitor { x: 0, y: 0, w: 1920, h: 1080 }]
+    let r_opt = parse_layout_json(json, primary_only)
+    assert r_opt is .Some(_)
+    let r = r_opt ?? WindowManager.new()
+    // Empty aux (was focused) is pruned and focus falls back to Main; aux1 is clamped onto primary.
+    assert r.contains_window(WindowId.main())
+    assert r.contains_window(aux1)
+    assert !r.contains_window(empty_aux)
+    assert r.bounds_of(aux1) == .Some(WindowBounds { x: 0, y: 100, w: DEFAULT_AUX_WIDTH, h: DEFAULT_AUX_HEIGHT, maximized: false })
+    assert r.focused_window() == .Some(WindowId.main())
+}
+
+test "auxwindows.JSON restore rejects malformed, wrong version/kind, unknown fields, and corrupt invariants" {
+    assert parse_layout_json("not json", []).is_none()
+    assert parse_layout_json("{}", []).is_none()
+    assert parse_layout_json("{\"kind\":\"other\",\"version\":1,\"windows\":[{\"id\":0,\"x\":0,\"y\":0,\"w\":800,\"h\":600}]}", []).is_none()
+    assert parse_layout_json("{\"kind\":\"aorta.auxwindows\",\"version\":99,\"windows\":[{\"id\":0,\"x\":0,\"y\":0,\"w\":800,\"h\":600}]}", []).is_none()
+    // Unknown field denied.
+    assert parse_layout_json("{\"kind\":\"aorta.auxwindows\",\"version\":1,\"extra\":1,\"windows\":[{\"id\":0,\"x\":0,\"y\":0,\"w\":800,\"h\":600}]}", []).is_none()
+    // Missing main window (only id 1).
+    assert parse_layout_json("{\"kind\":\"aorta.auxwindows\",\"version\":1,\"windows\":[{\"id\":1,\"x\":0,\"y\":0,\"w\":800,\"h\":600,\"tab_order\":[1]}]}", []).is_none()
+    // Duplicate window id.
+    assert parse_layout_json("{\"kind\":\"aorta.auxwindows\",\"version\":1,\"windows\":[{\"id\":0,\"x\":0,\"y\":0,\"w\":800,\"h\":600},{\"id\":0,\"x\":0,\"y\":0,\"w\":800,\"h\":600}]}", []).is_none()
+    // Duplicate tab within one window.
+    assert parse_layout_json("{\"kind\":\"aorta.auxwindows\",\"version\":1,\"windows\":[{\"id\":0,\"x\":0,\"y\":0,\"w\":800,\"h\":600,\"tab_order\":[5,5]}]}", []).is_none()
+    // Active tab not present in window's tab_order.
+    assert parse_layout_json("{\"kind\":\"aorta.auxwindows\",\"version\":1,\"windows\":[{\"id\":0,\"x\":0,\"y\":0,\"w\":800,\"h\":600,\"tab_order\":[5],\"active_tab\":9}]}", []).is_none()
+    // Non-positive dimensions.
+    assert parse_layout_json("{\"kind\":\"aorta.auxwindows\",\"version\":1,\"windows\":[{\"id\":0,\"x\":0,\"y\":0,\"w\":0,\"h\":600}]}", []).is_none()
+    // Duplicate buffer record.
+    assert parse_layout_json("{\"kind\":\"aorta.auxwindows\",\"version\":1,\"windows\":[{\"id\":0,\"x\":0,\"y\":0,\"w\":800,\"h\":600}],\"buffers\":[{\"buf_id\":1,\"revision\":1},{\"buf_id\":1,\"revision\":2}]}", []).is_none()
+}
+
+test "auxwindows.drop near a seam stays on the display under the pointer" {
+    let s = WindowManager.new()
+    let main = WindowId.main()
+    assert s.open_tab(main, 7u64)
+    let left = s.detach_tab(main, 7u64, -1, 100, three_monitors_with_top()) ?? main
+    assert s.bounds_of(left) == .Some(WindowBounds { x: -800, y: 100, w: 800, h: 600 })
+    let top = s.detach_tab(left, 7u64, 500, -1, three_monitors_with_top()) ?? main
+    assert s.bounds_of(top) == .Some(WindowBounds { x: 500, y: -600, w: 800, h: 600 })
+    assert s.command_count_for(.OpenLspBuffer) == 1u64
+    assert s.command_count_for(.ReleaseLspBuffer) == 0u64
+}
+
+test "auxwindows.one LSP change per revision even with duplicate notifications and shared views" {
+    let s = WindowManager.new()
+    let main = WindowId.main()
+    let aux = s.open_aux_window(WindowBounds { x: 20, y: 40, w: 900, h: 700 }, [])
+    assert s.open_tab(main, 0u64)
+    assert s.open_tab(aux, 0u64)
+    assert s.open_tab(aux, 0u64)
+    assert s.command_count_for(.OpenLspBuffer) == 1u64
+    s.clear_commands()
+    assert s.sync_buffer_revision(0u64, 5u64)
+    assert !s.sync_buffer_revision(0u64, 5u64)
+    assert !s.sync_buffer_revision(0u64, 3u64)
+    assert s.buffer_revision(0u64) == 5u64
+    assert s.command_count_for(.ChangeLspBuffer) == 1u64
+    assert s.command_count_for(.SyncBufferRev) == 2u64
+    assert s.close_tab(main, 0u64)
+    assert s.command_count_for(.ReleaseLspBuffer) == 0u64
+    assert s.close_window(aux)
+    assert s.has_command(.ReleaseLspBuffer, aux, 0u64)
+    assert s.command_count_for(.ReleaseLspBuffer) == 1u64
+    s.clear_commands()
+    assert s.note_buffer_changed(0u64) == 0u64
+    assert s.command_count() == 0u64
+    assert s.open_tab(main, 0u64)
+    assert s.command_count_for(.OpenLspBuffer) == 1u64
+    assert s.buffer_revision(0u64) == 5u64
+}
+
+test "auxwindows.restore opens each live buffer once and synchronizes each view before focus" {
+    let s = WindowManager.new()
+    let main = WindowId.main()
+    assert s.open_tab(main, 1u64)
+    assert s.open_tab(main, 2u64)
+    assert s.close_tab(main, 2u64)
+    let aux = s.open_aux_window(WindowBounds { x: 10, y: 20, w: 600, h: 400 }, [])
+    assert s.open_tab(aux, 1u64)
+    assert s.sync_buffer_revision(1u64, 8u64)
+    let r = parse_layout_json(s.to_layout_json(), []) ?? WindowManager.new()
+    assert r.command_count_for(.OpenLspBuffer) == 1u64
+    assert r.command_count_for(.ChangeLspBuffer) == 0u64
+    assert r.command_count_for(.SyncBufferRev) == 2u64
+    assert r.has_command(.SyncBufferRev, main, 1u64)
+    assert r.has_command(.SyncBufferRev, aux, 1u64)
+    assert r.buffer_revision(1u64) == 8u64
+    assert !r.is_lsp_open(2u64)
+    assert r.last_command() == .Some(WindowCommand { kind: .FocusOsWindow, window: aux })
+    r.clear_commands()
+    assert r.redock_window(aux)
+    assert r.buffer_ref_count(1u64) == 1u64
+    assert r.command_count_for(.OpenLspBuffer) == 0u64
+    assert r.command_count_for(.ReleaseLspBuffer) == 0u64
+}
+
+test "auxwindows.invalid transfers are atomic and extreme insertion indices append" {
+    let s = WindowManager.new()
+    let main = WindowId.main()
+    assert s.open_tab(main, 1u64)
+    assert s.open_tab(main, 2u64)
+    let aux = s.detach_tab(main, 2u64, 0, 0, []) ?? main
+    s.clear_commands()
+    assert !s.move_tab_between_windows(main, WindowId.new(55u64), 1u64, 0u64)
+    assert !s.move_tab_between_windows(main, aux, 2u64, 0u64)
+    assert s.command_count() == 0u64
+    assert s.tab_order_of(main) == [1u64]
+    assert s.move_tab_between_windows(main, aux, 1u64, std.u64.MAX)
+    assert s.tab_order_of(aux) == [2u64, 1u64]
+    assert s.move_tab_between_windows(aux, aux, 2u64, std.u64.MAX)
+    assert s.tab_order_of(aux) == [1u64, 2u64]
+    assert s.redock_all() == 1u64
+    assert s.tab_order_of(main) == [1u64, 2u64]
+    assert s.has_command(.SyncBufferRev, main, 1u64)
+    assert s.has_command(.SyncBufferRev, main, 2u64)
+    assert s.command_count_for(.ReleaseLspBuffer) == 0u64
+}
+
+test "auxwindows.restore refuses unsafe counters and handles extreme stored positions" {
+    assert parse_layout_json("{\"kind\":\"aorta.auxwindows\",\"version\":1,\"next_id\":18446744073709551615,\"windows\":[{\"id\":0,\"x\":0,\"y\":0,\"w\":800,\"h\":600}]}", []).is_none()
+    assert parse_layout_json("{\"kind\":\"aorta.auxwindows\",\"version\":1,\"focus_clock\":18446744073709551615,\"windows\":[{\"id\":0,\"x\":0,\"y\":0,\"w\":800,\"h\":600}]}", []).is_none()
+    let raw = "{\"kind\":\"aorta.auxwindows\",\"version\":1,\"windows\":[{\"id\":0,\"x\":9223372036854775807,\"y\":-9223372036854775808,\"w\":800,\"h\":600}]}"
+    let r = parse_layout_json(raw, [Monitor { x: 0, y: 0, w: 1200, h: 800 }]) ?? WindowManager.new()
+    assert r.bounds_of(WindowId.main()) == .Some(WindowBounds { x: 400, y: 0, w: 800, h: 600 })
+}

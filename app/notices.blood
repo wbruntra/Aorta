@@ -17,26 +17,75 @@ pub struct AskAnswered {
 pub fn notices_look(pal: aorta.themes.Palette) -> aorta.notices.Look {
     if pal.name == "Dark 2026" { return aorta.notices.Look.dark_2026() }
     if pal.name == "Light 2026" { return aorta.notices.Look.light_2026() }
+    if pal.name == "Dark Modern" { return aorta.notices.Look.dark_modern() }
     let accent = col(pal.accent)
     let warning = if pal.dark { ui.Color.from_rgb(0xCCA700, 1.0) } else { ui.Color.from_rgb(0xB69500, 1.0) }
+    let light_ink = ui.Color.from_rgb(0xFFFFFF, 1.0)
+    let dark_ink = ui.Color.from_rgb(0x121314, 1.0)
+    let text_col = col(pal.text)
+    let use_dark = aorta.chrome.contrast(dark_ink, accent) >= aorta.chrome.contrast(light_ink, accent)
+    let button_fg = if use_dark { dark_ink } else { light_ink }
+    let button_hover = if aorta.chrome.luminance(accent) > 0.6 {
+        ui.Color.mix_srgb(accent, dark_ink, 0.12)
+    } else {
+        ui.Color.mix_srgb(accent, light_ink, 0.12)
+    }
     aorta.notices.Look {
-        ground: col(pal.bg), chrome: col(pal.side), chrome_text: col(pal.text), hover: col(pal.hover)
-        notifications_bg: col(pal.raised), notifications_fg: col(pal.text)
+        ground: col(pal.bg), chrome: col(pal.side), chrome_text: text_col, hover: col(pal.hover)
+        notifications_bg: col(pal.raised), notifications_fg: text_col
         notifications_border: col(pal.edge), center_border: col(pal.edge)
-        header_bg: col(pal.raised), header_fg: col(pal.text)
+        header_bg: col(pal.raised), header_fg: text_col
         error: col(pal.error), warning, info: accent
         description: col(pal.muted)
-        button_bg: accent, button_fg: ui.Color.from_rgb(0xFFFFFF, 1.0)
-        button_hover: ui.Color.mix_srgb(accent, ui.Color.from_rgb(0xFFFFFF, 1.0), 0.1)
+        button_bg: accent, button_fg
+        button_hover
         button_border: accent
-        button2_bg: ui.Color.clear(), button2_fg: col(pal.text)
+        button2_bg: ui.Color.clear(), button2_fg: text_col
         button2_hover: col(pal.hover), button2_border: col(pal.edge)
-        focus: col(pal.select), progress: accent, icon: col(pal.text)
+        focus: accent, progress: accent, icon: text_col
         toolbar_hover: col(pal.hover), link: accent
-        widget_bg: col(pal.raised), widget_border: col(pal.edge), widget_fg: col(pal.text)
+        widget_bg: col(pal.raised), widget_border: col(pal.edge), widget_fg: text_col
         dialog_error: col(pal.error), dialog_warning: warning, dialog_info: accent
         input_bg: col(pal.bg), input_border: col(pal.edge)
     }
+}
+
+/// Opaque left-edge severity stripe ink for a toast card in the active palette.
+pub fn notice_toast_accent(pal: aorta.themes.Palette, severity: aorta.notices.Severity) -> ui.Color {
+    aorta.notices.severity_accent(notices_look(pal), severity)
+}
+
+/// Severity stripe rectangle flush to the left edge of `card`.
+pub fn notice_toast_accent_rect(card: ui.Rect) -> ui.Rect {
+    aorta.notices.accent_rect(card)
+}
+
+/// Notification center header count badge label (`""` when empty, `"99+"` past 99).
+pub fn notice_center_badge_label(s: App) -> str {
+    aorta.notices.count_badge_label(s.look.notes.count())
+}
+
+/// Notification center header count badge width in points (`0.0` when empty).
+pub fn notice_center_badge_width(s: App) -> f32 {
+    aorta.notices.count_badge_width(s.look.notes.count())
+}
+
+/// True when the notification center renders its empty state.
+pub fn notice_center_is_empty(s: App) -> bool {
+    s.look.notes.count() == 0u64
+}
+
+/// Dialog button colours `(bg, fg, hover, border)` sharing the polished notices hierarchy
+/// and explicit keyboard focus rim.
+pub fn notice_dialog_button_colors(pal: aorta.themes.Palette, primary: bool, focused: bool) -> (ui.Color, ui.Color, ui.Color, ui.Color) {
+    let look = notices_look(pal)
+    let surface = look.widget_bg.with_alpha(1.0)
+    (
+        aorta.notices.dialog_button_color(primary, look),
+        aorta.notices.button_fg_for(primary, look),
+        aorta.notices.button_hover_for(primary, surface, look),
+        aorta.notices.dialog_button_border(primary, focused, look),
+    )
 }
 
 // ---- Asking questions ----------------------------------------------------------------------
@@ -807,5 +856,126 @@ test "frame sync keeps notification and hover state across redraw updates" {
         assert s.look.hovers.is_shown() && s.look.hovers.shown_text() == "Explorer (Ctrl+Shift+E)"
         s.sync_frame()
         assert s.look.notes.count() == 1 && s.look.hovers.is_shown()
+    }
+}
+
+test "notices look wires distinct severity stripes, buttons and focus rim across themes" {
+    let custom = aorta.themes.Palette {
+        bg: aorta.themes.rgb(0xF8F8F8), side: aorta.themes.rgb(0xEFEFEF), raised: aorta.themes.rgb(0xFFFFFF)
+        hover: aorta.themes.rgb(0xE4E4E4), edge: aorta.themes.rgb(0xCCCCCC), row: aorta.themes.rgb(0xF2F2F2)
+        text: aorta.themes.rgb(0x121314), muted: aorta.themes.rgb(0x555555), faint: aorta.themes.rgb(0x888888)
+        accent: aorta.themes.rgb(0xF2E28A), select: aorta.themes.rgb(0xD8D8D8), r#match: aorta.themes.rgb(0xFFE082)
+        error: aorta.themes.rgb(0xB3261E)
+        tones: [aorta.themes.rgb(0x111111); 14]
+        name: "Custom Light", dark: false
+    }
+    let pals = [aorta.themes.dark_2026(), aorta.themes.light_2026(), aorta.themes.dark_modern(), custom.clone()]
+    for i in 0..pals.len() {
+        let pal = pals[i]
+        let look = notices_look(pal)
+        assert notice_toast_accent(pal, .Error) == look.error.with_alpha(1.0)
+        assert notice_toast_accent(pal, .Warning) == look.warning.with_alpha(1.0)
+        assert notice_toast_accent(pal, .Info) == look.info.with_alpha(1.0)
+        let (pbg, pfg, phover, pborder) = notice_dialog_button_colors(pal, true, false)
+        let (sbg, _sfg, shover, sborder) = notice_dialog_button_colors(pal, false, false)
+        let (_fbg, _ffg, _fh, pfborder) = notice_dialog_button_colors(pal, true, true)
+        let (_sfbg, _sffg, _sfh, sfborder) = notice_dialog_button_colors(pal, false, true)
+        assert pbg != sbg && pbg.a == 1.0 && sbg.a == 1.0
+        assert aorta.chrome.contrast(pfg, pbg) >= 4.5
+        assert phover != pbg && shover != sbg
+        assert pborder.a == 1.0 && sborder.a == 1.0
+        assert pfborder == look.focus.with_alpha(1.0)
+        assert sfborder == look.focus.with_alpha(1.0)
+    }
+    assert notices_look(aorta.themes.dark_modern()).button_bg == ui.Color.from_rgb(0x0078D4, 1.0)
+    assert notices_look(custom).focus == col(custom.accent)
+    assert aorta.notices.DIALOG_FOCUS_BORDER_W == 2.0
+    let stripe = notice_toast_accent_rect(ui.Rect { x: 12.0, y: 24.0, w: 450.0, h: 34.0 })
+    assert stripe.x == 12.0 && stripe.y == 24.0 && stripe.w == aorta.notices.TOAST_ACCENT_WIDTH && stripe.h == 34.0
+}
+
+test "toast scene draws severity stripe aligned with the card and icon mark" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.say("Could not save notes.txt", true)
+        let key = s.look.notes.shown_toast_keys()[0]
+        assert s.look.notes.model.items[0].severity is .Error
+        let w = ui.Scene.open<Msg>(512u64, 1200.0, 780.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let at = ui.key("root").child("toasts")
+        let row = aorta.notices.toast_row_id(at, key)
+        let card_id = row.child("card")
+        let .Some(card) = w.rect_of(card_id) else { assert false; return }
+        let .Some(accent) = w.rect_of(card_id.child("accent_layer").child("accent")) else { assert false; return }
+        assert (accent.x - card.x).abs() < 0.01
+        assert (accent.y - card.y).abs() < 0.01
+        assert (accent.w - aorta.notices.TOAST_ACCENT_WIDTH).abs() < 0.01
+        assert (accent.h - card.h).abs() < 0.01
+        let .Some(glyph) = w.rect_of(card_id.child("content").child("main").child("mark").child("glyph")) else { assert false; return }
+        assert glyph.x >= card.x + aorta.notices.TOAST_ACCENT_WIDTH
+    }
+}
+
+test "notification center scene renders count badge when populated and empty state when clear" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        assert notice_center_is_empty(s)
+        assert notice_center_badge_label(s) == ""
+        assert notice_center_badge_width(s) == 0.0
+        s.look.notes.center_visible = true
+        let w_empty = ui.Scene.open<Msg>(512u64, 1200.0, 780.0)
+        let sh1 = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w_empty.step_with(s, mut sh1, text, draw)
+        let at = ui.key("root").child("notices")
+        let panel = at.child("place").child("line").child("panel")
+        assert w_empty.rect_of(panel.child("header").child("badge_box").child("badge")) is .None
+        let .Some(empty_box) = w_empty.rect_of(panel.child("empty_state")) else { assert false; return }
+        assert (empty_box.h - aorta.notices.CENTER_EMPTY_HEIGHT).abs() < 0.01
+        assert w_empty.rect_of(panel.child("empty_state").child("empty_icon")) is .Some(_)
+        assert w_empty.rect_of(panel.child("empty_state").child("empty_title")) is .Some(_)
+        assert w_empty.rect_of(panel.child("empty_state").child("empty_hint")) is .Some(_)
+
+        // Populate notifications and reopen the center: badge appears and empty state disappears.
+        s.look.notes.center_visible = false
+        let _ = s.look.notes.add(aorta.notices.Notification.new(.Info, "Build ready"), 0)
+        let _ = s.look.notes.add(aorta.notices.Notification.new(.Warning, "Unused import"), 10)
+        let _ = s.look.notes.apply(.ShowList, 20)
+        assert !notice_center_is_empty(s)
+        assert notice_center_badge_label(s) == "2"
+        assert notice_center_badge_width(s) == aorta.notices.CENTER_BADGE_MIN_WIDTH
+        let w_full = ui.Scene.open<Msg>(512u64, 1200.0, 780.0)
+        let sh2 = ui.Window.headless(.Dark)
+        let _ = w_full.step_with(s, mut sh2, text, draw)
+        let .Some(badge) = w_full.rect_of(panel.child("header").child("badge_box").child("badge")) else { assert false; return }
+        assert (badge.h - aorta.notices.CENTER_BADGE_HEIGHT).abs() < 0.01
+        assert w_full.rect_of(panel.child("header").child("badge_box").child("badge").child("badge_label")) is .Some(_)
+        assert w_full.rect_of(aorta.notices.center_header_id(at, "hdr_clear")) is .Some(_)
+        assert w_full.rect_of(panel.child("empty_state")) is .None
+    }
+}
+
+test "dialog scene exposes button hierarchy, close button and safe default focus rim target" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.file_op = .ConfirmRecycle { path: "C:\\work\\draft.txt" }
+        s.sync_frame()
+        let at = ui.key("root").child("dialog")
+        // Destructive recycle dialog focuses Cancel (index 1) rather than the destructive action.
+        assert aorta.notices.dialog_focus_id(s.look.dialogs, at) == .Some(aorta.notices.dialog_button_id(at, 1u64))
+        let w = ui.Scene.open<Msg>(512u64, 1200.0, 780.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let .Some(panel) = w.rect_of(aorta.notices.dialog_panel_id(at)) else { assert false; return }
+        let .Some(b0) = w.rect_of(aorta.notices.dialog_button_id(at, 0u64)) else { assert false; return }
+        let .Some(b1) = w.rect_of(aorta.notices.dialog_button_id(at, 1u64)) else { assert false; return }
+        let .Some(close) = w.rect_of(aorta.notices.dialog_close_id(at)) else { assert false; return }
+        assert panel.w >= 450.0
+        assert b0.h == 26.0 && b1.h == 26.0 && b0.y == b1.y
+        assert b0.x < b1.x
+        assert close.x + close.w <= panel.x + panel.w + 0.01
     }
 }

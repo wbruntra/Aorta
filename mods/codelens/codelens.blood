@@ -1,0 +1,306 @@
+/// CodeLens anchors use zero-based LSP lines and columns. Virtual rows never enter the buffer.
+namespace aorta.codelens
+
+@derive(Eq)
+pub struct CodeLensItem {
+    pub line: u64 = 0
+    pub start_col: u64 = 0
+    pub end_col: u64 = 0
+    pub title: str = ""
+    pub command_id: str = ""
+    pub args_json: str = "[]"
+    pub resolved: bool = false
+    pub data_json: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct HitSpan {
+    pub x: f32
+    pub w: f32
+    pub lens_index: u64
+}
+
+pub struct LensRow {
+    pub line: u64
+    pub height: f32
+    pub text: str
+    pub spans: Vec<HitSpan>
+}
+
+/// Row-local pixels. The separator, right edges, and labels without commands are inert.
+pub fn LensRow.hit(row: LensRow, x: f32) -> Option<u64> {
+    for span in row.spans {
+        if x >= span.x && x < span.x + span.w { return .Some(span.lens_index) }
+    }
+    .None
+}
+
+/// Keep server indices stable across reordering, shifts and resolution.
+pub struct CodeLensStore {
+    priv rev: u64 = 0
+    priv items: Vec<CodeLensItem> = []
+    priv order: Vec<u64> = []
+}
+
+pub fn CodeLensStore.new() -> CodeLensStore { CodeLensStore {} }
+pub fn CodeLensStore.rev(s: CodeLensStore) -> u64 { s.rev }
+pub fn CodeLensStore.len(s: CodeLensStore) -> u64 { s.items.len() }
+
+pub fn CodeLensStore.item(s: CodeLensStore, index: u64) -> Option<CodeLensItem> {
+    if index >= s.items.len() { return .None }
+    .Some(s.items[index].clone())
+}
+
+priv fn sort_indices(mut order: Vec<u64>, items: Vec<CodeLensItem>) {
+    order.sort_by { a: u64, b: u64 =>
+        let left: view CodeLensItem = items[a]
+        let right: view CodeLensItem = items[b]
+        if left.line != right.line { left.line.cmp(right.line) }
+        else if left.start_col != right.start_col { left.start_col.cmp(right.start_col) }
+        else if left.end_col != right.end_col { left.end_col.cmp(right.end_col) }
+        else { a.cmp(b) }
+    }
+}
+
+/// A successful empty refresh clears the document. Ignore late replies from earlier revisions.
+pub fn CodeLensStore.accept(mut s: CodeLensStore, rev: u64, move items: Vec<CodeLensItem>) -> bool {
+    if rev < s.rev { return false }
+    let order: Vec<u64> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { order.push(i) }
+    sort_indices(mut order, items)
+    s.rev = rev
+    s.items = move items
+    s.order = move order
+    true
+}
+
+priv fn lower_bound(s: CodeLensStore, line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.order.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if s.items[s.order[mid]].line < line { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// One call per document revision, including edits that do not change the line count.
+/// Replaced lines keep their relative positions where possible. Pin deleted anchors to the
+/// splice, then let the next server refresh decide which lenses no longer exist.
+pub fn CodeLensStore.apply_line_edit(mut s: CodeLensStore, start_line: u64, removed_lines: u64, inserted_lines: u64) {
+    s.rev = s.rev.saturating_add(1u64)
+    if removed_lines == inserted_lines { return }
+    let first = lower_bound(s, start_line)
+    let merged = false
+    let previous: u64 = 0
+    for k in first..s.order.len() {
+        let index = s.order[k]
+        let old = s.items[index].line
+        let offset = old - start_line
+        let target = if offset < removed_lines {
+            start_line + std.num.min<u64>(offset, inserted_lines.saturating_sub(1u64))
+        } else {
+            start_line.saturating_add(inserted_lines).saturating_add(offset - removed_lines)
+        }
+        if k > first && previous != old && s.items[s.order[k - 1u64]].line == target {
+            merged = true
+        }
+        previous = old
+        s.items[index].line = target
+    }
+    // The mapping is monotone. Only newly coalesced lines can disturb column order.
+    if merged { sort_indices(mut s.order, s.items) }
+}
+
+pub fn CodeLensStore.pending_resolve_in_viewport(s: CodeLensStore, first_line: u64, last_line: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in lower_bound(s, first_line)..s.order.len() {
+        let index = s.order[k]
+        if s.items[index].line > last_line { break }
+        if !s.items[index].resolved { out.push(index) }
+    }
+    out
+}
+
+/// Match the original request as well as the revision. Same-revision refreshes can reuse indices.
+pub fn CodeLensStore.accept_resolve(mut s: CodeLensStore, rev: u64, index: u64, sent: CodeLensItem, result: CodeLensItem) -> bool {
+    if s.rev != rev || index >= s.items.len() || sent.resolved || !result.resolved { return false }
+    if s.items[index] != sent || result.line != sent.line || result.start_col != sent.start_col || result.end_col != sent.end_col {
+        return false
+    }
+    s.items[index].title = result.title.clone()
+    s.items[index].command_id = result.command_id.clone()
+    s.items[index].args_json = result.args_json.clone()
+    s.items[index].resolved = true
+    true
+}
+
+/// Reserve a row even before resolution, so its eventual title cannot shift the source text.
+pub fn CodeLensStore.height_at(s: CodeLensStore, line: u64, height: f32) -> f32 {
+    let k = lower_bound(s, line)
+    if height > 0.0 && k < s.order.len() && s.items[s.order[k]].line == line { height } else { 0.0 }
+}
+
+/// Append directly into the row, flattening each tab or line break into a single space.
+priv fn append_title(mut text: std.text.Builder, title: str) -> u64 {
+    let begin: u64 = 0
+    let i: u64 = 0
+    let cells: u64 = 0
+    while i < title.len() {
+        let b = title.byte(i)
+        if b == 9u8 || b == 10u8 || b == 13u8 {
+            text.push_str(title[begin..i])
+            text.push_byte(32u8)
+            cells += title[begin..i].str_width() + 1u64
+            if b == 13u8 && i + 1u64 < title.len() && title.byte(i + 1u64) == 10u8 { i += 1u64 }
+            begin = i + 1u64
+        }
+        i += 1u64
+    }
+    text.push_str(title[begin..i])
+    cells + title[begin..i].str_width()
+}
+
+/// Inclusive viewport. Only materialize visible rows, in O(log n + visible lenses + label bytes).
+pub fn CodeLensStore.layout(s: CodeLensStore, first_line: u64, last_line: u64, cell: f32, height: f32) -> Vec<LensRow> {
+    let rows: Vec<LensRow> = []
+    if cell <= 0.0 || height <= 0.0 { return rows }
+    let k = lower_bound(s, first_line)
+    while k < s.order.len() {
+        let line = s.items[s.order[k]].line
+        if line > last_line { break }
+        let spans: Vec<HitSpan> = []
+        let text = std.text.Builder.new()
+        let x: f32 = 0.0
+        while k < s.order.len() && s.items[s.order[k]].line == line {
+            let index = s.order[k]
+            let lens: view CodeLensItem = s.items[index]
+            k += 1u64
+            if lens.title.is_empty() { continue }
+            if !text.is_empty() {
+                text.push_str(" | ")
+                x += 3.0 * cell
+            }
+            let w = append_title(mut text, lens.title).to_f32() * cell
+            if lens.resolved && !lens.command_id.is_empty() && w > 0.0 {
+                spans.push(HitSpan { x, w, lens_index: index })
+            }
+            x += w
+        }
+        rows.push(LensRow { line, height, text: text.finish(), spans })
+    }
+    rows
+}
+
+// JSON-RPC message bodies. Framing and request-id dispatch belong to the transport.
+priv fn request(id: u64, method: str, params: std.json.Value) -> str {
+    let body = std.json.object()
+    body.push("jsonrpc", .Str { value: "2.0" })
+    body.push("id", std.json.Value.from_u64(id))
+    body.push("method", .Str { value: method.clone() })
+    body.push("params", params)
+    body.finish().encode()
+}
+
+pub fn code_lens_request(id: u64, uri: str) -> str {
+    let doc = std.json.object()
+    doc.push("uri", .Str { value: uri.clone() })
+    let params = std.json.object()
+    params.push("textDocument", doc.finish())
+    request(id, "textDocument/codeLens", params.finish())
+}
+
+priv fn position(line: u64, col: u64) -> std.json.Value {
+    let pos = std.json.object()
+    pos.push("line", std.json.Value.from_u64(line))
+    pos.push("character", std.json.Value.from_u64(col))
+    pos.finish()
+}
+
+priv fn parse_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Build params from the lens itself. Opaque data may be any JSON value, including null.
+/// Reparse stored fragments so malformed caller input cannot change the JSON-RPC envelope.
+pub fn resolve_request(id: u64, lens: CodeLensItem) -> str {
+    let range = std.json.object()
+    range.push("start", position(lens.line, lens.start_col))
+    range.push("end", position(lens.line, lens.end_col))
+    let params = std.json.object()
+    params.push("range", range.finish())
+    if !lens.data_json.is_empty() {
+        if parse_json(lens.data_json) is .Some(data) { params.push("data", data) }
+    }
+    if lens.resolved {
+        let cmd = std.json.object()
+        cmd.push("title", .Str { value: lens.title.clone() })
+        cmd.push("command", .Str { value: lens.command_id.clone() })
+        if parse_json(lens.args_json) is .Some(args) && args.is_array() { cmd.push("arguments", args) }
+        params.push("command", cmd.finish())
+    }
+    request(id, "codeLens/resolve", params.finish())
+}
+
+priv fn coordinate(pos: std.json.Value, key: str) -> Option<u64> {
+    let .Some(value) = pos.get_view(key) else { return .None }
+    let .Some(n) = value.as_u64() else { return .None }
+    if n > 2147483647u64 { return .None }
+    .Some(n)
+}
+
+priv fn decode_lens(v: std.json.Value) -> Option<CodeLensItem> {
+    let .Some(range) = v.get_view("range") else { return .None }
+    let .Some(start) = range.get_view("start") else { return .None }
+    let .Some(end) = range.get_view("end") else { return .None }
+    let .Some(line) = coordinate(start, "line") else { return .None }
+    let .Some(last) = coordinate(end, "line") else { return .None }
+    let .Some(start_col) = coordinate(start, "character") else { return .None }
+    let .Some(end_col) = coordinate(end, "character") else { return .None }
+    if line != last || end_col < start_col { return .None }
+    let item = CodeLensItem { line, start_col, end_col }
+    if v.get_view("data") is .Some(data) { item.data_json = data.encode() }
+    if v.get_view("command") is .Some(cmd) && !cmd.is_null() {
+        let .Some(title) = cmd.get_view("title") else { return .None }
+        let .Some(command) = cmd.get_view("command") else { return .None }
+        let .Some(label) = title.as_str() else { return .None }
+        let .Some(identifier) = command.as_str() else { return .None }
+        item.title = label
+        item.command_id = identifier
+        if cmd.get_view("arguments") is .Some(args) {
+            if !args.is_array() { return .None }
+            item.args_json = args.encode()
+        }
+        item.resolved = true
+    }
+    .Some(item)
+}
+
+/// Accept a JSON-RPC response or its bare result. An error must never clear a working store.
+priv fn result_value(root: std.json.Value) -> Option<view std.json.Value> {
+    if root.get_view("error") is .Some(_) { return .None }
+    if root.get_view("result") is .Some(value) { return .Some(value) }
+    .Some(root)
+}
+
+/// Null is a successful empty list. Skip malformed entries but preserve valid peers.
+pub fn parse_code_lens_response(text: str) -> Option<Vec<CodeLensItem>> {
+    let .Some(root) = parse_json(text) else { return .None }
+    let .Some(value) = result_value(root) else { return .None }
+    let items: Vec<CodeLensItem> = []
+    if value.is_null() { return .Some(items) }
+    if !value.is_array() { return .None }
+    for i in 0..value.len() {
+        let .Some(v) = value.at_view(i) else { continue }
+        if decode_lens(v) is .Some(item) { items.push(item) }
+    }
+    .Some(items)
+}
+
+pub fn parse_resolve_response(text: str) -> Option<CodeLensItem> {
+    let .Some(root) = parse_json(text) else { return .None }
+    let .Some(value) = result_value(root) else { return .None }
+    let .Some(item) = decode_lens(value) else { return .None }
+    if !item.resolved { return .None }
+    .Some(item)
+}

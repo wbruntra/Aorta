@@ -1,9 +1,18 @@
 /// The app's quick picker: command list, workspace files and what a choice does.
 namespace aorta.app
 
+priv fn append_unique_commands(mut out: Vec<aorta.palette.Command>, mut seen: Map<str, bool>, items: Vec<aorta.palette.Command>) {
+    for c in items {
+        if !seen.contains_str(c.id) {
+            seen.put(c.id.clone(), true)
+            out.push(c.clone())
+        }
+    }
+}
+
 /// Commands offered by Ctrl+Shift+P. Ids match the actions in [[App.run_command]].
 pub fn app_commands() -> Vec<aorta.palette.Command> {
-    [
+    let out: Vec<aorta.palette.Command> = [
         aorta.palette.Command { id: "workbench.action.showAboutDialog", title: "About Aorta", group: "Help" }
         aorta.palette.Command { id: "help.copyDiagnostics", title: "Copy Diagnostics", group: "Help" }
         aorta.palette.Command { id: "help.updateAorta", title: "Help: Update Aorta", group: "Help" }
@@ -90,6 +99,7 @@ pub fn app_commands() -> Vec<aorta.palette.Command> {
         aorta.palette.Command { id: "workbench.action.selectTheme", title: "Preferences: Color Theme", group: "Preferences", shortcut: "Ctrl+K Ctrl+T" }
 
         aorta.palette.Command { id: "workbench.action.importFromVsCode", title: "Preferences: Import from VS Code", group: "Preferences" }
+        aorta.palette.Command { id: "extensions.importFromVsCode", title: "Extensions: Import from VS Code", group: "Extensions" }
         aorta.palette.Command { id: "workbench.action.importSettings", title: "Preferences: Import VS Code Settings", group: "Preferences" }
         aorta.palette.Command { id: "workbench.action.importTheme", title: "Preferences: Import VS Code Theme", group: "Preferences" }
         aorta.palette.Command { id: "preferences.importKeybindings", title: "Preferences: Import VS Code Keybindings", group: "Preferences" }
@@ -233,6 +243,14 @@ pub fn app_commands() -> Vec<aorta.palette.Command> {
         aorta.palette.Command { id: "testing.runAll", title: "Test: Run All Tests", group: "Testing" }
         aorta.palette.Command { id: "workbench.action.terminal.openNativeConsole", title: "Terminal: Open New External Terminal", group: "Terminal" }
     ]
+    let seen = Map.new<str, bool>()
+    for c in out { seen.put(c.id.clone(), true) }
+    append_unique_commands(mut out, mut seen, w18_editor_pro_commands())
+    append_unique_commands(mut out, mut seen, w18_viewers_commands())
+    append_unique_commands(mut out, mut seen, w18_git_pro_commands())
+    append_unique_commands(mut out, mut seen, w18_dev_panels_commands())
+    append_unique_commands(mut out, mut seen, w18_workspace_pro_commands())
+    out
 }
 
 /// Strongest readable ink for `bg`: prefer the theme's own text, else whichever of white or
@@ -384,25 +402,342 @@ pub fn App.advance_index(mut s: App) -> bool needs { std.sys.Fs } {
     s.publish_index(std.perf.now_ns(), step.finished, refresh)
 }
 
-pub fn App.show_palette(mut s: App, prefix: str) needs { std.sys.Fs } {
-    s.palette.set_commands(app_commands())
-    // Every picker query can switch provider (for example `>` then `@fancy`), so the symbol
-    // list must be current whatever prefix opened the picker.
-    s.sync_symbols()
-    s.sync_palette_lines()
-    if s.has_file() {
-        let i = s.active
-        let b = s.bufs[i]
-        // Go to Line and Go to Symbol preview live. Snapshot everything Escape must undo before
-        // the picker can move the caret.
-        let (line, column) = palette_position_of(b, b.caret)
-        s.palette.begin_preview(b.id, b.anchor, b.caret, b.goal, b.top, b.left, line, column)
-    } else {
-        s.palette.clear_preview()
-        s.palette.lines = 0
+const MAX_WS_SYM_FILES: u64 = 64
+const MAX_WS_SYM_PROBES: u64 = 192
+const MAX_WS_SYM_BYTES: u64 = 262_144
+const MAX_WS_SYM_BUF_BYTES: u64 = 524_288
+const MAX_WS_SYMBOLS: u64 = 500
+
+priv fn qa_parse_u64(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let out: u64 = 0
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_u64()
+        if out > (18_446_744_073_709_551_615u64 - d) / 10u64 { return .None }
+        out = out * 10u64 + d
     }
-    if prefix.is_empty() { s.sync_files() }
-    s.palette.show(prefix)
+    .Some(out)
+}
+
+/// Match workspace roots using the same separator and case rules as open buffers.
+priv fn qa_rel_path(root: str, path: str) -> str {
+    if root.is_empty() || path.is_empty() { return path.clone() }
+    let norm_root = root.replace("\\", "/")
+    let norm_path = path.replace("\\", "/")
+    let n = norm_root.len()
+    if norm_root.ends_with("/") { n -= 1 }
+    if norm_path.len() > n && norm_path.byte(n) == 47u8 && aorta.store.same_path(norm_path[0..n], norm_root[0..n]) {
+        return norm_path[n + 1..norm_path.len()].clone()
+    }
+    norm_path
+}
+
+priv fn qa_parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != 47u8 && path.byte(i - 1) != 92u8 { i -= 1 }
+    if i >= 2 { path[0..i - 1].clone() } else { "".clone() }
+}
+
+priv fn qa_mru_key(s: App, b: Buffer) -> str {
+    match b.path {
+        .Some(p) => qa_rel_path(s.root, p)
+        .None => "untitled:${b.id}"
+    }
+}
+
+priv fn qa_mru_rank(s: App, b: Buffer) -> Option<u64> {
+    let rel = qa_mru_key(s, b)
+    for i in 0u64..s.palette.recent_files.len() {
+        let r = s.palette.recent_files[i]
+        if r == rel { return .Some(i) }
+        if b.path is .Some(p) {
+            if r == p || aorta.store.same_path(r, p) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Every Quick Access prefix offered by `?` Help mode.
+pub fn quick_access_help_entries() -> Vec<aorta.palette.HelpEntry> {
+    [
+        aorta.palette.HelpEntry { prefix: ">", description: "Show and Run Commands", command: "" }
+        aorta.palette.HelpEntry { prefix: ":", description: "Go to Line/Column", command: "go.line" }
+        aorta.palette.HelpEntry { prefix: "@", description: "Go to Symbol in Editor", command: "go.symbol" }
+        aorta.palette.HelpEntry { prefix: "#", description: "Go to Symbol in Workspace", command: "" }
+        aorta.palette.HelpEntry { prefix: "view ", description: "Open View", command: "" }
+        aorta.palette.HelpEntry { prefix: "edt ", description: "Open Editors", command: "" }
+        aorta.palette.HelpEntry { prefix: "term ", description: "Active Terminals", command: "" }
+        aorta.palette.HelpEntry { prefix: "?", description: "Quick Access Help", command: "" }
+    ]
+}
+
+/// Workbench views offered by `view ` Open View switcher.
+pub fn quick_access_views() -> Vec<aorta.palette.Command> {
+    [
+        aorta.palette.Command { id: "qa.view.explorer", title: "Explorer", group: "View", shortcut: "Sidebar" }
+        aorta.palette.Command { id: "qa.view.search", title: "Search", group: "View", shortcut: "Sidebar" }
+        aorta.palette.Command { id: "qa.view.scm", title: "Source Control", group: "View", shortcut: "Sidebar" }
+        aorta.palette.Command { id: "qa.view.debug", title: "Run and Debug", group: "View", shortcut: "Sidebar" }
+        aorta.palette.Command { id: "qa.view.extensions", title: "Extensions", group: "View", shortcut: "Sidebar" }
+        aorta.palette.Command { id: "qa.view.terminal", title: "Terminal", group: "View", shortcut: "Panel" }
+        aorta.palette.Command { id: "qa.view.problems", title: "Problems", group: "View", shortcut: "Panel" }
+        aorta.palette.Command { id: "qa.view.outline", title: "Outline", group: "View", shortcut: "Sidebar" }
+        aorta.palette.Command { id: "qa.view.todos", title: "TODOs", group: "View", shortcut: "Sidebar" }
+        aorta.palette.Command { id: "qa.view.bookmarks", title: "Bookmarks", group: "View", shortcut: "Sidebar" }
+        aorta.palette.Command { id: "qa.view.testing", title: "Test Explorer", group: "View", shortcut: "Sidebar" }
+        aorta.palette.Command { id: "qa.view.timeline", title: "Timeline", group: "View", shortcut: "Sidebar" }
+        aorta.palette.Command { id: "qa.view.settings", title: "Settings", group: "View", shortcut: "Modal" }
+    ]
+}
+
+/// Open editor tabs in MRU order (active tab first, then `recent_files` order, then strip order).
+pub fn App.quick_access_editors(s: App) -> Vec<aorta.palette.Command> {
+    let n = s.bufs.len()
+    let used: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u64> = []
+    if s.has_file() {
+        order.push(s.active)
+        used[s.active] = true
+    }
+    // Order remaining open buffers by earliest appearance in `recent_files`.
+    loop {
+        let best_i: Option<u64> = .None
+        let best_rank: u64 = 18_446_744_073_709_551_615u64
+        for i in 0u64..n {
+            if used[i] { continue }
+            if qa_mru_rank(s, s.bufs[i]) is .Some(rank) {
+                if rank < best_rank {
+                    best_rank = rank
+                    best_i = .Some(i)
+                }
+            }
+        }
+        let .Some(idx) = best_i else { break }
+        order.push(idx)
+        used[idx] = true
+    }
+    for i in 0u64..n {
+        if !used[i] { order.push(i) }
+    }
+    let out: Vec<aorta.palette.Command> = Vec.with_capacity(n)
+    for i in order {
+        let b = s.bufs[i]
+        let is_active = s.has_file() && i == s.active
+        let badge = if is_active && b.dirty { "Active · Dirty" }
+            else if is_active { "Active" }
+            else if b.dirty { "Dirty" }
+            else { "" }
+        let group = match b.path {
+            .Some(p) => qa_parent_dir(qa_rel_path(s.root, p))
+            .None => "".clone()
+        }
+        out.push(aorta.palette.Command {
+            id: "qa.edt.${b.id}"
+            title: b.name.clone()
+            group
+            shortcut: badge
+        })
+    }
+    out
+}
+
+/// Active terminals for `term `, plus `Create New Terminal`.
+pub fn App.quick_access_terminals(s: App) -> Vec<aorta.palette.Command> {
+    let n = s.terms.tabs.len()
+    let out: Vec<aorta.palette.Command> = Vec.with_capacity(n + 1)
+    for i in 0u64..n {
+        let id = s.terms.tabs[i].id
+        let name = s.terms.window_title(i)
+        let active = i == s.terms.active
+        let ended = s.terms.tabs[i].life is .Ended
+        let badge = if active && ended { "Active · Ended" }
+            else if active { "Active" }
+            else if ended { "Ended" }
+            else { "" }
+        let group = if n > 1 { "Terminal ${i + 1}" } else { "Terminal" }
+        out.push(aorta.palette.Command {
+            id: "qa.term.${id}"
+            title: name
+            group
+            shortcut: badge
+        })
+    }
+    out.push(aorta.palette.Command {
+        id: "qa.term.new"
+        title: "Create New Terminal"
+        group: "Terminal"
+        shortcut: "New"
+    })
+    out
+}
+
+/// Collect workspace symbols across open buffers, and optionally bounded indexed project files.
+pub fn App.quick_access_workspace_symbols(s: App, include_indexed: bool) -> Vec<aorta.palette.WorkspaceSymbol> needs { std.sys.Fs } {
+    let out: Vec<aorta.palette.WorkspaceSymbol> = []
+    for i in 0u64..s.bufs.len() {
+        if out.len() >= MAX_WS_SYMBOLS { return out }
+        let b = s.bufs[i]
+        if is_welcome_buffer(b) || is_trust_buffer(b) || b.media.preview { continue }
+        if b.len() > MAX_WS_SYM_BUF_BYTES { continue }
+        let target = match b.path {
+            .Some(p) => p.clone()
+            .None => "buf:${b.id}"
+        }
+        let syms = outline_symbols(b.path.clone(), b.full_text())
+        for sym in syms {
+            if out.len() >= MAX_WS_SYMBOLS { return out }
+            out.push(aorta.palette.WorkspaceSymbol {
+                name: sym.name.clone()
+                detail: sym.detail.clone()
+                path: target.clone()
+                line: sym.line
+                column: sym.column
+            })
+        }
+    }
+    if !include_indexed || s.root.is_empty() || out.len() >= MAX_WS_SYMBOLS { return out }
+    let scanned: u64 = 0
+    let probes: u64 = 0
+    for rel in s.file_index.paths {
+        if scanned >= MAX_WS_SYM_FILES || probes >= MAX_WS_SYM_PROBES || out.len() >= MAX_WS_SYMBOLS { break }
+        if aorta.outline.lang_for_path(rel) is .Auto { continue }
+        let full = s.resolve_file(rel)
+        let already_open = false
+        for i in 0u64..s.bufs.len() {
+            if s.bufs[i].path is .Some(p) {
+                if aorta.store.same_path(p, full) { already_open = true; break }
+            }
+        }
+        if already_open { continue }
+        probes += 1
+        let ok = try {
+            let st = std.sys.Fs.stat(full.clone())?
+            st.kind != .Dir && st.len <= MAX_WS_SYM_BYTES
+        } catch { _ => false }
+        if !ok { continue }
+        let text: Option<str> = try { .Some(std.sys.Fs.read_text(full.clone())?) } catch { _ => .None }
+        let .Some(body) = text else { continue }
+        scanned += 1
+        let syms = outline_symbols(.Some(full.clone()), body)
+        for sym in syms {
+            if out.len() >= MAX_WS_SYMBOLS { return out }
+            out.push(aorta.palette.WorkspaceSymbol {
+                name: sym.name.clone()
+                detail: sym.detail.clone()
+                path: full.clone()
+                line: sym.line
+                column: sym.column
+            })
+        }
+    }
+    out
+}
+
+priv fn App.qa_switch_view(mut s: App, view_id: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match view_id {
+        "explorer" => s.show_side(.Files, mut cmds)
+        "search" => s.open_search(false, mut cmds)
+        "scm" => s.open_git(mut cmds)
+        "debug" => {
+            s.show_side(.Debug, mut cmds)
+            s.debug_load_launch()
+        }
+        "extensions" => {
+            s.ext_load()
+            s.show_side(.Extensions, mut cmds)
+        }
+        "terminal" => {
+            s.panel = true
+            s.panel_view = .Terminal
+            s.term_find.close()
+            s.hide_signature()
+            s.terms.set_look(terminal_look(s))
+            s.terms.set_mouse_wheel_zoom(s.prefs.terminal_mouse_wheel_zoom)
+            s.terms.resize(s.w, s.panel_body_h())
+            if s.terms.tabs.is_empty() { let _ = s.terms.open(s.root) }
+            s.settle(false)
+            cmds.focus(terminal_id())
+        }
+        "problems" => {
+            s.panel = true
+            s.panel_view = .Problems
+            s.term_find.close()
+            s.hide_signature()
+            s.settle(false)
+            cmds.focus(code_id())
+        }
+        "outline" => {
+            s.show_side(.Files, mut cmds)
+            s.sync_symbols()
+            let count = s.palette.symbols.len()
+            s.say(if count == 0 { "Outline: No symbols in this file" } else { "Outline: ${count} symbol(s)" }, false)
+            cmds.focus(code_id())
+        }
+        "todos" => {
+            s.show_side(.Files, mut cmds)
+            s.todos_list_current()
+            cmds.focus(code_id())
+        }
+        "bookmarks" => {
+            s.show_side(.Files, mut cmds)
+            s.bookmark_next()
+            cmds.focus(code_id())
+        }
+        "testing" => {
+            s.show_side(.Files, mut cmds)
+            let count = s.test_visible_tree().len()
+            s.say(if count == 0 { "Test Explorer: No tests registered." } else { "Test Explorer: ${count} item(s)" }, false)
+            cmds.focus(code_id())
+        }
+        "timeline" => {
+            s.side = true
+            s.side_view = .Files
+            s.look.timeline.expanded = true
+            s.timeline_refresh()
+            cmds.focus(code_id())
+        }
+        "settings" => s.settings_open_page(mut cmds)
+        _ => ()
+    }
+}
+
+priv fn App.restore_and_clear_preview(mut s: App) {
+    // A closed picker has already committed its selection.
+    if s.palette.open && s.palette.preview && s.palette.preview_moved {
+        s.palette.restoring = true
+        s.goto_pos(s.palette.original_line, s.palette.original_column)
+    }
+    s.palette.clear_preview()
+}
+
+/// Build dynamic lists once per session, whether opened directly or typed in Quick Open.
+priv fn App.sync_palette_provider(mut s: App) needs { std.sys.Fs } {
+    match s.palette.mode() {
+        .Files => s.sync_files()
+        .Editors => s.palette.set_editors(s.quick_access_editors())
+        .Terminals => s.palette.set_terminals(s.quick_access_terminals())
+        .WorkspaceSymbols => s.palette.set_workspace_symbols(s.quick_access_workspace_symbols(true))
+        .Line | .Symbols => {
+            if s.palette.mode() is .Line { s.sync_palette_lines() } else { s.sync_symbols() }
+            if s.has_file() && !s.palette.preview {
+                let b = s.bufs[s.active]
+                let (line, column) = palette_position_of(b, b.caret)
+                s.palette.begin_preview(b.id, b.anchor, b.caret, b.goal, b.top, b.left, line, column)
+            }
+        }
+        _ => ()
+    }
+}
+
+pub fn App.show_palette(mut s: App, prefix: str) needs { std.sys.Fs } {
+    s.restore_and_clear_preview()
+    s.palette.set_help(quick_access_help_entries())
+    s.palette.set_views(quick_access_views())
+    s.palette.set_commands(app_commands())
+    s.palette.show_workbench(prefix)
+    if s.palette.take_deferred() { s.sync_palette_provider() }
 }
 
 /// Feed the active buffer's real line contents to go-to-line parsing so tabs, wide characters,
@@ -547,6 +882,7 @@ pub fn App.open_language_picker(mut s: App, mut cmds: ui.Cmds<Msg>) {
     if !s.has_file() || s.is_welcome_active() || s.is_trust_active() || s.bufs[s.active].media.preview { return }
     s.suggest_hide()
     s.hide_signature()
+    s.restore_and_clear_preview()
     let choices: Vec<aorta.palette.Command> = []
     for lang in language_modes() {
         let current = if lang == s.bufs[s.active].lang { "Current" } else { "" }
@@ -581,8 +917,96 @@ test "language picker changes only the active buffer and leaves symbol search in
     }
 }
 
+/// Missing tabs and failed file opens can leave the previous editor active.
+priv fn App.focus_workspace_symbol(mut s: App, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if path.starts_with("buf:") {
+        let .Some(bid) = qa_parse_u64(path[4..path.len()]) else { return false }
+        if s.index_of(bid) is .None { return false }
+        s.tab_activate(bid)
+        if !s.has_file() || s.bufs[s.active].id != bid { return false }
+    } else {
+        // open_path also activates an existing tab for this path.
+        s.open_path(path)
+        if !s.has_file() { return false }
+        let .Some(active_path) = s.bufs[s.active].path else { return false }
+        if !aorta.store.same_path(active_path, path) { return false }
+    }
+    if s.bufs[s.active].media.preview { return false }
+    s.remember_active_tab(s.bufs[s.active].id)
+    true
+}
+
 /// Run a picker command inside the window. Unknown ids do nothing.
 pub fn App.run_command(mut s: App, id: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, aorta.files.FilesShell } {
+    if id == "qa.sync" {
+        s.sync_palette_provider()
+        // One query can both change providers and move or restore a live preview.
+        match s.palette.preview_outcome() {
+            .GoTo { line, column } => s.goto_pos(line, column)
+            .GoToSymbol { line, .. } => s.goto_symbol(line)
+            _ => ()
+        }
+        return
+    }
+    if id.starts_with("qa.prefix.") {
+        let target = id[10..id.len()].clone()
+        s.show_palette(target)
+        cmds.focus(aorta.palette.field_id(ui.key("root")))
+        return
+    }
+    if id.starts_with("qa.view.") {
+        s.qa_switch_view(id[8..id.len()].clone(), mut cmds)
+        return
+    }
+    if id.starts_with("qa.edt.") {
+        if qa_parse_u64(id[7..id.len()]) is .Some(bid) {
+            if s.index_of(bid) is .Some(_) {
+                s.look_side_focus = false
+                s.tab_activate(bid)
+                s.remember_active_tab(bid)
+                if s.has_file() { s.palette.used_file(qa_mru_key(s, s.bufs[s.active])) }
+                if s.look.timeline.expanded { s.timeline_refresh() }
+                s.settle(false)
+            }
+        }
+        cmds.focus(code_id())
+        return
+    }
+    if id.starts_with("qa.term.") {
+        let rest = id[8..id.len()]
+        s.panel = true
+        s.panel_view = .Terminal
+        s.term_find.close()
+        s.hide_signature()
+        s.terms.set_look(terminal_look(s))
+        s.terms.set_mouse_wheel_zoom(s.prefs.terminal_mouse_wheel_zoom)
+        s.terms.resize(s.w, s.panel_body_h())
+        if rest == "new" {
+            let _ = s.terms.open(s.root)
+        } else if qa_parse_u64(rest) is .Some(tid) {
+            s.terms.select(tid)
+        }
+        s.settle(false)
+        cmds.focus(terminal_id())
+        return
+    }
+    if id.starts_with("qa.wsym.") {
+        if qa_parse_u64(id[8..id.len()]) is .Some(idx) {
+            if idx < s.palette.workspace_symbols.len() {
+                let sym = s.palette.workspace_symbols[idx]
+                let path = sym.path.clone()
+                let line = sym.line
+                let col_pos = sym.column
+                if s.focus_workspace_symbol(path) {
+                    s.palette.used_file(qa_mru_key(s, s.bufs[s.active]))
+                    s.goto_pos(line, col_pos)
+                }
+            }
+        }
+        cmds.focus(code_id())
+        return
+    }
     if id.starts_with("language.") {
         if s.has_file() {
             let lang = id[9..id.len()]
@@ -752,6 +1176,7 @@ pub fn App.run_command(mut s: App, id: str, mut cmds: ui.Cmds<Msg>) needs { std.
         "workbench.action.editor.changeLanguageMode" => s.open_language_picker(mut cmds)
         "workbench.action.selectTheme" => s.open_theme_picker(mut cmds)
         "workbench.action.importFromVsCode" => { s.import_from_vscode(); cmds.focus(code_id()) }
+        "extensions.importFromVsCode" => { s.import_from_vscode(); cmds.focus(code_id()) }
         "workbench.action.importSettings" => s.chores.push(.ImportSettings)
         "workbench.action.importTheme" => s.chores.push(.ImportTheme)
         "preferences.importKeybindings" => { s.import_vscode_keybindings(); cmds.focus(code_id()) }
@@ -803,9 +1228,48 @@ pub fn App.run_command(mut s: App, id: str, mut cmds: ui.Cmds<Msg>) needs { std.
         "diffEditor.showAllUnchangedRegions" => { s.diff_msg(.Act { act: .ShowAllUnchanged }, mut cmds); cmds.focus(code_id()) }
         // diffmerge end
         // diffmerge begin: merge-conflict palette commands act on the selected conflict
-        "merge.acceptCurrent" => { let id = s.merge_target(); s.diff_msg(.MergeAccept { conflict: id, choice: .Current }, mut cmds); cmds.focus(code_id()) }
-        "merge.acceptIncoming" => { let id = s.merge_target(); s.diff_msg(.MergeAccept { conflict: id, choice: .Incoming }, mut cmds); cmds.focus(code_id()) }
-        "merge.acceptBoth" => { let id = s.merge_target(); s.diff_msg(.MergeAccept { conflict: id, choice: .Both }, mut cmds); cmds.focus(code_id()) }
+        "merge.acceptCurrent" => {
+            if !s.diff_merge_active() && s.has_file() && !s.git_pro.conflicts.is_empty() {
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                if s.git_pro.run_command(id.clone(), mut s.bufs[s.active], now_ms) is .Some(msg) {
+                    s.say(msg, false)
+                }
+                s.settle(false)
+                cmds.focus(code_id())
+            } else {
+                let target = s.merge_target()
+                s.diff_msg(.MergeAccept { conflict: target, choice: .Current }, mut cmds)
+                cmds.focus(code_id())
+            }
+        }
+        "merge.acceptIncoming" => {
+            if !s.diff_merge_active() && s.has_file() && !s.git_pro.conflicts.is_empty() {
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                if s.git_pro.run_command(id.clone(), mut s.bufs[s.active], now_ms) is .Some(msg) {
+                    s.say(msg, false)
+                }
+                s.settle(false)
+                cmds.focus(code_id())
+            } else {
+                let target = s.merge_target()
+                s.diff_msg(.MergeAccept { conflict: target, choice: .Incoming }, mut cmds)
+                cmds.focus(code_id())
+            }
+        }
+        "merge.acceptBoth" => {
+            if !s.diff_merge_active() && s.has_file() && !s.git_pro.conflicts.is_empty() {
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                if s.git_pro.run_command(id.clone(), mut s.bufs[s.active], now_ms) is .Some(msg) {
+                    s.say(msg, false)
+                }
+                s.settle(false)
+                cmds.focus(code_id())
+            } else {
+                let target = s.merge_target()
+                s.diff_msg(.MergeAccept { conflict: target, choice: .Both }, mut cmds)
+                cmds.focus(code_id())
+            }
+        }
         // diffmerge end
         // diffmerge end
         // --- history/live integration commands ---
@@ -829,13 +1293,58 @@ pub fn App.run_command(mut s: App, id: str, mut cmds: ui.Cmds<Msg>) needs { std.
         "workbench.action.tasks.runTask" => { s.tasks_run_command(); cmds.focus(code_id()) }
         "testing.runAll" => { s.test_run_all_command(); cmds.focus(code_id()) }
         "workbench.action.terminal.openNativeConsole" => { let _ = s.external_terminal_default(); cmds.focus(code_id()) }
-        _ => ()
+        "workbench.action.toggleZenMode" => {
+            let z = s.zen
+            let tr = s.toggle_zen_mode(mut z, true, true, true)
+            s.zen = z
+            let msg = match tr {
+                .Entered { .. } => "Zen Mode enabled"
+                .Exited { .. } => "Zen Mode disabled"
+                .None => "Zen Mode unchanged"
+            }
+            s.say(msg, false)
+            cmds.focus(code_id())
+        }
+        "workbench.action.toggleCenteredLayout" => {
+            let on = s.zen.toggle_centered_layout()
+            s.say(if on { "Centered Editor Layout enabled" } else { "Centered Editor Layout disabled" }, false)
+            cmds.focus(code_id())
+        }
+        _ => {
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            let handled = s.dev_panels.run_command(id.clone())
+            if handled is .None {
+                handled = s.workspace_pro.run_command(id.clone(), s.root.clone())
+            }
+            if handled is .None {
+                if s.has_file() {
+                    handled = s.editor_pro.run_command(id.clone(), mut s.bufs[s.active])
+                    if handled is .None {
+                        handled = s.viewers_pro.run_command(id.clone(), mut s.bufs[s.active])
+                    }
+                    if handled is .None {
+                        handled = s.git_pro.run_command(id.clone(), mut s.bufs[s.active], now_ms)
+                    }
+                } else {
+                    let scratch = Buffer.new(0, .None, "", "")
+                    handled = s.viewers_pro.run_command(id.clone(), mut scratch)
+                    if handled is .None {
+                        handled = s.git_pro.run_command(id.clone(), mut scratch, now_ms)
+                    }
+                }
+            }
+            if handled is .Some(msg) {
+                s.say(msg, false)
+                if s.has_file() { s.settle(false) }
+                cmds.focus(code_id())
+            }
+        }
     }
 }
 
 test "picker commands cover file, edit, view, git and go actions" {
     let cmds = app_commands()
-    assert cmds.len() == 203
+    assert cmds.len() == 292
     let has = false
     let about = false
     let symbol = false
@@ -1219,5 +1728,401 @@ test "goto symbol palette previews arrows live, centres only off-screen and rest
         s.update(.Palette { m: .Query { text: "@f119" } }, mut cmds)
         s.update(.Palette { m: .Accept }, mut cmds)
         assert !s.palette.open && s.bufs[0].row_of(s.bufs[0].caret) == 238
+        s.show_palette("?")
+        assert s.bufs[0].row_of(s.bufs[0].caret) == 238
+    }
+}
+
+test "palette view switcher lists all 13 workbench views, fuzzy-filters and switches directly" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-views")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.root = dir.path()
+        s.new_file()
+        s.bufs[0].insert("fn alpha() {}\n// TODO: check me\n")
+        s.update(.ShowPalette { prefix: "view " }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Views && !s.palette.language_picker
+        assert s.palette.views.len() == 13 && s.palette.hits.len() == 13
+        for want in ["Explorer", "Search", "Source Control", "Run and Debug", "Extensions", "Terminal", "Problems", "Outline", "TODOs", "Bookmarks", "Test Explorer", "Timeline", "Settings"] {
+            let found = false
+            for c in s.palette.views { if c.title == want { found = true } }
+            assert found
+        }
+        // Fuzzy-filter to Problems and confirm it opens without toggling closed when already open.
+        s.update(.Palette { m: .Query { text: "view prob" } }, mut cmds)
+        assert s.palette.hits.len() >= 1 && s.palette.views[s.palette.hits[0].index].id == "qa.view.problems"
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert !s.palette.open && s.panel && s.panel_view is .Problems
+        s.update(.ShowPalette { prefix: "view prob" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.panel && s.panel_view is .Problems
+        // Terminal stays open when selected again.
+        s.update(.ShowPalette { prefix: "view terminal" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.panel && s.panel_view is .Terminal && !s.terms.tabs.is_empty()
+        s.update(.ShowPalette { prefix: "view terminal" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.panel && s.panel_view is .Terminal
+        // Sidebar views.
+        s.update(.ShowPalette { prefix: "view search" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.side && s.side_view is .Search
+        s.update(.ShowPalette { prefix: "view source" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.side && s.side_view is .Git
+        s.update(.ShowPalette { prefix: "view debug" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.side && s.side_view is .Debug
+        s.update(.ShowPalette { prefix: "view extensions" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.side && s.side_view is .Extensions
+        s.update(.ShowPalette { prefix: "view explorer" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.side && s.side_view is .Files
+        // Explorer sub-views and Settings modal.
+        s.update(.ShowPalette { prefix: "view outline" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.side && s.side_view is .Files && s.notice.contains("Outline:")
+        s.update(.ShowPalette { prefix: "view todo" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.side && s.side_view is .Files && s.notice.contains("TODO")
+        s.update(.ShowPalette { prefix: "view book" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.side && s.side_view is .Files && (s.notice.contains("bookmark") || s.notice.contains("Bookmark"))
+        s.update(.ShowPalette { prefix: "view test" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.side && s.side_view is .Files && s.notice.contains("Test Explorer:")
+        s.update(.ShowPalette { prefix: "view timeline" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.side && s.side_view is .Files && s.look.timeline.expanded
+        s.update(.ShowPalette { prefix: "view timeline" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.look.timeline.expanded
+        s.update(.ShowPalette { prefix: "view settings" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.settings_open
+    }
+}
+
+test "palette edt switcher lists open tabs in MRU order with dirty and active badges and jumps" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.bufs.push(Buffer.new(1, .Some("/tmp/alpha.blood"), "alpha.blood", "a"))
+        s.bufs.push(Buffer.new(2, .Some("/tmp/beta.blood"), "beta.blood", "b"))
+        s.bufs.push(Buffer.new(3, .Some("/tmp/gamma.blood"), "gamma.blood", "c"))
+        s.bufs[1].insert("!")
+        assert s.bufs[1].dirty
+        s.active = 0
+        s.palette.used_file("/tmp/gamma.blood")
+        s.palette.used_file("/tmp/beta.blood")
+        s.update(.ShowPalette { prefix: "edt " }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Editors && !s.palette.language_picker
+        assert s.palette.editors.len() == 3 && s.palette.hits.len() == 3
+        assert s.palette.editors[0].title == "alpha.blood" && s.palette.editors[0].shortcut == "Active"
+        assert s.palette.editors[1].title == "beta.blood" && s.palette.editors[1].shortcut == "Dirty"
+        assert s.palette.editors[2].title == "gamma.blood" && s.palette.editors[2].shortcut == ""
+        // Filter and jump to beta.blood -> becomes active with Active · Dirty badge.
+        s.update(.Palette { m: .Query { text: "edt beta" } }, mut cmds)
+        assert s.palette.hits.len() == 1
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert !s.palette.open && s.bufs[s.active].id == 2
+        // Now beta is Active · Dirty first, followed by gamma (MRU) then alpha.
+        s.update(.ShowPalette { prefix: "edt " }, mut cmds)
+        assert s.palette.editors[0].title == "beta.blood" && s.palette.editors[0].shortcut == "Active · Dirty"
+        assert s.palette.editors[1].title == "gamma.blood"
+        assert s.palette.editors[2].title == "alpha.blood"
+        // Inline prefix filter works too.
+        s.update(.ShowPalette { prefix: "edt gam" }, mut cmds)
+        assert s.palette.hits.len() == 1 && s.palette.editors[s.palette.hits[0].index].id == "qa.edt.3"
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.bufs[s.active].id == 3
+    }
+}
+
+test "palette term switcher lists open terminals, creates new terminal and focuses on accept" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        // With no terminals open, offers Create New Terminal.
+        s.update(.ShowPalette { prefix: "term " }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Terminals && !s.palette.language_picker
+        assert s.palette.terminals.len() == 1
+        assert s.palette.terminals[0].id == "qa.term.new" && s.palette.terminals[0].title == "Create New Terminal"
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert !s.palette.open && s.panel && s.panel_view is .Terminal && s.terms.tabs.len() == 1
+        let t1 = s.terms.tabs[0].id
+        // Create a second terminal via term switcher.
+        s.panel = false
+        s.update(.ShowPalette { prefix: "term create" }, mut cmds)
+        assert s.palette.hits.len() == 1 && s.palette.terminals[s.palette.hits[0].index].id == "qa.term.new"
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.panel && s.panel_view is .Terminal && s.terms.tabs.len() == 2
+        let t2 = s.terms.tabs[1].id
+        assert s.terms.active_id() == .Some(t2)
+        // Rename so fuzzy filter picks terminal 1 unambiguously and switches focus back.
+        s.terms.rename(t1, "build-watch")
+        s.terms.rename(t2, "dev-server")
+        s.update(.ShowPalette { prefix: "term " }, mut cmds)
+        assert s.palette.terminals.len() == 3
+        assert s.palette.terminals[1].shortcut == "Active"
+        s.update(.Palette { m: .Query { text: "term build" } }, mut cmds)
+        assert s.palette.hits.len() == 1
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.panel && s.panel_view is .Terminal && s.terms.active_id() == .Some(t1)
+    }
+}
+
+test "palette hash searches workspace symbols across open buffers and indexed files and jumps" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-wsym")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "src"))?
+        let disk_path = std.path.join(dir.path(), "src/indexed.blood")
+        std.sys.write_text(disk_path.clone(), "namespace idx\n\npub fn disk_sym() {}\n")?
+        let open_path = std.path.join(dir.path(), "src/open.blood")
+        std.sys.write_text(open_path.clone(), "pub fn stale_sym() {}\n")?
+
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.root = dir.path()
+        s.file_index.root = s.root.clone()
+        s.file_index.paths = ["src/indexed.blood", "src/open.blood"]
+        s.bufs.push(Buffer.new(1, .Some(open_path), "open.blood", "pub fn live_sym() {}\n"))
+        s.bufs.push(Buffer.new(2, .None, "scratch.blood", "\n\npub fn scratch_fn() {}\n"))
+        s.next_id = 3
+        s.active = 0
+
+        s.update(.ShowPalette { prefix: "#" }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .WorkspaceSymbols && !s.palette.language_picker
+        let has_live = false
+        let has_stale = false
+        let has_disk = false
+        let has_scratch = false
+        for sym in s.palette.workspace_symbols {
+            if sym.name == "live_sym" { has_live = true }
+            if sym.name == "stale_sym" { has_stale = true }
+            if sym.name == "disk_sym" { has_disk = true }
+            if sym.name == "scratch_fn" { has_scratch = true }
+        }
+        assert has_live && !has_stale && has_disk && has_scratch
+
+        // Jump to untitled open buffer symbol.
+        s.update(.Palette { m: .Query { text: "#scratch_fn" } }, mut cmds)
+        assert s.palette.hits.len() == 1
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert !s.palette.open && s.bufs[s.active].id == 2 && s.bufs[s.active].row_of(s.bufs[s.active].caret) == 2
+
+        // Entering # live must load disk results too.
+        s.update(.ShowPalette { prefix: "" }, mut cmds)
+        s.update(.Palette { m: .Query { text: "#disk_sym" } }, mut cmds)
+        assert s.palette.hits.len() == 1
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert !s.palette.open && s.bufs[s.active].name == "indexed.blood"
+        assert s.bufs[s.active].row_of(s.bufs[s.active].caret) == 2
+        assert s.palette.recent_files[0] == "src/indexed.blood"
+        s.update(.ShowPalette { prefix: "#live_sym" }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.bufs.len() == 3 && s.bufs[s.active].id == 1
+        assert s.palette.recent_files[0] == "src/open.blood"
+    }
+}
+
+test "palette help lists every prefix and selecting a row switches into that prefix mode" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("fn sample() {}\n")
+
+        s.update(.ShowPalette { prefix: "?" }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Help && !s.palette.language_picker
+        assert s.palette.help.len() == 8 && s.palette.hits.len() == 8
+        let expected = [">", ":", "@", "#", "view ", "edt ", "term ", "?"]
+        for i in 0u64..expected.len() {
+            assert s.palette.help[i].prefix == expected[i]
+        }
+
+        // Selecting ":" switches into Go to Line mode with live preview enabled.
+        s.update(.Palette { m: .Query { text: "?line" } }, mut cmds)
+        assert s.palette.hits.len() >= 1 && s.palette.help[s.palette.hits[0].index].prefix == ":"
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Line && s.palette.query == ":" && s.palette.preview
+
+        // Selecting "@" switches into Go to Symbol mode.
+        s.update(.ShowPalette { prefix: "?" }, mut cmds)
+        s.update(.Palette { m: .Query { text: "?Symbol in Editor" } }, mut cmds)
+        assert s.palette.hits.len() >= 1 && s.palette.help[s.palette.hits[0].index].prefix == "@"
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Symbols && s.palette.query == "@" && s.palette.preview
+
+        // Selecting ">" switches into Command Palette mode.
+        s.update(.ShowPalette { prefix: "?" }, mut cmds)
+        s.update(.Palette { m: .Query { text: "?Commands" } }, mut cmds)
+        assert s.palette.hits.len() >= 1 && s.palette.help[s.palette.hits[0].index].prefix == ">"
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Commands && s.palette.query == ">" && !s.palette.language_picker
+
+        // Selecting "view ", "edt ", "term ", "#", "?" switches into each corresponding mode.
+        s.update(.ShowPalette { prefix: "?" }, mut cmds)
+        s.update(.Palette { m: .Query { text: "?Open View" } }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Views && !s.palette.language_picker && s.palette.views.len() == 13
+
+        s.update(.ShowPalette { prefix: "?" }, mut cmds)
+        s.update(.Palette { m: .Query { text: "?Open Editors" } }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Editors && !s.palette.language_picker && s.palette.editors.len() == 1
+
+        s.update(.ShowPalette { prefix: "?" }, mut cmds)
+        s.update(.Palette { m: .Query { text: "?Active Terminals" } }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Terminals && !s.palette.language_picker && s.palette.terminals.len() == 1
+
+        s.update(.ShowPalette { prefix: "?" }, mut cmds)
+        s.update(.Palette { m: .Query { text: "?Symbol in Workspace" } }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .WorkspaceSymbols && !s.palette.language_picker && s.palette.workspace_symbols.len() == 1
+
+        s.update(.ShowPalette { prefix: "?" }, mut cmds)
+        s.update(.Palette { m: .Query { text: "?Quick Access Help" } }, mut cmds)
+        s.update(.Palette { m: .Accept }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .Help && !s.palette.language_picker && s.palette.help.len() == 8
+    }
+}
+
+test "palette skips workspace symbol scan on non-# opens and skips oversized buffers" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("pub fn alpha_sym() {}\n")
+        for prefix in ["", ">", ":", "@", "view ", "edt ", "term ", "?"] {
+            s.update(.ShowPalette { prefix: prefix.clone() }, mut cmds)
+            assert s.palette.workspace_symbols.is_empty()
+        }
+        // Typing `#` live inside Quick Open lazily loads workspace symbols without closing.
+        s.update(.ShowPalette { prefix: "" }, mut cmds)
+        s.update(.Palette { m: .Query { text: "#" } }, mut cmds)
+        assert s.palette.open && s.palette.mode() is .WorkspaceSymbols
+        assert s.palette.workspace_symbols.len() == 1
+        assert s.palette.workspace_symbols[0].name == "alpha_sym"
+
+        // Buffers larger than 512 KiB are skipped by quick_access_workspace_symbols.
+        let big = "pub fn huge_sym() {}\n"
+        while big.len() <= MAX_WS_SYM_BUF_BYTES { big.push(big.clone()) }
+        s.bufs.push(Buffer.new(2, .None, "big.blood", move big))
+        let syms = s.quick_access_workspace_symbols(false)
+        assert syms.len() == 1 && syms[0].name == "alpha_sym"
+    }
+}
+
+test "palette # scan bounds probe attempts across missing or oversized indexed files" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-wsym-probes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "src"))?
+        let s = App {}
+        s.root = dir.path()
+        for i in 0u64..(MAX_WS_SYM_PROBES + 10u64) {
+            s.file_index.paths.push("src/missing_${i}.blood")
+        }
+        let late = std.path.join(dir.path(), "src/late.blood")
+        std.sys.write_text(late, "pub fn unreachable_after_probe_cap() {}\n")?
+        s.file_index.paths.push("src/late.blood")
+        let syms = s.quick_access_workspace_symbols(true)
+        assert syms.is_empty()
+    }
+}
+
+test "palette quick access paths follow platform case rules and stop at directory boundaries" {
+    if std.os.target() is .Windows {
+        assert qa_rel_path("C:\\Repo", "c:\\repo\\src\\Main.blood") == "src/Main.blood"
+        assert qa_rel_path("c:\\repo\\", "C:/Repo/src/a.blood") == "src/a.blood"
+    } else {
+        assert qa_rel_path("/Repo", "/repo/src/main.blood") == "/repo/src/main.blood"
+    }
+    assert qa_rel_path("/Repo", "/Repo2/src/a.blood") == "/Repo2/src/a.blood"
+    assert qa_rel_path("/Repo", "/Repo/src/main.blood") == "src/main.blood"
+}
+
+test "palette qa.wsym does not jump or record MRU when open_path fails" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-wsym-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.root = dir.path()
+        s.new_file()
+        s.bufs[0].insert("line 0\nline 1\nline 2\nline 3\n")
+        s.bufs[0].move_to(0, false)
+        let missing = std.path.join(dir.path(), "does_not_exist.blood")
+        s.palette.set_workspace_symbols([
+            aorta.palette.WorkspaceSymbol { name: "ghost", detail: "fn", path: missing, line: 2, column: 2 }
+        ])
+        s.run_command("qa.wsym.0", mut cmds)
+        s.palette.set_workspace_symbols([
+            aorta.palette.WorkspaceSymbol { name: "closed", detail: "fn", path: "buf:42", line: 3, column: 2 }
+        ])
+        s.run_command("qa.wsym.0", mut cmds)
+        assert s.bufs.len() == 1 && s.active == 0
+        assert s.bufs[0].caret == 0 && s.palette.recent_files.is_empty()
+    }
+}
+
+test "show_palette restores previewed caret and scroll before clearing preview" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        let body = ""
+        for i in 0u64..80u64 { body.push("line ${i}\n") }
+        s.new_file()
+        s.bufs[0].insert(body)
+        s.bufs[0].move_to(2, false)
+        s.bufs[0].anchor = 1
+        s.bufs[0].goal = 4
+        s.bufs[0].top = 12.0
+        s.bufs[0].left = 5.0
+        for prefix in ["view ", "edt ", "term ", "#", "?"] {
+            s.update(.ShowPalette { prefix: ":" }, mut cmds)
+            s.update(.Palette { m: .Query { text: ":60" } }, mut cmds)
+            assert s.palette.preview && s.palette.preview_moved
+            assert s.bufs[0].row_of(s.bufs[0].caret) == 59
+            s.update(.ShowPalette { prefix: prefix.clone() }, mut cmds)
+            assert !s.palette.preview && !s.palette.preview_moved
+            assert s.bufs[0].caret == 2 && s.bufs[0].anchor == 1
+            assert s.bufs[0].goal == 4 && s.bufs[0].top == 12.0 && s.bufs[0].left == 5.0
+        }
+    }
+}
+
+test "palette live prefix switching inside open Quick Open routes views, editors, terminals, # and ?" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.bufs.push(Buffer.new(1, .Some("/tmp/a.blood"), "a.blood", "pub fn live_a() {}\n"))
+        s.bufs.push(Buffer.new(2, .Some("/tmp/b.blood"), "b.blood", "pub fn live_b() {}\n"))
+        s.active = 0
+        s.update(.ShowPalette { prefix: "" }, mut cmds)
+        assert s.palette.mode() is .Files && s.palette.workspace_symbols.is_empty()
+
+        s.update(.Palette { m: .Query { text: "view prob" } }, mut cmds)
+        assert s.palette.mode() is .Views && !s.palette.language_picker && s.palette.hits.len() >= 1
+        s.update(.Palette { m: .Query { text: "edt b.blood" } }, mut cmds)
+        assert s.palette.mode() is .Editors && !s.palette.language_picker && s.palette.hits.len() == 1
+        s.update(.Palette { m: .Query { text: "term create" } }, mut cmds)
+        assert s.palette.mode() is .Terminals && !s.palette.language_picker && s.palette.hits.len() == 1
+        s.update(.Palette { m: .Query { text: ":2" } }, mut cmds)
+        assert s.bufs[0].caret > 0 && s.palette.preview_moved
+        s.update(.Palette { m: .Query { text: "#live_b" } }, mut cmds)
+        assert s.bufs[0].caret == 0 && !s.palette.preview_moved
+        assert s.palette.mode() is .WorkspaceSymbols && !s.palette.language_picker
+        assert s.palette.hits.len() == 1
+        s.update(.Palette { m: .Query { text: "?line" } }, mut cmds)
+        assert s.palette.mode() is .Help && !s.palette.language_picker && s.palette.hits.len() >= 1
+        s.update(.Palette { m: .Query { text: "" } }, mut cmds)
+        assert s.palette.mode() is .Files && !s.palette.language_picker
     }
 }

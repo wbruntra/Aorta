@@ -1,0 +1,2 @@
+/// Pure LSP semantic token decoding, viewport lookup and theme matching.
+Package { name: "aorta.semantictokens" }

@@ -40,8 +40,8 @@ test "catalog: the feed lists only settings the app obeys, with VS Code ids and 
     let s = supported_settings()
     let keys = ""
     for d in s.clone() { keys.push("${d.key};") }
-    // Ordered as registered_groups sorts keys; only the seven settings the editor applies.
-    assert keys == "editor.fontFamily;editor.fontSize;editor.insertSpaces;editor.lineNumbers;editor.tabSize;editor.wordWrap;editor.wordWrapColumn;terminal.integrated.fontSize;terminal.integrated.mouseWheelZoom;"
+    // Ordered as registered_groups sorts keys; only the settings the editor applies.
+    assert keys == "editor.fontFamily;editor.fontSize;editor.insertSpaces;editor.lineNumbers;editor.tabSize;editor.vimMode;editor.wordWrap;editor.wordWrapColumn;editor.rulers;terminal.integrated.fontSize;terminal.integrated.mouseWheelZoom;"
     // VS Code ids are the keys aorta.preferences imports, so the importer accepts the defaults.
     for d in s.clone() {
         assert aorta.preferences.is_known(d.key.clone())
@@ -68,10 +68,10 @@ test "page: new_page starts on Commonly Used and lists its four settings" {
     let vs = view_state(p)
     assert vs.rows.len() == 5u64
     assert row_keys(vs.clone(), supported_settings()) == "[Commonly Used] editor.fontSize editor.fontFamily editor.wordWrap editor.tabSize "
-    // TOC starts collapsed: Commonly Used (4), Text Editor (7) and Features (2).
+    // TOC starts collapsed: Commonly Used (4), Text Editor (9) and Features (2).
     assert !vs.searching && !vs.no_results && vs.toc.len() == 3u64
     assert vs.toc[0].id == "commonlyUsed" && vs.toc[0].selected && vs.toc[0].count == 4u64
-    assert vs.toc[1].id == "editor" && vs.toc[1].collapsible && vs.toc[1].collapsed && vs.toc[1].count == 7u64
+    assert vs.toc[1].id == "editor" && vs.toc[1].collapsible && vs.toc[1].collapsed && vs.toc[1].count == 9u64
     assert vs.toc[2].id == "features" && vs.toc[2].collapsible && vs.toc[2].collapsed && vs.toc[2].count == 2u64
 }
 
@@ -81,8 +81,8 @@ test "page: selecting Text Editor expands the TOC and lists its tree with Font f
     let vs = view_state(p.clone())
     let toc_ids = ""
     for r in vs.toc.clone() { toc_ids.push("${r.id}(${r.depth}):${r.count} ") }
-    assert toc_ids == "commonlyUsed(0):4 editor(0):7 editor/font(1):2 features(0):2 "
-    assert row_keys(vs.clone(), supported_settings()) == "[Text Editor] editor.insertSpaces editor.lineNumbers editor.tabSize editor.wordWrap editor.wordWrapColumn [Font] editor.fontFamily editor.fontSize "
+    assert toc_ids == "commonlyUsed(0):4 editor(0):9 editor/font(1):2 features(0):2 "
+    assert row_keys(vs.clone(), supported_settings()) == "[Text Editor] editor.insertSpaces editor.lineNumbers editor.rulers editor.tabSize editor.vimMode editor.wordWrap editor.wordWrapColumn [Font] editor.fontFamily editor.fontSize "
 }
 
 test "page: text search clears the category, ranks matches and reports counts" {
@@ -90,11 +90,11 @@ test "page: text search clears the category, ranks matches and reports counts" {
     let _ = apply(mut p, .SetQuery { text: "line".clone() })
     assert p.category.is_empty()
     let vs = view_state(p.clone())
-    assert vs.searching && vs.result_count == 2u64 && vs.count_text == "2 Settings Found"
-    assert row_keys(vs.clone(), supported_settings()) == "editor.lineNumbers editor.wordWrap "
+    assert vs.searching && vs.result_count == 3u64 && vs.count_text == "3 Settings Found"
+    assert row_keys(vs.clone(), supported_settings()) == "editor.lineNumbers editor.wordWrap editor.rulers "
     let toc_ids = ""
     for r in vs.toc.clone() { toc_ids.push("${r.id}:${r.count} ") }
-    assert toc_ids == "commonlyUsed:1 editor:2 "
+    assert toc_ids == "commonlyUsed:1 editor:3 "
     let _ = apply(mut p, .SetQuery { text: "editor.fontSize".clone() })
     let vs = view_state(p.clone())
     assert vs.result_count == 1u64 && vs.count_text == "1 Setting Found"
@@ -431,7 +431,7 @@ test "view: rows trim the category only inside its own TOC group, not in search 
     let _ = apply(mut q, .SetQuery { text: "line".clone() })
     let _ = apply(mut q, .SelectCategory { id: "editor".clone() })
     let vs = view_state(q.clone())
-    assert vs.searching && vs.result_count == 2u64
+    assert vs.searching && vs.result_count == 3u64
     let gs = row_group(q.clone(), catalog_index(settings.clone(), "editor.lineNumbers".clone()), true)
     assert gs == "searchResultModel"
     let ds = setting_key_to_display_format("editor.lineNumbers".clone(), gs)
@@ -553,7 +553,7 @@ test "view: search field, number field, checkbox, reset gear, hover, wheel and m
     let root = ui.Id.root()
     // Typing in the search field goes through the page state.
     let (a1, _) = v_step(app.clone(), 1600.0, 1000.0, [.Focus { id: search_field_id(root) }, .Commit { text: "line".clone() }])
-    assert a1.page.query == "line" && view_state(a1.page.clone()).result_count == 2u64
+    assert a1.page.query == "line" && view_state(a1.page.clone()).result_count == 3u64
     // Row 4 of Commonly Used is Editor: Tab Size: an invalid number leaves a draft error and no write.
     let tab_input = row_id(root, 4u64).child("text-control").child("input")
     let (a2, _) = v_step(app.clone(), 1600.0, 1000.0, [.Focus { id: tab_input.clone() }, .Commit { text: "99".clone() }])
@@ -811,4 +811,49 @@ test "polish: row spacing separates title, description and controls with modern 
     let bl = layout_rows(b, 1000.0)
     assert std.f32.abs(bl[0].height - (ROW_PAD_TOP + TITLE_H + TITLE_DESC_GAP + 22.0 + ROW_BOOL_PAD_BOTTOM + 2.0)) < 0.01
     assert ROW_PAD_TOP == 12.0 && ROW_PAD_BOTTOM == 18.0 && TITLE_DESC_GAP == 6.0 && DESC_CONTROL_GAP == 10.0
+}
+
+test "rulers: search matches right margin/rulers/wordWrapColumn and reads/writes VS Code arrays" {
+    let p = new_page(supported_settings())
+    let queries = ["right margin", "ruler", "rulers", "word wrap column", "wordWrapColumn"]
+    for i in 0..queries.len() {
+        let q = queries[i]
+        let _ = apply(mut p, .SetQuery { text: q.clone() })
+        let vs = view_state(p.clone())
+        let keys = row_keys(vs, supported_settings())
+        if i < 3u64 {
+            assert keys.contains("editor.rulers")
+        } else {
+            assert keys.contains("editor.wordWrapColumn")
+        }
+    }
+
+    // Reads existing JSON array and object array as "80, 120".
+    let p2 = new_page(supported_settings())
+    p2.user = parse_scope("{\n  // rulers\n  \"editor.rulers\": [120, 80, 80]\n}\n", supported_settings())
+    p2.user.path = "user.json".clone()
+    let .Some(rs) = find_setting(supported_settings(), "editor.rulers") else { assert false; return }
+    assert effective(p2.clone(), rs.clone()) == .Text("80, 120".clone())
+    assert value_text(rs.clone(), effective(p2.clone(), rs.clone())) == "80, 120"
+
+    p2.user = parse_scope("{\"editor.rulers\": [{\"column\": 100, \"color\": \"#5a5a5a\"}]}", supported_settings())
+    assert effective(p2.clone(), rs.clone()) == .Text("100".clone())
+
+    // Saving via TextInput writes a normalized VS Code JSON array and preserves comments.
+    p2.user = parse_scope("{\n  // keep\n  \"editor.tabSize\": 2\n}\n", supported_settings())
+    let .Some(w) = apply(mut p2, .TextInput { key: "editor.rulers".clone(), text: "120, 80, 80".clone() }) else { assert false; return }
+    assert w.text == "{\n  // keep\n  \"editor.tabSize\": 2,\n  \"editor.rulers\": [80, 120]\n}\n"
+    commit_write(mut p2, w)
+    assert effective(p2.clone(), rs.clone()) == .Text("80, 120".clone())
+
+    // Invalid ruler text is refused and leaves the file unchanged.
+    assert apply(mut p2, .TextInput { key: "editor.rulers".clone(), text: "0, abc".clone() }).is_none()
+    assert draft_error(p2.clone(), .User, "editor.rulers".clone()).contains("1 to 1000")
+    assert p2.user.text.contains("[80, 120]")
+
+    // Clearing rulers saves an empty VS Code JSON array [].
+    let .Some(w_clear) = apply(mut p2, .TextInput { key: "editor.rulers".clone(), text: "".clone() }) else { assert false; return }
+    assert w_clear.text.contains("\"editor.rulers\": []")
+    commit_write(mut p2, w_clear)
+    assert effective(p2.clone(), rs) == .Text("".clone())
 }

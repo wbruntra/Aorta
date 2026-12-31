@@ -1,0 +1,863 @@
+/// Wave 18 desktop App adapter wiring `aorta.editorpro`, `aorta.smartnav`, `aorta.colselect`,
+/// `aorta.codelens`, and `aorta.semantictokens` into `namespace aorta.app`.
+///
+/// Self-contained adapter file: Phase 2 integration wires `EditorProState` into `App`,
+/// appends `w18_editor_pro_commands()` in `app/palette.blood`, dispatches via `run_command`,
+/// and calls the row-level surface projection helpers from `app/editor_surface.blood`.
+namespace aorta.app
+
+/// Per-editor Wave 18 state (`std.Storable`).
+pub struct EditorProState {
+    pub whitespace_mode: aorta.editorpro.WhitespaceMode
+    pub bidi_highlight: bool
+    pub linked_tags_enabled: bool
+    pub tag_mode: aorta.smartnav.TagMode
+    pub selection_chain: aorta.smartnav.SelectionChain
+    pub col_select: aorta.colselect.BoxSelection
+    pub col_active: bool
+    pub col_virtual_space: bool
+    pub col_clipboard: str
+    pub codelens: aorta.codelens.CodeLensStore
+    pub codelens_enabled: bool
+    pub semantic_tokens: aorta.semantictokens.SemanticTokens
+    pub semantic_legend: aorta.semantictokens.SemanticLegend
+    pub semantic_enabled: bool
+    pub tab_size: u64
+    pub status_note: str
+}
+
+priv fn default_semantic_legend() -> aorta.semantictokens.SemanticLegend {
+    match aorta.semantictokens.SemanticLegend.standard() {
+        .Ok(legend) => legend
+        .Err(_) => loop {
+            if aorta.semantictokens.SemanticLegend.new([], []) is .Ok(empty) {
+                break empty
+            }
+            assert false
+        }
+    }
+}
+
+/// Creates a default `EditorProState` with the standard LSP semantic token legend.
+pub fn EditorProState.new() -> EditorProState {
+    let legend = default_semantic_legend()
+    let tokens = aorta.semantictokens.SemanticTokens.new(legend.clone())
+    EditorProState {
+        whitespace_mode: .None
+        bidi_highlight: true
+        linked_tags_enabled: true
+        tag_mode: .Html
+        selection_chain: aorta.smartnav.SelectionChain.new(0u64)
+        col_select: aorta.colselect.BoxSelection.collapsed(0u64, 0u64)
+        col_active: false
+        col_virtual_space: true
+        col_clipboard: ""
+        codelens: aorta.codelens.CodeLensStore.new()
+        codelens_enabled: true
+        semantic_tokens: move tokens
+        semantic_legend: move legend
+        semantic_enabled: true
+        tab_size: 4u64
+        status_note: ""
+    }
+}
+
+/// Human-readable label for a whitespace render mode.
+pub fn whitespace_mode_name(mode: aorta.editorpro.WhitespaceMode) -> str {
+    match mode {
+        .None => "none"
+        .Boundary => "boundary"
+        .Selection => "selection"
+        .Trailing => "trailing"
+        .All => "all"
+    }
+}
+
+/// Advances VS Code's `editor.renderWhitespace` mode cycle:
+/// `None -> Boundary -> Selection -> Trailing -> All -> None`.
+pub fn next_whitespace_mode(mode: aorta.editorpro.WhitespaceMode) -> aorta.editorpro.WhitespaceMode {
+    match mode {
+        .None => .Boundary
+        .Boundary => .Selection
+        .Selection => .Trailing
+        .Trailing => .All
+        .All => .None
+    }
+}
+
+/// Effective tab size for `buf`, falling back to `st.tab_size` and then `4`.
+pub fn EditorProState.effective_tab_size(st: EditorProState, buf: Buffer) -> u64 {
+    if buf.indent_size > 0u64 { buf.indent_size }
+    else if st.tab_size > 0u64 { st.tab_size }
+    else { 4u64 }
+}
+
+/// Sets the whitespace render mode and updates `status_note`.
+pub fn EditorProState.set_whitespace_mode(mut st: EditorProState, mode: aorta.editorpro.WhitespaceMode) -> str {
+    st.whitespace_mode = mode
+    let msg = "Render whitespace: ${whitespace_mode_name(mode)}"
+    st.status_note = msg.clone()
+    msg
+}
+
+/// Cycles to the next whitespace render mode and updates `status_note`.
+pub fn EditorProState.cycle_whitespace_mode(mut st: EditorProState) -> str {
+    st.set_whitespace_mode(next_whitespace_mode(st.whitespace_mode))
+}
+
+/// Installs a new semantic token legend and resets the decoded token store.
+pub fn EditorProState.set_semantic_legend(mut st: EditorProState, move legend: aorta.semantictokens.SemanticLegend) {
+    let tokens = aorta.semantictokens.SemanticTokens.new(legend.clone())
+    st.semantic_legend = move legend
+    st.semantic_tokens = move tokens
+}
+
+/// Replaces the decoded semantic tokens from a full LSP response.
+pub fn EditorProState.apply_semantic_full(
+    mut st: EditorProState,
+    move raw_data: Vec<u64>,
+    move result_id: Option<str>,
+) -> Result<(), aorta.semantictokens.Fault> {
+    st.semantic_tokens.full(move raw_data, move result_id)
+}
+
+/// Applies incremental LSP semantic tokens delta edits on top of the current base.
+pub fn EditorProState.apply_semantic_delta(
+    mut st: EditorProState,
+    edits: [aorta.semantictokens.SemanticTokensEdit],
+    move result_id: Option<str>,
+) -> Result<(), aorta.semantictokens.Fault> {
+    st.semantic_tokens.delta(edits, move result_id)
+}
+
+/// Accepts a CodeLens refresh payload if its revision is not stale.
+pub fn EditorProState.accept_codelens(
+    mut st: EditorProState,
+    rev: u64,
+    move items: Vec<aorta.codelens.CodeLensItem>,
+) -> bool {
+    st.codelens.accept(rev, move items)
+}
+
+/// Re-anchors stored CodeLens rows across a line edit.
+pub fn EditorProState.codelens_apply_line_edit(
+    mut st: EditorProState,
+    start_line: u64,
+    removed_lines: u64,
+    inserted_lines: u64,
+) {
+    st.codelens.apply_line_edit(start_line, removed_lines, inserted_lines)
+}
+
+/// Resets `selection_chain` to match the buffer's current selection span.
+pub fn EditorProState.reset_selection_chain(mut st: EditorProState, buf: Buffer) {
+    let (lo, hi) = buf.sel()
+    st.selection_chain.reset(aorta.smartnav.ByteSpan.new(lo, hi))
+}
+
+priv fn col_select_config(st: EditorProState, buf: Buffer) -> aorta.colselect.Config {
+    aorta.colselect.Config.new(st.effective_tab_size(buf), st.col_virtual_space)
+}
+
+priv fn split_lf_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 10u8 {
+            out.push(text[start..i].clone())
+            i += 1u64
+            start = i
+        } else if b == 13u8 {
+            out.push(text[start..i].clone())
+            if i + 1u64 < n && text.byte(i + 1u64) == 10u8 { i += 2u64 } else { i += 1u64 }
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    out.push(text[start..n].clone())
+    out
+}
+
+priv fn apply_box_paste(
+    text: str,
+    sel: aorta.colselect.BoxSelection,
+    cfg: aorta.colselect.Config,
+    clip: str,
+) -> (str, u64, u64) {
+    let rows = aorta.colselect.compute_box_selection(text, sel, cfg)
+    let clip_lines = split_lf_lines(clip)
+    if rows.is_empty() || clip_lines.is_empty() {
+        return (text.clone(), 0u64, 0u64)
+    }
+    let replicate = clip_lines.len() == 1u64
+    let n = text.len()
+    let out = std.text.Builder.with_capacity(n + clip.len() + rows.len() * 4u64)
+    let cursor: u64 = 0u64
+    let last_caret: u64 = 0u64
+    let count = rows.len()
+    for i in 0u64..count {
+        let r = rows[i]
+        let has_clip = replicate || i < clip_lines.len()
+        if !has_clip { continue }
+        let piece = if replicate { clip_lines[0] } else { clip_lines[i] }
+        let lo = if r.start_byte <= n { r.start_byte } else { n }
+        let hi = if r.end_byte <= n { r.end_byte } else { n }
+        if lo < cursor { continue }
+        if lo > cursor { out.push_str(text[cursor..lo]) }
+        if r.pad_spaces > 0u64 {
+            out.push_str(aorta.colselect.spaces(r.pad_spaces))
+        }
+        out.push_str(piece)
+        last_caret = out.len()
+        cursor = if hi >= lo { hi } else { lo }
+    }
+    if cursor < n { out.push_str(text[cursor..n]) }
+    let res = out.finish()
+    (res, last_caret, last_caret)
+}
+
+priv fn format_link_status(link: aorta.smartnav.DetectedLink) -> str {
+    let kind_name = match link.kind {
+        .Http => "http"
+        .Https => "https"
+        .FileUri => "file"
+        .Path => "path"
+    }
+    match link.line {
+        .Some(ln) => match link.col {
+            .Some(c) => "Link [$kind_name]: ${link.target}:$ln:$c"
+            .None => "Link [$kind_name]: ${link.target}:$ln"
+        }
+        .None => "Link [$kind_name]: ${link.target}"
+    }
+}
+
+priv fn col_extend_cmd(
+    mut st: EditorProState,
+    buf: Buffer,
+    dir: aorta.colselect.BoxDirection,
+    dir_name: str,
+) -> str {
+    let text = buf.full_text()
+    if !st.col_active {
+        let row = buf.row_of(buf.caret)
+        let col = buf.col_of(buf.caret)
+        st.col_select = aorta.colselect.BoxSelection.collapsed(row, col)
+        st.col_active = true
+    }
+    st.col_select = aorta.colselect.extend_box_selection_in_text(text, st.col_select, dir, 1u64)
+    let rows = st.col_select.line_count()
+    let width = st.col_select.width()
+    let msg = "Column select ($dir_name): ${rows}x${width}"
+    st.status_note = msg.clone()
+    msg
+}
+
+/// Command palette entries for all Wave 18 Editor Pro actions.
+pub fn w18_editor_pro_commands() -> Vec<aorta.palette.Command> {
+    [
+        aorta.palette.Command { id: "editorPro.whitespace.cycle", title: "Editor Pro: Cycle Render Whitespace Mode", group: "View" }
+        aorta.palette.Command { id: "editorPro.whitespace.none", title: "Editor Pro: Whitespace: None", group: "View" }
+        aorta.palette.Command { id: "editorPro.whitespace.boundary", title: "Editor Pro: Whitespace: Boundary", group: "View" }
+        aorta.palette.Command { id: "editorPro.whitespace.selection", title: "Editor Pro: Whitespace: Selection", group: "View" }
+        aorta.palette.Command { id: "editorPro.whitespace.trailing", title: "Editor Pro: Whitespace: Trailing", group: "View" }
+        aorta.palette.Command { id: "editorPro.whitespace.all", title: "Editor Pro: Whitespace: All", group: "View" }
+        aorta.palette.Command { id: "editorPro.bidi.toggle", title: "Editor Pro: Toggle Bidi/Invisible Hazard Highlight", group: "View" }
+        aorta.palette.Command { id: "editorPro.linkedTags.toggle", title: "Editor Pro: Toggle Linked Tag Editing", group: "Edit" }
+        aorta.palette.Command { id: "editorPro.smartSelect.expand", title: "Editor Pro: Smart Expand Selection", group: "Selection" }
+        aorta.palette.Command { id: "editorPro.smartSelect.shrink", title: "Editor Pro: Smart Shrink Selection", group: "Selection" }
+        aorta.palette.Command { id: "editorPro.link.detect", title: "Editor Pro: Detect/Open Link at Caret", group: "Go" }
+        aorta.palette.Command { id: "editorPro.codelens.toggle", title: "Editor Pro: Toggle CodeLens", group: "View" }
+        aorta.palette.Command { id: "editorPro.colSelect.start", title: "Editor Pro: Column Selection Start", group: "Selection" }
+        aorta.palette.Command { id: "editorPro.colSelect.extendUp", title: "Editor Pro: Column Selection Extend Up", group: "Selection" }
+        aorta.palette.Command { id: "editorPro.colSelect.extendDown", title: "Editor Pro: Column Selection Extend Down", group: "Selection" }
+        aorta.palette.Command { id: "editorPro.colSelect.extendLeft", title: "Editor Pro: Column Selection Extend Left", group: "Selection" }
+        aorta.palette.Command { id: "editorPro.colSelect.extendRight", title: "Editor Pro: Column Selection Extend Right", group: "Selection" }
+        aorta.palette.Command { id: "editorPro.colSelect.copy", title: "Editor Pro: Column Selection Copy", group: "Selection" }
+        aorta.palette.Command { id: "editorPro.colSelect.paste", title: "Editor Pro: Column Selection Paste", group: "Selection" }
+        aorta.palette.Command { id: "editorPro.colSelect.clear", title: "Editor Pro: Column Selection Clear", group: "Selection" }
+        aorta.palette.Command { id: "editorPro.semanticTokens.toggle", title: "Editor Pro: Toggle Semantic Tokens", group: "View" }
+    ]
+}
+
+/// Executes any `editorPro.*` command against a live `Buffer`.
+/// Returns `.Some(status_message)` if handled, `.None` for unknown command ids.
+pub fn EditorProState.run_command(mut st: EditorProState, id: str, mut buf: Buffer) -> Option<str> {
+    if id == "editorPro.whitespace.cycle" {
+        return .Some(st.cycle_whitespace_mode())
+    }
+    if id == "editorPro.whitespace.none" {
+        return .Some(st.set_whitespace_mode(.None))
+    }
+    if id == "editorPro.whitespace.boundary" {
+        return .Some(st.set_whitespace_mode(.Boundary))
+    }
+    if id == "editorPro.whitespace.selection" {
+        return .Some(st.set_whitespace_mode(.Selection))
+    }
+    if id == "editorPro.whitespace.trailing" {
+        return .Some(st.set_whitespace_mode(.Trailing))
+    }
+    if id == "editorPro.whitespace.all" {
+        return .Some(st.set_whitespace_mode(.All))
+    }
+    if id == "editorPro.bidi.toggle" {
+        st.bidi_highlight = !st.bidi_highlight
+        let state = if st.bidi_highlight { "on" } else { "off" }
+        let msg = "Bidi/invisible hazard highlight: $state"
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    if id == "editorPro.linkedTags.toggle" {
+        st.linked_tags_enabled = !st.linked_tags_enabled
+        let state = if st.linked_tags_enabled { "on" } else { "off" }
+        let msg = "Linked tag editing: $state"
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    if id == "editorPro.smartSelect.expand" {
+        let (sel_lo, sel_hi) = buf.sel()
+        let cur = aorta.smartnav.ByteSpan.new(sel_lo, sel_hi)
+        if st.selection_chain.current() != cur {
+            st.selection_chain.reset(cur)
+        }
+        let text = buf.full_text()
+        let next = st.selection_chain.expand(text)
+        buf.anchor = buf.boundary(next.lo, .Before)
+        buf.caret = buf.boundary(next.hi, .After)
+        buf.goal = buf.col_of(buf.caret)
+        let msg = "Smart select expanded to ${next.lo}..${next.hi} (depth ${st.selection_chain.depth()})"
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    if id == "editorPro.smartSelect.shrink" {
+        let (sel_lo, sel_hi) = buf.sel()
+        let cur = aorta.smartnav.ByteSpan.new(sel_lo, sel_hi)
+        if st.selection_chain.current() != cur {
+            st.selection_chain.reset(cur)
+        }
+        let text = buf.full_text()
+        let next = st.selection_chain.shrink_or_scan(text)
+        buf.anchor = buf.boundary(next.lo, .Before)
+        buf.caret = buf.boundary(next.hi, .Before)
+        buf.goal = buf.col_of(buf.caret)
+        let msg = "Smart select shrunk to ${next.lo}..${next.hi} (depth ${st.selection_chain.depth()})"
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    if id == "editorPro.link.detect" {
+        let msg = match link_at_caret(buf) {
+            .Some(link) => format_link_status(link)
+            .None => "No link at caret".clone()
+        }
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    if id == "editorPro.codelens.toggle" {
+        st.codelens_enabled = !st.codelens_enabled
+        let state = if st.codelens_enabled { "on" } else { "off" }
+        let msg = "CodeLens: $state"
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    if id == "editorPro.colSelect.start" {
+        let row = buf.row_of(buf.caret)
+        let col = buf.col_of(buf.caret)
+        st.col_select = aorta.colselect.BoxSelection.collapsed(row, col)
+        st.col_active = true
+        let msg = "Column select started at ${row}:${col}"
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    if id == "editorPro.colSelect.extendUp" {
+        return .Some(col_extend_cmd(mut st, buf, .Up, "up"))
+    }
+    if id == "editorPro.colSelect.extendDown" {
+        return .Some(col_extend_cmd(mut st, buf, .Down, "down"))
+    }
+    if id == "editorPro.colSelect.extendLeft" {
+        return .Some(col_extend_cmd(mut st, buf, .Left, "left"))
+    }
+    if id == "editorPro.colSelect.extendRight" {
+        return .Some(col_extend_cmd(mut st, buf, .Right, "right"))
+    }
+    if id == "editorPro.colSelect.copy" {
+        let text = buf.full_text()
+        let cfg = col_select_config(st, buf)
+        let rows = aorta.colselect.compute_box_selection(text, st.col_select, cfg)
+        st.col_clipboard = aorta.colselect.extract_box_text(text, rows)
+        let msg = "Column select copied ${rows.len()} line(s)"
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    if id == "editorPro.colSelect.paste" {
+        if st.col_clipboard.is_empty() {
+            let msg = "Column clipboard is empty".clone()
+            st.status_note = msg.clone()
+            return .Some(msg)
+        }
+        let text = buf.full_text()
+        let cfg = col_select_config(st, buf)
+        let (next, anchor, caret) = apply_box_paste(text, st.col_select, cfg, st.col_clipboard)
+        let _ = buf.become_text(next, anchor, caret)
+        let msg = "Column select pasted ${st.col_select.line_count()} line(s)"
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    if id == "editorPro.colSelect.clear" {
+        st.col_active = false
+        st.col_select = aorta.colselect.BoxSelection.collapsed(buf.row_of(buf.caret), buf.col_of(buf.caret))
+        let msg = "Column select cleared".clone()
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    if id == "editorPro.semanticTokens.toggle" {
+        st.semantic_enabled = !st.semantic_enabled
+        let state = if st.semantic_enabled { "on" } else { "off" }
+        let msg = "Semantic tokens: $state"
+        st.status_note = msg.clone()
+        return .Some(msg)
+    }
+    .None
+}
+
+// ============================================================================
+// Row-level editor surface projection helpers
+// ============================================================================
+
+/// Projects whitespace marks for 0-based `row` of `buf` under `st.whitespace_mode`.
+/// Selection spans are clamped into row-local UTF-8 byte offsets.
+pub fn whitespace_marks_for_row(
+    st: EditorProState,
+    buf: Buffer,
+    row: u64,
+) -> Vec<aorta.editorpro.WhitespaceMark> {
+    if row >= buf.rows() || st.whitespace_mode is .None { return [] }
+    let (lo, hi) = buf.row_span(row)
+    let line = buf.slice(lo, hi)
+    let sels: Vec<(u64, u64)> = []
+    if st.whitespace_mode is .Selection {
+        let (sel_lo, sel_hi) = buf.sel()
+        if sel_hi > lo && sel_lo < hi {
+            let a = if sel_lo > lo { sel_lo - lo } else { 0u64 }
+            let b = if sel_hi < hi { sel_hi - lo } else { hi - lo }
+            if b > a { sels.push((a, b)) }
+        }
+    }
+    aorta.editorpro.whitespace_marks(line, st.whitespace_mode, sels, st.effective_tab_size(buf))
+}
+
+/// Scans 0-based `row` of `buf` for invisible, control, and Trojan-Source Bidi hazards.
+/// Returned hazard offsets and line numbers are rebased to document coordinates.
+pub fn unicode_hazards_for_row(
+    st: EditorProState,
+    buf: Buffer,
+    row: u64,
+) -> Vec<aorta.editorpro.UnicodeHazard> {
+    if !st.bidi_highlight || row >= buf.rows() { return [] }
+    let (lo, hi) = buf.row_span(row)
+    let line = buf.slice(lo, hi)
+    let hazards = aorta.editorpro.scan_unicode_hazards(line)
+    for i in 0u64..hazards.len() {
+        hazards[i].byte_offset += lo
+        hazards[i].line = row
+    }
+    hazards
+}
+
+/// Merges LSP folding ranges, `#region`/`#endregion` markers, and indentation fallback
+/// for the entire text of `buf`.
+pub fn merged_folds_for_buffer(
+    buf: Buffer,
+    lsp_ranges: [aorta.editorpro.FoldingRange],
+    tab_size: u64,
+) -> aorta.editorpro.FoldingStore {
+    let ts = if tab_size > 0u64 { tab_size } else if buf.indent_size > 0u64 { buf.indent_size } else { 4u64 }
+    aorta.editorpro.FoldingStore.merge(buf.full_text(), lsp_ranges, ts)
+}
+
+/// Applies a synchronized HTML/JSX/XML linked tag rename at `cursor_byte` on `buf`.
+/// Returns the updated `LinkedTagPair` when the edit was applied, or `.None`.
+pub fn linked_tag_edit(
+    st: EditorProState,
+    mut buf: Buffer,
+    cursor_byte: u64,
+    new_name: str,
+) -> Option<aorta.smartnav.LinkedTagPair> {
+    if !st.linked_tags_enabled { return .None }
+    let text = buf.full_text()
+    let .Some(pair) = aorta.smartnav.linked_tag_ranges(text, cursor_byte, st.tag_mode) else { return .None }
+    let .Some((updated_text, updated_pair)) = aorta.smartnav.linked_tag_sync_edit(text, pair, new_name) else { return .None }
+    let caret = updated_pair.open_name.hi
+    let _ = buf.become_text(updated_text, caret, caret)
+    .Some(updated_pair)
+}
+
+/// Detects all document/terminal links on 0-based `row` of `buf`, rebased to document byte offsets.
+pub fn links_in_row(buf: Buffer, row: u64) -> Vec<aorta.smartnav.DetectedLink> {
+    if row >= buf.rows() { return [] }
+    let (lo, hi) = buf.row_span(row)
+    let line = buf.slice(lo, hi)
+    let links = aorta.smartnav.detect_links(line)
+    for i in 0u64..links.len() {
+        links[i].byte_start += lo
+        links[i].byte_end += lo
+    }
+    links
+}
+
+/// Returns the detected link covering `buf.caret` on its current row, if any.
+pub fn link_at_caret(buf: Buffer) -> Option<aorta.smartnav.DetectedLink> {
+    let row = buf.row_of(buf.caret)
+    if row >= buf.rows() { return .None }
+    let (lo, hi) = buf.row_span(row)
+    if buf.caret < lo || buf.caret >= hi { return .None }
+    let line = buf.slice(lo, hi)
+    let .Some(link) = aorta.smartnav.link_at(line, buf.caret - lo) else { return .None }
+    .Some(aorta.smartnav.DetectedLink {
+        kind: link.kind
+        target: link.target
+        line: link.line
+        col: link.col
+        byte_start: link.byte_start + lo
+        byte_end: link.byte_end + lo
+    })
+}
+
+/// Materializes the virtual CodeLens row for 0-based `line`, if enabled and non-empty.
+pub fn codelens_row_for_line(
+    st: EditorProState,
+    line: u64,
+    cell: f32,
+    height: f32,
+) -> Option<aorta.codelens.LensRow> {
+    if !st.codelens_enabled { return .None }
+    let rows = st.codelens.layout(line, line, cell, height)
+    if rows.is_empty() { return .None }
+    .Some(rows[0].clone())
+}
+
+/// Hit-tests row-local pixel `x` against the CodeLens bar on 0-based `line`.
+pub fn codelens_hit(
+    st: EditorProState,
+    line: u64,
+    x: f32,
+    cell: f32,
+    height: f32,
+) -> Option<aorta.codelens.CodeLensItem> {
+    let .Some(row) = codelens_row_for_line(st, line, cell, height) else { return .None }
+    let .Some(idx) = row.hit(x) else { return .None }
+    st.codelens.item(idx)
+}
+
+/// Zero-copy slice of decoded semantic tokens on 0-based `line`.
+pub fn semantic_tokens_for_line(
+    st: view EditorProState,
+    line: u64,
+) -> [aorta.semantictokens.SemanticToken] from { st } {
+    let slice = st.semantic_tokens.tokens_on_line(line)
+    if !st.semantic_enabled { return slice[0..0] }
+    slice
+}
+
+/// Headless-safe `ui.View` renderer for an inline CodeLens virtual row above a source line.
+pub fn draw_codelens_bar<M>(
+    mut v: ui.View<M>,
+    row: aorta.codelens.LensRow,
+    x0: f32,
+    y: f32,
+    width: f32,
+    font_size: f32,
+    bg: ui.Color,
+    pill_bg: ui.Color,
+    text_color: ui.Color,
+    link_color: ui.Color,
+) {
+    if row.height <= 0.0 || width <= 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(x0, y, width, row.height)
+        fill: bg
+    })
+    if row.text.is_empty() { return }
+    for span in row.spans {
+        if span.w > 0.0 {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(x0 + span.x - 3.0, y + 1.0, span.w + 6.0, row.height - 2.0)
+                fill: pill_bg
+                radius: 3.0
+            })
+        }
+    }
+    let color = if row.spans.is_empty() { text_color } else { link_color }
+    let _ = v.paint_text(row.text.clone(), ui.PaintText {
+        at: ui.Rect.new(x0, y, width, row.height)
+        color
+        font: ui.Font.sized(font_size, ui.FACE_REGULAR)
+    })
+}
+
+// ============================================================================
+// Native tests
+// ============================================================================
+
+priv fn w18_editor_pro_requires_storable<T: std.Storable>() {}
+
+priv fn make_test_buf(text: str) -> Buffer {
+    Buffer.new(1u64, .Some("test.rs"), "test.rs", text.clone())
+}
+
+test "w18_editor_pro: EditorProState satisfies Storable and defaults cleanly" {
+    w18_editor_pro_requires_storable<EditorProState>()
+    let st = EditorProState.new()
+    assert st.whitespace_mode is .None
+    assert st.bidi_highlight
+    assert st.linked_tags_enabled
+    assert st.codelens_enabled
+    assert st.semantic_enabled
+    assert !st.col_active
+    assert st.tab_size == 4u64
+    let cmds = w18_editor_pro_commands()
+    assert cmds.len() >= 20u64
+}
+
+test "w18_editor_pro: whitespace 5-mode cycling and row projection" {
+    let st = EditorProState.new()
+    let buf = make_test_buf("  a b  \n\t\tc")
+    assert st.run_command("editorPro.whitespace.unknown", mut buf) is .None
+    assert st.run_command("editorPro.whitespace.cycle", mut buf) == .Some("Render whitespace: boundary")
+    assert st.whitespace_mode is .Boundary
+    let m_boundary = whitespace_marks_for_row(st, buf, 0u64)
+    assert m_boundary.len() == 4u64 // 2 leading + 2 trailing; single internal space omitted
+
+    assert st.run_command("editorPro.whitespace.cycle", mut buf) == .Some("Render whitespace: selection")
+    assert st.whitespace_mode is .Selection
+    buf.anchor = 0u64
+    buf.caret = 4u64
+    let m_sel = whitespace_marks_for_row(st, buf, 0u64)
+    assert m_sel.len() == 3u64 // indices 0, 1, 3
+
+    assert st.run_command("editorPro.whitespace.cycle", mut buf) == .Some("Render whitespace: trailing")
+    assert st.whitespace_mode is .Trailing
+    let m_trail = whitespace_marks_for_row(st, buf, 0u64)
+    assert m_trail.len() == 2u64
+
+    assert st.run_command("editorPro.whitespace.cycle", mut buf) == .Some("Render whitespace: all")
+    assert st.whitespace_mode is .All
+    let m_all = whitespace_marks_for_row(st, buf, 0u64)
+    assert m_all.len() == 5u64
+    let m_tabs = whitespace_marks_for_row(st, buf, 1u64)
+    assert m_tabs.len() == 2u64
+    assert m_tabs[0].kind is .TabArrow
+    assert m_tabs[1].visual_col == 4u64
+
+    assert st.run_command("editorPro.whitespace.cycle", mut buf) == .Some("Render whitespace: none")
+    assert st.whitespace_mode is .None
+    assert whitespace_marks_for_row(st, buf, 0u64).is_empty()
+
+    assert st.run_command("editorPro.whitespace.all", mut buf) is .Some(_)
+    assert st.whitespace_mode is .All
+    assert st.run_command("editorPro.whitespace.trailing", mut buf) is .Some(_)
+    assert st.whitespace_mode is .Trailing
+    assert st.run_command("editorPro.whitespace.selection", mut buf) is .Some(_)
+    assert st.whitespace_mode is .Selection
+    assert st.run_command("editorPro.whitespace.boundary", mut buf) is .Some(_)
+    assert st.whitespace_mode is .Boundary
+    assert st.run_command("editorPro.whitespace.none", mut buf) is .Some(_)
+    assert st.whitespace_mode is .None
+}
+
+test "w18_editor_pro: bidi and invisible unicode hazard detection and toggle" {
+    let st = EditorProState.new()
+    let buf = make_test_buf("clean\nlet a = \"\u{202E}evil\u{200B}\";")
+    assert unicode_hazards_for_row(st, buf, 0u64).is_empty()
+    let hazards = unicode_hazards_for_row(st, buf, 1u64)
+    assert hazards.len() == 2u64
+    assert hazards[0].line == 1u64
+    assert hazards[0].severity is .SecurityBidi
+    assert hazards[0].codepoint == 0x202Eu32
+    assert hazards[0].byte_offset == 6u64 + 9u64
+    assert hazards[1].kind is .ZeroWidth
+    assert hazards[1].codepoint == 0x200Bu32
+
+    assert st.run_command("editorPro.bidi.toggle", mut buf) == .Some("Bidi/invisible hazard highlight: off")
+    assert !st.bidi_highlight
+    assert unicode_hazards_for_row(st, buf, 1u64).is_empty()
+    assert st.run_command("editorPro.bidi.toggle", mut buf) == .Some("Bidi/invisible hazard highlight: on")
+    assert st.bidi_highlight
+}
+
+test "w18_editor_pro: merged folding ranges combine LSP, markers, and indent" {
+    let buf = make_test_buf("// #region demo\nfn main() {\n    let x = 1\n}\n// #endregion\n")
+    let lsp: Vec<aorta.editorpro.FoldingRange> = [
+        aorta.editorpro.FoldingRange { start_line: 1u64, end_line: 3u64, kind: .Other, source: .Lsp }
+    ]
+    let store = merged_folds_for_buffer(buf, lsp, 4u64)
+    assert store.len() >= 2u64
+    let r0 = store.find_range(0u64)
+    assert r0 is .Some(_)
+    let r1 = store.find_range(2u64)
+    assert r1 is .Some(_)
+    let idx = r0 ?? 0u64
+    store.set_collapsed(idx, true)
+    assert store.is_line_hidden(2u64)
+    assert !store.is_line_hidden(0u64)
+}
+
+test "w18_editor_pro: linked HTML tag editing and toggle command" {
+    let st = EditorProState.new()
+    let buf = Buffer.new(2u64, .Some("page.html"), "page.html", "<div class=\"x\"><span>hi</span></div>")
+    let res = linked_tag_edit(st, mut buf, 2u64, "section")
+    assert res is .Some(_)
+    assert buf.full_text() == "<section class=\"x\"><span>hi</span></section>"
+
+    assert st.run_command("editorPro.linkedTags.toggle", mut buf) == .Some("Linked tag editing: off")
+    assert !st.linked_tags_enabled
+    assert linked_tag_edit(st, mut buf, 2u64, "article") is .None
+    assert buf.full_text() == "<section class=\"x\"><span>hi</span></section>"
+}
+
+test "w18_editor_pro: smart expand and shrink selection commands on live buffer" {
+    let st = EditorProState.new()
+    let buf = make_test_buf("fn f() { let value = (foo + bar); }")
+    // Caret on `foo`
+    buf.anchor = 22u64
+    buf.caret = 22u64
+    assert st.run_command("editorPro.smartSelect.expand", mut buf) is .Some(_)
+    assert buf.selected() == "foo"
+    assert st.run_command("editorPro.smartSelect.expand", mut buf) is .Some(_)
+    assert buf.selected() == "foo + bar"
+    assert st.run_command("editorPro.smartSelect.shrink", mut buf) is .Some(_)
+    assert buf.selected() == "foo"
+}
+
+test "w18_editor_pro: document link detection in row and at caret" {
+    let st = EditorProState.new()
+    let buf = make_test_buf("hdr\nsee https://example.com/docs and src/main.rs:42:7 ok")
+    let links = links_in_row(buf, 1u64)
+    assert links.len() == 2u64
+    assert links[0].kind is .Https
+    assert links[0].target == "https://example.com/docs"
+    assert links[0].byte_start == 8u64
+    assert links[1].kind is .Path
+    assert links[1].target == "src/main.rs"
+    assert links[1].line == .Some(42u64)
+    assert links[1].col == .Some(7u64)
+
+    buf.caret = 12u64
+    assert st.run_command("editorPro.link.detect", mut buf) == .Some("Link [https]: https://example.com/docs")
+    buf.caret = 42u64
+    assert st.run_command("editorPro.link.detect", mut buf) == .Some("Link [path]: src/main.rs:42:7")
+    buf.caret = 0u64
+    assert st.run_command("editorPro.link.detect", mut buf) == .Some("No link at caret")
+}
+
+test "w18_editor_pro: column selection start, extend, copy, paste, and clear" {
+    let st = EditorProState.new()
+    let buf = make_test_buf("aa11xx\nbb22yy\ncc33zz")
+    buf.anchor = 2u64
+    buf.caret = 2u64
+    assert st.run_command("editorPro.colSelect.start", mut buf) is .Some(_)
+    assert st.col_active
+    assert st.run_command("editorPro.colSelect.extendDown", mut buf) is .Some(_)
+    assert st.run_command("editorPro.colSelect.extendDown", mut buf) is .Some(_)
+    assert st.run_command("editorPro.colSelect.extendRight", mut buf) is .Some(_)
+    assert st.run_command("editorPro.colSelect.extendRight", mut buf) is .Some(_)
+    assert st.run_command("editorPro.colSelect.copy", mut buf) == .Some("Column select copied 3 line(s)")
+    assert st.col_clipboard == "11\n22\n33"
+
+    // Move rectangle to column 4..6 and paste copied numbers.
+    st.col_select = aorta.colselect.BoxSelection.new(0u64, 4u64, 2u64, 6u64)
+    assert st.run_command("editorPro.colSelect.paste", mut buf) == .Some("Column select pasted 3 line(s)")
+    assert buf.full_text() == "aa1111\nbb2222\ncc3333"
+
+    assert st.run_command("editorPro.colSelect.extendUp", mut buf) is .Some(_)
+    assert st.run_command("editorPro.colSelect.extendLeft", mut buf) is .Some(_)
+    assert st.run_command("editorPro.colSelect.clear", mut buf) == .Some("Column select cleared")
+    assert !st.col_active
+}
+
+test "w18_editor_pro: CodeLens layout, hit-testing, edit anchoring, and toggle" {
+    let st = EditorProState.new()
+    let buf = make_test_buf("fn a() {}\n\nfn b() {}")
+    let items: Vec<aorta.codelens.CodeLensItem> = [
+        aorta.codelens.CodeLensItem { line: 0u64, start_col: 0u64, end_col: 4u64, title: "3 refs", command_id: "refs", resolved: true }
+        aorta.codelens.CodeLensItem { line: 2u64, start_col: 0u64, end_col: 4u64, title: "Run", command_id: "run", resolved: true }
+    ]
+    assert st.accept_codelens(1u64, move items)
+    let .Some(row0) = codelens_row_for_line(st, 0u64, 8.0, 18.0) else { assert false; return }
+    assert row0.text == "3 refs"
+    let .Some(hit) = codelens_hit(st, 0u64, 4.0, 8.0, 18.0) else { assert false; return }
+    assert hit.command_id == "refs"
+    assert codelens_hit(st, 0u64, 200.0, 8.0, 18.0) is .None
+
+    // Insert 2 lines at line 1 -> lens on line 2 moves to line 4.
+    st.codelens_apply_line_edit(1u64, 0u64, 2u64)
+    assert codelens_row_for_line(st, 2u64, 8.0, 18.0) is .None
+    let .Some(moved) = codelens_row_for_line(st, 4u64, 8.0, 18.0) else { assert false; return }
+    assert moved.text == "Run"
+
+    assert st.run_command("editorPro.codelens.toggle", mut buf) == .Some("CodeLens: off")
+    assert codelens_row_for_line(st, 0u64, 8.0, 18.0) is .None
+    assert st.run_command("editorPro.codelens.toggle", mut buf) == .Some("CodeLens: on")
+    assert codelens_row_for_line(st, 0u64, 8.0, 18.0) is .Some(_)
+}
+
+test "w18_editor_pro: semantic tokens full, delta, line projection, and toggle" {
+    let st = EditorProState.new()
+    let buf = make_test_buf("fn foo() {}\nlet bar = 1")
+    // Standard legend: Function=12, Variable=8, Keyword=15
+    let raw: Vec<u64> = [
+        0u64, 3u64, 3u64, 12u64, 1u64, // line 0, col 3..6 `foo` Function declaration
+        1u64, 4u64, 3u64, 8u64, 0u64,  // line 1, col 4..7 `bar` Variable
+    ]
+    assert st.apply_semantic_full(move raw, .Some("v1")) is .Ok(())
+    let l0 = semantic_tokens_for_line(st, 0u64)
+    assert l0.len() == 1u64
+    assert l0[0].token_type is .Function
+    assert l0[0].start == 3u32
+    let l1 = semantic_tokens_for_line(st, 1u64)
+    assert l1.len() == 1u64
+    assert l1[0].token_type is .Variable
+
+    // Delta: change token 1 type from Variable (8) to Property (9)
+    let edits: Vec<aorta.semantictokens.SemanticTokensEdit> = [
+        aorta.semantictokens.SemanticTokensEdit { start: 8u64, delete_count: 1u64, data: [9u64] }
+    ]
+    assert st.apply_semantic_delta(edits, .Some("v2")) is .Ok(())
+    let l1_after = semantic_tokens_for_line(st, 1u64)
+    assert l1_after.len() == 1u64
+    assert l1_after[0].token_type is .Property
+
+    assert st.run_command("editorPro.semanticTokens.toggle", mut buf) == .Some("Semantic tokens: off")
+    assert semantic_tokens_for_line(st, 0u64).len() == 0u64
+    assert st.run_command("editorPro.semanticTokens.toggle", mut buf) == .Some("Semantic tokens: on")
+    assert semantic_tokens_for_line(st, 0u64).len() == 1u64
+}
+
+test "w18_editor_pro: headless ui.View renders CodeLens bar cleanly" {
+    let st = EditorProState.new()
+    let items: Vec<aorta.codelens.CodeLensItem> = [
+        aorta.codelens.CodeLensItem { line: 0u64, start_col: 0u64, end_col: 2u64, title: "2 references", command_id: "refs", resolved: true }
+        aorta.codelens.CodeLensItem { line: 0u64, start_col: 3u64, end_col: 5u64, title: "Run", command_id: "run", resolved: true }
+    ]
+    assert st.accept_codelens(1u64, move items)
+    let .Some(row) = codelens_row_for_line(st, 0u64, 7.0, 18.0) else { assert false; return }
+    let v = ui.View.new<Msg>(256, 800.0, 600.0)
+    draw_codelens_bar(
+        mut v,
+        row,
+        40.0,
+        10.0,
+        400.0,
+        11.0,
+        ui.Color.from_rgb(0x1E1E1Eu32, 1.0),
+        ui.Color.from_rgb(0x2D2D30u32, 1.0),
+        ui.Color.from_rgb(0x999999u32, 1.0),
+        ui.Color.from_rgb(0x4FC1FFu32, 1.0),
+    )
+    ui.View.finish_build(v)
+}

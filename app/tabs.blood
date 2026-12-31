@@ -156,6 +156,20 @@ pub fn App.tab_label_tooltip(s: App, index: u64) -> aorta.tablabels.TabTooltip {
     tab_tooltip_parts(s, index)
 }
 
+/// Disambiguated tab label split into primary file name and muted parent-directory detail
+/// (`mods/tablabels/` `TabLabelParts`).
+pub fn App.tab_label_parts(s: App, index: u64) -> aorta.tablabels.TabLabelParts {
+    let tip = tab_tooltip_parts(s, index)
+    aorta.tablabels.TabLabelParts { name: tip.name, detail: tip.detail }
+}
+
+/// Cached tab label truncated UTF-8-safely using `mode` (`.Left` or `.Middle`).
+pub fn App.tab_label_truncated(s: App, index: u64, max_chars: u64, mode: aorta.tablabels.TruncateMode) -> str {
+    let label = s.tab_label(index)
+    if label.is_empty() { return label }
+    aorta.tablabels.truncate(label, max_chars, mode)
+}
+
 /// Focus an open buffer without changing its tab role.
 pub fn App.tab_activate(mut s: App, id: u64) {
     let changed = s.tab_adopt_changed()
@@ -409,4 +423,43 @@ test "buffers opened and focused outside the strip are adopted, never lost" {
     s.active = 0
     s.settle(false)
     assert s.tabs.is_empty()
+}
+
+test "tab label parts, UTF-8 truncation and tooltips wire tablabels helpers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-tablabels-app")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let one = std.path.join(dir.path(), "alpha")
+        let two = std.path.join(dir.path(), "beta")
+        std.sys.Fs.make_dir_all(one)?
+        std.sys.Fs.make_dir_all(two)?
+        let a = std.path.join(one, "very_long_component_name.blood")
+        let b = std.path.join(two, "very_long_component_name.blood")
+        let c = std.path.join(one, "caf\u{00E9}.blood")
+        std.sys.write_text(a, "a")?
+        std.sys.write_text(b, "b")?
+        std.sys.write_text(c, "c")?
+        let s = App {}
+        s.open_path(a)
+        s.open_path(b)
+        s.open_path(c)
+        let pa = s.tab_label_parts(0)
+        let pb = s.tab_label_parts(1)
+        let pc = s.tab_label_parts(2)
+        assert pa.name == "very_long_component_name.blood" && pa.detail == "alpha"
+        assert pb.name == "very_long_component_name.blood" && pb.detail == "beta"
+        assert pc.name == "caf\u{00E9}.blood" && pc.detail == ""
+        assert pa.display() != pb.display()
+        // Middle truncation keeps the .blood extension whole; left keeps the tail.
+        let mid = s.tab_label_short(0, 12)
+        assert mid.contains("\u{2026}") && mid.ends_with(".blood")
+        let mid2 = s.tab_label_truncated(0, 12, .Middle)
+        assert mid2 == mid
+        let left = s.tab_label_truncated(2, 7, .Left)
+        assert left.starts_with("\u{2026}") && left.ends_with(".blood")
+        assert s.tab_label_truncated(2, 0, .Middle) == ""
+        assert s.tab_label_truncated(99, 10, .Left) == ""
+        let tip = s.tab_label_tooltip(0)
+        assert tip.name == "very_long_component_name.blood" && tip.detail == "alpha" && tip.path == a
+    }
 }

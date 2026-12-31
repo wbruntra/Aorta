@@ -1,0 +1,5 @@
+/// `aorta.merge3`: VS Code / RSCode 3-way line merge engine and inline conflict resolver.
+Package {
+    name: "aorta.merge3"
+    deps: [Dep { name: "aorta" }]
+}

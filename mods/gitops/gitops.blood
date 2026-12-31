@@ -1,0 +1,1650 @@
+/// Native Git Worktree Manager and Interactive Rebase (`git-rebase-todo`) editor engine for Aorta.
+///
+/// Provides:
+/// - **Git Worktree Manager**:
+///   - Lossy-safe, diagnostic-emitting parser for `git worktree list --porcelain` supporting main
+///     and linked worktrees, `HEAD` SHA, `branch`, `detached`, `bare`, `locked [reason]`,
+///     `prunable [reason]`, CRLF/LF/CR line endings, spaces in Windows and POSIX paths, and
+///     recovery from malformed blocks.
+///   - Safe argv command builders and validation for `add` (new branch, existing branch, detach),
+///     `remove` (refuses removing main worktree and locked worktrees without force; uses double
+///     `--force` when force-removing a locked worktree), `lock`, `unlock`, and `prune`.
+/// - **Interactive Rebase (`git-rebase-todo`) Engine**:
+///   - Byte-for-byte lossless parser and serializer preserving comments, blank lines, unknown lines,
+///     short action aliases, flags (`-c`/`-C`), exact line endings (LF, CRLF, CR, or none on EOF),
+///     and all rebase actions (`.Pick`, `.Reword`, `.Edit`, `.Squash`, `.Fixup`, `.Drop`, `.Exec`,
+///     `.Break`, `.Label`, `.Reset`, `.Merge`).
+///   - `RebasePlan` (`std.Storable`): move entries up/down, change commit actions, validate rebase
+///     invariants (including rejecting `squash`/`fixup` when no preceding kept commit exists),
+///     compute resulting commit counts and squash preview groups, and bounded undo/redo.
+///
+/// Every exported type is plain owned data satisfying `std.Storable`, with zero capabilities or FFI.
+namespace aorta.gitops
+
+/// Default bounded undo/redo history capacity for `RebasePlan`.
+pub const DEFAULT_MAX_UNDO: u64 = 128u64
+
+// ============================================================================
+// Internal text & path helpers
+// ============================================================================
+
+priv struct RawLine {
+    raw: str = ""
+    ending: str = ""
+}
+
+/// Split `input` into lines while preserving each line's exact ending (`"\r\n"`, `"\n"`, `"\r"`,
+/// or `""` for a trailing line without a newline). Concatenating `raw + ending` is lossless.
+priv fn split_lines_with_endings(input: str) -> Vec<RawLine> {
+    let out: Vec<RawLine> = []
+    let n = input.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        let b = input.byte(i)
+        if b == 13u8 { // '\r'
+            let raw = input[start..i].clone()
+            if i + 1u64 < n && input.byte(i + 1u64) == 10u8 {
+                out.push(RawLine { raw, ending: "\r\n" })
+                i += 2u64
+            } else {
+                out.push(RawLine { raw, ending: "\r" })
+                i += 1u64
+            }
+            start = i
+        } else if b == 10u8 { // '\n'
+            let raw = input[start..i].clone()
+            out.push(RawLine { raw, ending: "\n" })
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n {
+        out.push(RawLine { raw: input[start..n].clone(), ending: "" })
+    }
+    out
+}
+
+/// Infer the dominant line ending for inserting/normalizing lines (`"\r\n"` if CRLF appears first).
+priv fn detect_default_ending(lines: Vec<RawLine>) -> str {
+    for l in lines {
+        if !l.ending.is_empty() {
+            return l.ending.clone()
+        }
+    }
+    "\n"
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_all_hex(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    for i in 0..n {
+        if !is_ascii_hex(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn has_ctl_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_blank_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_ascii_ws(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Skip leading spaces and tabs starting at `from`.
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n && is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+/// Advance over a non-whitespace token starting at `from`.
+priv fn scan_token_end(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n && !is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Normalize a worktree path for collision/lookup comparison.
+/// Converts `\` to `/`, collapses trailing slashes (preserving `/` and `C:/`), and lowercases
+/// ASCII letters for Windows drive-letter or UNC paths.
+priv fn normalize_worktree_path(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    let b = std.text.Builder.with_capacity(n)
+    for i in 0..n {
+        let c = path.byte(i)
+        if c == 92u8 { // '\\'
+            b.push_byte(47u8) // '/'
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let slashed = b.finish()
+    let slen = slashed.len()
+    // Strip trailing slashes except root "/" or "X:/"
+    let end = slen
+    while end > 1u64 && slashed.byte(end - 1u64) == 47u8 {
+        if end == 3u64 && is_ascii_alpha(slashed.byte(0u64)) && slashed.byte(1u64) == 58u8 {
+            break
+        }
+        end -= 1u64
+    }
+    let is_win_drive = end >= 2u64 && is_ascii_alpha(slashed.byte(0u64)) && slashed.byte(1u64) == 58u8
+    let is_unc = end >= 2u64 && slashed.byte(0u64) == 47u8 && slashed.byte(1u64) == 47u8
+    if is_win_drive || is_unc {
+        let lb = std.text.Builder.with_capacity(end)
+        for i in 0..end {
+            lb.push_byte(ascii_lower_byte(slashed.byte(i)))
+        }
+        lb.finish()
+    } else {
+        slashed[0..end].clone()
+    }
+}
+
+/// Return true if `branch_name` (e.g. `"main"` or `"refs/heads/main"`) matches `entry.branch`.
+priv fn branch_matches(entry_branch: Option<str>, query: str) -> bool {
+    match entry_branch {
+        .None => false,
+        .Some(eb) => {
+            if eb == query { return true }
+            let prefix = "refs/heads/"
+            let eb_short = if eb.starts_with(prefix) { eb[prefix.len()..eb.len()].clone() } else { eb }
+            let q_short = if query.starts_with(prefix) { query[prefix.len()..query.len()].clone() } else { query }
+            eb_short == q_short
+        }
+    }
+}
+
+priv fn find_worktree_by_path(entries: Vec<WorktreeEntry>, path: str) -> Option<WorktreeEntry> {
+    let want = normalize_worktree_path(path)
+    if want.is_empty() { return .None }
+    for e in entries {
+        if normalize_worktree_path(e.path) == want {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Part 1: Git Worktree Manager
+// ============================================================================
+
+/// Classification of a registered Git worktree.
+@derive(Copy, Eq, Show)
+pub enum WorktreeKind {
+    Main
+    Linked
+}
+
+/// One worktree block parsed from `git worktree list --porcelain`.
+@derive(Eq, Show)
+pub struct WorktreeEntry {
+    pub path: str = ""
+    pub head: str = ""
+    pub branch: Option<str> = .None
+    pub detached: bool = false
+    pub bare: bool = false
+    pub locked: bool = false
+    pub lock_reason: Option<str> = .None
+    pub prunable: bool = false
+    pub prune_reason: Option<str> = .None
+    pub is_main: bool = false
+}
+
+/// Returns `.Main` for the primary repository working tree and `.Linked` otherwise.
+pub fn WorktreeEntry.kind(e: WorktreeEntry) -> WorktreeKind {
+    if e.is_main { .Main } else { .Linked }
+}
+
+/// Branch name with `refs/heads/` stripped when present.
+pub fn WorktreeEntry.short_branch(e: WorktreeEntry) -> Option<str> {
+    match e.branch {
+        .None => .None,
+        .Some(ref_name) => {
+            let prefix = "refs/heads/"
+            if ref_name.starts_with(prefix) {
+                .Some(ref_name[prefix.len()..ref_name.len()].clone())
+            } else {
+                .Some(ref_name.clone())
+            }
+        }
+    }
+}
+
+/// Short (7-character) commit SHA prefix for display.
+pub fn WorktreeEntry.short_head(e: WorktreeEntry) -> str {
+    if e.head.len() > 7u64 {
+        e.head[0..7u64].clone()
+    } else {
+        e.head.clone()
+    }
+}
+
+/// True iff the worktree is neither locked nor marked prunable.
+pub fn WorktreeEntry.is_healthy(e: WorktreeEntry) -> bool {
+    !e.locked && !e.prunable
+}
+
+/// Severity level for worktree porcelain parser diagnostics.
+@derive(Copy, Eq, Show)
+pub enum WorktreeDiagSeverity {
+    Warning
+    Error
+}
+
+/// Diagnostic emitted while parsing `git worktree list --porcelain`.
+@derive(Eq, Show)
+pub struct WorktreeDiagnostic {
+    pub severity: WorktreeDiagSeverity = .Warning
+    pub line: u64 = 0u64
+    pub message: str = ""
+}
+
+/// Parsed worktree list plus non-fatal diagnostics for malformed input.
+@derive(Eq, Show)
+pub struct WorktreeParseResult {
+    pub entries: Vec<WorktreeEntry> = []
+    pub diagnostics: Vec<WorktreeDiagnostic> = []
+}
+
+priv fn finalize_worktree_entry(
+    mut entries: Vec<WorktreeEntry>,
+    mut diags: Vec<WorktreeDiagnostic>,
+    entry: WorktreeEntry,
+    block_start_line: u64
+) {
+    if !entry.bare && entry.head.is_empty() {
+        diags.push(WorktreeDiagnostic {
+            severity: .Warning,
+            line: block_start_line,
+            message: "worktree block missing HEAD commit SHA: ${entry.path}",
+        })
+    }
+    let finalized = entry.clone()
+    finalized.is_main = entries.is_empty()
+    entries.push(finalized)
+}
+
+/// Parse the output of `git worktree list --porcelain`.
+///
+/// Handles LF, CRLF, and lone CR line endings, spaces in Windows/POSIX/UNC paths, optional
+/// reasons on `locked` and `prunable`, bare/detached repositories, and malformed blocks safely
+/// without aborting valid entries.
+pub fn parse_worktree_porcelain(input: str) -> WorktreeParseResult {
+    let entries: Vec<WorktreeEntry> = []
+    let diags: Vec<WorktreeDiagnostic> = []
+    let lines = split_lines_with_endings(input)
+
+    let has_current = false
+    let skip_block = false
+    let current = WorktreeEntry {}
+    let block_start_line = 0u64
+
+    for idx in 0..lines.len() {
+        let line_no = idx + 1u64
+        let raw = lines[idx].raw
+
+        if raw.is_empty() {
+            if has_current {
+                finalize_worktree_entry(mut entries, mut diags, current, block_start_line)
+                has_current = false
+                current = WorktreeEntry {}
+            }
+            skip_block = false
+            continue
+        }
+
+        // Start of a new worktree block (even if a malformed input omitted the blank separator).
+        if raw.starts_with("worktree ") {
+            if has_current {
+                diags.push(WorktreeDiagnostic {
+                    severity: .Warning,
+                    line: line_no,
+                    message: "missing blank line between worktree blocks",
+                })
+                finalize_worktree_entry(mut entries, mut diags, current, block_start_line)
+                has_current = false
+                current = WorktreeEntry {}
+            }
+            skip_block = false
+            let path = raw[9..raw.len()].clone()
+            if path.is_empty() || is_blank_ascii(path) {
+                diags.push(WorktreeDiagnostic {
+                    severity: .Error,
+                    line: line_no,
+                    message: "worktree entry has empty path",
+                })
+                skip_block = true
+            } else {
+                current = WorktreeEntry { path }
+                has_current = true
+                block_start_line = line_no
+            }
+            continue
+        }
+
+        if raw == "worktree" {
+            if has_current {
+                finalize_worktree_entry(mut entries, mut diags, current, block_start_line)
+                has_current = false
+                current = WorktreeEntry {}
+            }
+            diags.push(WorktreeDiagnostic {
+                severity: .Error,
+                line: line_no,
+                message: "worktree entry is missing path",
+            })
+            skip_block = true
+            continue
+        }
+
+        if skip_block {
+            continue
+        }
+
+        if !has_current {
+            diags.push(WorktreeDiagnostic {
+                severity: .Error,
+                line: line_no,
+                message: "unexpected attribute before 'worktree <path>': ${raw}",
+            })
+            skip_block = true
+            continue
+        }
+
+        if raw.starts_with("HEAD ") {
+            let sha = raw[5..raw.len()].clone()
+            if sha.is_empty() || !is_all_hex(sha) {
+                diags.push(WorktreeDiagnostic {
+                    severity: .Warning,
+                    line: line_no,
+                    message: "invalid HEAD SHA '${sha}'",
+                })
+            }
+            current.head = sha
+        } else if raw == "HEAD" {
+            diags.push(WorktreeDiagnostic {
+                severity: .Warning,
+                line: line_no,
+                message: "HEAD line is missing commit SHA",
+            })
+        } else if raw.starts_with("branch ") {
+            let ref_name = raw[7..raw.len()].clone()
+            if ref_name.is_empty() {
+                diags.push(WorktreeDiagnostic {
+                    severity: .Warning,
+                    line: line_no,
+                    message: "branch line is missing ref name",
+                })
+            } else {
+                current.branch = .Some(ref_name)
+            }
+        } else if raw == "branch" {
+            diags.push(WorktreeDiagnostic {
+                severity: .Warning,
+                line: line_no,
+                message: "branch line is missing ref name",
+            })
+        } else if raw == "detached" {
+            current.detached = true
+        } else if raw == "bare" {
+            current.bare = true
+        } else if raw == "locked" {
+            current.locked = true
+            current.lock_reason = .None
+        } else if raw.starts_with("locked ") {
+            current.locked = true
+            let reason = raw[7..raw.len()].clone()
+            if reason.is_empty() {
+                current.lock_reason = .None
+            } else {
+                current.lock_reason = .Some(reason)
+            }
+        } else if raw == "prunable" {
+            current.prunable = true
+            current.prune_reason = .None
+        } else if raw.starts_with("prunable ") {
+            current.prunable = true
+            let reason = raw[9..raw.len()].clone()
+            if reason.is_empty() {
+                current.prune_reason = .None
+            } else {
+                current.prune_reason = .Some(reason)
+            }
+        } else {
+            diags.push(WorktreeDiagnostic {
+                severity: .Warning,
+                line: line_no,
+                message: "unrecognized worktree porcelain line: ${raw}",
+            })
+        }
+    }
+
+    if has_current {
+        finalize_worktree_entry(mut entries, mut diags, current, block_start_line)
+    }
+
+    WorktreeParseResult { entries, diagnostics: diags }
+}
+
+// ============================================================================
+// Git Worktree Command Builders & Validation
+// ============================================================================
+
+/// Safe argv representation of a `git` command (never invokes a shell).
+@derive(Eq, Show)
+pub struct GitCommand {
+    pub program: str = "git"
+    pub args: Vec<str> = []
+}
+
+/// Format a `GitCommand` as a human-readable shell-quoted command line for display/logging only.
+pub fn GitCommand.to_display(cmd: GitCommand) -> str {
+    let b = std.text.Builder.with_capacity(64u64)
+    b.push_str(cmd.program)
+    for arg in cmd.args {
+        b.push_byte(32u8)
+        let needs_quote = arg.is_empty()
+        if !needs_quote {
+            for i in 0..arg.len() {
+                let c = arg.byte(i)
+                if c == 32u8 || c == 9u8 || c == 34u8 || c == 39u8 {
+                    needs_quote = true
+                    break
+                }
+            }
+        }
+        if needs_quote {
+            b.push_byte(34u8)
+            for i in 0..arg.len() {
+                let c = arg.byte(i)
+                if c == 34u8 || c == 92u8 {
+                    b.push_byte(92u8)
+                }
+                b.push_byte(c)
+            }
+            b.push_byte(34u8)
+        } else {
+            b.push_str(arg)
+        }
+    }
+    b.finish()
+}
+
+/// Validation failure returned by worktree command builders.
+@derive(Eq, Show)
+pub struct CommandError {
+    pub code: str = ""
+    pub message: str = ""
+}
+
+/// How `git worktree add` should initialize HEAD in the new worktree.
+@derive(Eq, Show)
+pub enum WorktreeAddMode {
+    ExistingBranch(str)
+    NewBranch { name: str, start_point: Option<str> = .None }
+    Detach { commit: str }
+}
+
+/// Options for `build_worktree_add`.
+@derive(Eq, Show)
+pub struct WorktreeAddOptions {
+    pub path: str = ""
+    pub mode: WorktreeAddMode = .Detach { commit: "HEAD" }
+    pub force: bool = false
+    pub lock: bool = false
+    pub lock_reason: Option<str> = .None
+    pub checkout: bool = true
+    pub track: bool = false
+}
+
+/// Options for `build_worktree_remove`.
+@derive(Eq, Show)
+pub struct WorktreeRemoveOptions {
+    pub path: str = ""
+    pub force: bool = false
+}
+
+/// Options for `build_worktree_lock`.
+@derive(Eq, Show)
+pub struct WorktreeLockOptions {
+    pub path: str = ""
+    pub reason: Option<str> = .None
+}
+
+/// Options for `build_worktree_prune`.
+@derive(Eq, Show)
+pub struct WorktreePruneOptions {
+    pub dry_run: bool = false
+    pub verbose: bool = false
+    pub expire: Option<str> = .None
+}
+
+/// Validate a worktree filesystem path against empty/control/option-injection inputs.
+pub fn validate_worktree_path(path: str) -> Option<CommandError> {
+    if path.is_empty() || is_blank_ascii(path) {
+        return .Some(CommandError {
+            code: "invalid_path",
+            message: "worktree path must not be empty",
+        })
+    }
+    if has_ctl_or_nul(path) {
+        return .Some(CommandError {
+            code: "invalid_path",
+            message: "worktree path must not contain NUL, CR, or LF characters",
+        })
+    }
+    if path.byte(0u64) == 45u8 { // '-'
+        return .Some(CommandError {
+            code: "invalid_path",
+            message: "worktree path must not start with '-'",
+        })
+    }
+    .None
+}
+
+/// Validate a Git branch name against `git check-ref-format` safety rules.
+pub fn validate_branch_name(name: str) -> Option<CommandError> {
+    let n = name.len()
+    if n == 0u64 {
+        return .Some(CommandError {
+            code: "invalid_branch",
+            message: "branch name must not be empty",
+        })
+    }
+    let first = name.byte(0u64)
+    if first == 45u8 || first == 46u8 || first == 47u8 { // '-', '.', '/'
+        return .Some(CommandError {
+            code: "invalid_branch",
+            message: "branch name '${name}' must not start with '-', '.', or '/'",
+        })
+    }
+    let last = name.byte(n - 1u64)
+    if last == 46u8 || last == 47u8 { // '.', '/'
+        return .Some(CommandError {
+            code: "invalid_branch",
+            message: "branch name '${name}' must not end with '.' or '/'",
+        })
+    }
+    if name.ends_with(".lock") {
+        return .Some(CommandError {
+            code: "invalid_branch",
+            message: "branch name '${name}' must not end with '.lock'",
+        })
+    }
+    if name.contains("..") || name.contains("//") || name.contains("@{") || name.contains("/.") {
+        return .Some(CommandError {
+            code: "invalid_branch",
+            message: "branch name '${name}' contains a disallowed sequence",
+        })
+    }
+    for i in 0..n {
+        let c = name.byte(i)
+        if c <= 32u8 || c == 127u8
+            || c == 126u8 || c == 94u8 || c == 58u8   // ~ ^ :
+            || c == 63u8 || c == 42u8 || c == 91u8    // ? * [
+            || c == 92u8 {                            // \
+            return .Some(CommandError {
+                code: "invalid_branch",
+                message: "branch name '${name}' contains a disallowed character",
+            })
+        }
+    }
+    .None
+}
+
+/// Validate a commit-ish / revision argument against empty, whitespace, control, or option syntax.
+pub fn validate_commit_ref(rev: str) -> Option<CommandError> {
+    if rev.is_empty() {
+        return .Some(CommandError {
+            code: "invalid_ref",
+            message: "commit reference must not be empty",
+        })
+    }
+    if rev.byte(0u64) == 45u8 {
+        return .Some(CommandError {
+            code: "invalid_ref",
+            message: "commit reference '${rev}' must not start with '-'",
+        })
+    }
+    for i in 0..rev.len() {
+        let c = rev.byte(i)
+        if c <= 32u8 || c == 127u8 {
+            return .Some(CommandError {
+                code: "invalid_ref",
+                message: "commit reference '${rev}' contains whitespace or control characters",
+            })
+        }
+    }
+    .None
+}
+
+/// Build and validate a `git worktree add` command.
+pub fn build_worktree_add(opts: WorktreeAddOptions, existing: Vec<WorktreeEntry>) -> Result<GitCommand, CommandError> {
+    if validate_worktree_path(opts.path) is .Some(err) {
+        return Result.Err(err)
+    }
+    if find_worktree_by_path(existing, opts.path) is .Some(_) {
+        return Result.Err(CommandError {
+            code: "worktree_already_exists",
+            message: "a worktree is already registered at '${opts.path}'",
+        })
+    }
+    if opts.lock_reason is .Some(reason) {
+        if has_ctl_or_nul(reason) {
+            return Result.Err(CommandError {
+                code: "invalid_reason",
+                message: "lock reason must not contain NUL, CR, or LF characters",
+            })
+        }
+    }
+
+    let args: Vec<str> = ["worktree", "add"]
+    if opts.force {
+        args.push("--force")
+    }
+    if !opts.checkout {
+        args.push("--no-checkout")
+    }
+    if opts.lock {
+        args.push("--lock")
+        if opts.lock_reason is .Some(reason) && !reason.is_empty() {
+            args.push("--reason")
+            args.push(reason.clone())
+        }
+    }
+
+    match opts.mode {
+        .ExistingBranch(branch) => {
+            if validate_branch_name(branch) is .Some(err) {
+                return Result.Err(err)
+            }
+            if !opts.force {
+                for entry in existing {
+                    if branch_matches(entry.branch, branch) {
+                        return Result.Err(CommandError {
+                            code: "branch_already_used",
+                            message: "branch '${branch}' is already checked out at '${entry.path}'",
+                        })
+                    }
+                }
+            }
+            args.push(opts.path.clone())
+            args.push(branch.clone())
+        }
+        .NewBranch { name, start_point } => {
+            if validate_branch_name(name) is .Some(err) {
+                return Result.Err(err)
+            }
+            if !opts.force {
+                for entry in existing {
+                    if branch_matches(entry.branch, name) {
+                        return Result.Err(CommandError {
+                            code: "branch_already_used",
+                            message: "branch '${name}' is already checked out at '${entry.path}'",
+                        })
+                    }
+                }
+            }
+            if start_point is .Some(sp) {
+                if validate_commit_ref(sp) is .Some(err) {
+                    return Result.Err(err)
+                }
+            }
+            if opts.track {
+                args.push("--track")
+            }
+            args.push("-b")
+            args.push(name.clone())
+            args.push(opts.path.clone())
+            if start_point is .Some(sp) {
+                args.push(sp.clone())
+            }
+        }
+        .Detach { commit } => {
+            if validate_commit_ref(commit) is .Some(err) {
+                return Result.Err(err)
+            }
+            args.push("--detach")
+            args.push(opts.path.clone())
+            args.push(commit.clone())
+        }
+    }
+
+    Result.Ok(GitCommand { program: "git", args })
+}
+
+/// Build and validate a `git worktree remove` command.
+///
+/// Refuses removing the main worktree unconditionally, and refuses removing a locked worktree
+/// unless `opts.force` is true (emitting `--force --force` as Git requires for locked trees).
+pub fn build_worktree_remove(opts: WorktreeRemoveOptions, existing: Vec<WorktreeEntry>) -> Result<GitCommand, CommandError> {
+    if validate_worktree_path(opts.path) is .Some(err) {
+        return Result.Err(err)
+    }
+
+    let args: Vec<str> = ["worktree", "remove"]
+    if find_worktree_by_path(existing, opts.path) is .Some(entry) {
+        if entry.is_main {
+            return Result.Err(CommandError {
+                code: "cannot_remove_main",
+                message: "refusing to remove the main worktree '${entry.path}'",
+            })
+        }
+        if entry.locked {
+            if !opts.force {
+                return Result.Err(CommandError {
+                    code: "worktree_locked",
+                    message: "worktree '${entry.path}' is locked; pass force to remove it",
+                })
+            }
+            // Git requires two --force flags to remove a locked worktree.
+            args.push("--force")
+            args.push("--force")
+        } else if opts.force {
+            args.push("--force")
+        }
+    } else if opts.force {
+        args.push("--force")
+    }
+
+    args.push(opts.path.clone())
+    Result.Ok(GitCommand { program: "git", args })
+}
+
+/// Build and validate a `git worktree lock` command.
+pub fn build_worktree_lock(opts: WorktreeLockOptions, existing: Vec<WorktreeEntry>) -> Result<GitCommand, CommandError> {
+    if validate_worktree_path(opts.path) is .Some(err) {
+        return Result.Err(err)
+    }
+    if opts.reason is .Some(reason) {
+        if has_ctl_or_nul(reason) {
+            return Result.Err(CommandError {
+                code: "invalid_reason",
+                message: "lock reason must not contain NUL, CR, or LF characters",
+            })
+        }
+    }
+    if find_worktree_by_path(existing, opts.path) is .Some(entry) {
+        if entry.is_main {
+            return Result.Err(CommandError {
+                code: "cannot_lock_main",
+                message: "cannot lock the main worktree '${entry.path}'",
+            })
+        }
+        if entry.locked {
+            return Result.Err(CommandError {
+                code: "already_locked",
+                message: "worktree '${entry.path}' is already locked",
+            })
+        }
+    }
+
+    let args: Vec<str> = ["worktree", "lock"]
+    if opts.reason is .Some(reason) && !reason.is_empty() {
+        args.push("--reason")
+        args.push(reason.clone())
+    }
+    args.push(opts.path.clone())
+    Result.Ok(GitCommand { program: "git", args })
+}
+
+/// Build and validate a `git worktree unlock` command.
+pub fn build_worktree_unlock(path: str, existing: Vec<WorktreeEntry>) -> Result<GitCommand, CommandError> {
+    if validate_worktree_path(path) is .Some(err) {
+        return Result.Err(err)
+    }
+    if find_worktree_by_path(existing, path) is .Some(entry) {
+        if entry.is_main {
+            return Result.Err(CommandError {
+                code: "cannot_unlock_main",
+                message: "cannot unlock the main worktree '${entry.path}'",
+            })
+        }
+        if !entry.locked {
+            return Result.Err(CommandError {
+                code: "not_locked",
+                message: "worktree '${entry.path}' is not locked",
+            })
+        }
+    }
+    Result.Ok(GitCommand {
+        program: "git",
+        args: ["worktree", "unlock", path.clone()],
+    })
+}
+
+/// Build and validate a `git worktree prune` command.
+pub fn build_worktree_prune(opts: WorktreePruneOptions) -> Result<GitCommand, CommandError> {
+    let args: Vec<str> = ["worktree", "prune"]
+    if opts.dry_run {
+        args.push("--dry-run")
+    }
+    if opts.verbose {
+        args.push("--verbose")
+    }
+    if opts.expire is .Some(expire) {
+        if expire.is_empty() || is_blank_ascii(expire) || has_ctl_or_nul(expire) || expire.byte(0u64) == 45u8 {
+            return Result.Err(CommandError {
+                code: "invalid_expire",
+                message: "expire value '${expire}' is invalid",
+            })
+        }
+        args.push("--expire")
+        args.push(expire.clone())
+    }
+    Result.Ok(GitCommand { program: "git", args })
+}
+
+// ============================================================================
+// Part 2: Interactive Rebase (`git-rebase-todo`) Engine
+// ============================================================================
+
+/// All supported actions in a `git-rebase-todo` script.
+@derive(Copy, Eq, Show)
+pub enum RebaseAction {
+    Pick
+    Reword
+    Edit
+    Squash
+    Fixup
+    Drop
+    Exec
+    Break
+    Label
+    Reset
+    Merge
+}
+
+/// Canonical full keyword for a rebase action.
+pub fn RebaseAction.keyword(a: RebaseAction) -> str {
+    match a {
+        .Pick => "pick",
+        .Reword => "reword",
+        .Edit => "edit",
+        .Squash => "squash",
+        .Fixup => "fixup",
+        .Drop => "drop",
+        .Exec => "exec",
+        .Break => "break",
+        .Label => "label",
+        .Reset => "reset",
+        .Merge => "merge",
+    }
+}
+
+/// Single-letter Git alias for a rebase action.
+pub fn RebaseAction.short_alias(a: RebaseAction) -> str {
+    match a {
+        .Pick => "p",
+        .Reword => "r",
+        .Edit => "e",
+        .Squash => "s",
+        .Fixup => "f",
+        .Drop => "d",
+        .Exec => "x",
+        .Break => "b",
+        .Label => "l",
+        .Reset => "t",
+        .Merge => "m",
+    }
+}
+
+/// True for commit-manipulating actions (`pick`, `reword`, `edit`, `squash`, `fixup`, `drop`).
+pub fn RebaseAction.is_commit_action(a: RebaseAction) -> bool {
+    match a {
+        .Pick => true,
+        .Reword => true,
+        .Edit => true,
+        .Squash => true,
+        .Fixup => true,
+        .Drop => true,
+        _ => false,
+    }
+}
+
+/// True for actions that produce a kept commit in the resulting history.
+pub fn RebaseAction.keeps_commit(a: RebaseAction) -> bool {
+    match a {
+        .Pick => true,
+        .Reword => true,
+        .Edit => true,
+        .Merge => true,
+        _ => false,
+    }
+}
+
+/// True for actions that fold into the previous kept commit (`squash`, `fixup`).
+pub fn RebaseAction.is_fold_action(a: RebaseAction) -> bool {
+    match a {
+        .Squash => true,
+        .Fixup => true,
+        _ => false,
+    }
+}
+
+/// True if an entry with action `from` may be changed directly to `to`.
+pub fn RebaseAction.can_change_to(from: RebaseAction, to: RebaseAction) -> bool {
+    from.is_commit_action() && to.is_commit_action()
+}
+
+/// Parse a `git-rebase-todo` action verb (full keyword or single-letter alias).
+pub fn parse_rebase_action(verb: str) -> Option<RebaseAction> {
+    if verb == "pick" || verb == "p" { .Some(.Pick) }
+    else if verb == "reword" || verb == "r" { .Some(.Reword) }
+    else if verb == "edit" || verb == "e" { .Some(.Edit) }
+    else if verb == "squash" || verb == "s" { .Some(.Squash) }
+    else if verb == "fixup" || verb == "f" { .Some(.Fixup) }
+    else if verb == "drop" || verb == "d" { .Some(.Drop) }
+    else if verb == "exec" || verb == "x" { .Some(.Exec) }
+    else if verb == "break" || verb == "b" { .Some(.Break) }
+    else if verb == "label" || verb == "l" { .Some(.Label) }
+    else if verb == "reset" || verb == "t" { .Some(.Reset) }
+    else if verb == "merge" || verb == "m" { .Some(.Merge) }
+    else { .None }
+}
+
+/// Parsed semantic classification of a single line in `git-rebase-todo`.
+@derive(Eq, Show)
+pub enum TodoLineKind {
+    Action {
+        action: RebaseAction
+        raw_verb: str = ""
+        flags: str = ""
+        target: str = ""
+        message: str = ""
+    }
+    Comment
+    Blank
+    Unknown
+}
+
+/// One line in a `git-rebase-todo` file, retaining raw text and exact line ending for lossless
+/// round-trip serialization.
+@derive(Eq, Show)
+pub struct TodoLine {
+    pub kind: TodoLineKind = .Blank
+    pub raw: str = ""
+    pub ending: str = "\n"
+    pub modified: bool = false
+}
+
+priv fn format_todo_line_body(line: TodoLine) -> str {
+    if !line.modified {
+        return line.raw.clone()
+    }
+    match line.kind {
+        .Action { action, flags, target, message, .. } => {
+            let b = std.text.Builder.with_capacity(64u64)
+            b.push_str(action.keyword())
+            if !flags.is_empty() {
+                b.push_byte(32u8)
+                b.push_str(flags)
+            }
+            if !target.is_empty() {
+                b.push_byte(32u8)
+                b.push_str(target)
+            }
+            if !message.is_empty() {
+                b.push_byte(32u8)
+                b.push_str(message)
+            }
+            b.finish()
+        }
+        _ => line.raw.clone(),
+    }
+}
+
+priv fn parse_todo_line_kind(raw: str, comment_char: u8) -> TodoLineKind {
+    let n = raw.len()
+    let p = skip_ws(raw, 0u64)
+    if p >= n {
+        return .Blank
+    }
+    if raw.byte(p) == comment_char {
+        return .Comment
+    }
+
+    let verb_end = scan_token_end(raw, p)
+    let raw_verb = raw[p..verb_end].clone()
+    let action = match parse_rebase_action(raw_verb) {
+        .Some(a) => a,
+        .None => return .Unknown,
+    }
+
+    let rest_start = skip_ws(raw, verb_end)
+    let rest = if rest_start < n { raw[rest_start..n].clone() } else { "" }
+
+    match action {
+        .Exec => .Action { action, raw_verb, flags: "", target: rest, message: "" },
+        .Break => .Action { action, raw_verb, flags: "", target: "", message: rest },
+        .Fixup => {
+            let flags = ""
+            let cur = rest_start
+            let t_end = scan_token_end(raw, cur)
+            if t_end > cur {
+                let first_tok = raw[cur..t_end].clone()
+                if first_tok == "-c" || first_tok == "-C" {
+                    flags = first_tok
+                    cur = skip_ws(raw, t_end)
+                }
+            }
+            let commit_end = scan_token_end(raw, cur)
+            let target = if commit_end > cur { raw[cur..commit_end].clone() } else { "" }
+            let msg_start = skip_ws(raw, commit_end)
+            let message = if msg_start < n { raw[msg_start..n].clone() } else { "" }
+            .Action { action, raw_verb, flags, target, message }
+        }
+        .Merge => {
+            let flags = ""
+            let cur = rest_start
+            let t_end = scan_token_end(raw, cur)
+            if t_end > cur {
+                let first_tok = raw[cur..t_end].clone()
+                if first_tok == "-C" || first_tok == "-c" {
+                    let after_flag = skip_ws(raw, t_end)
+                    let commit_end = scan_token_end(raw, after_flag)
+                    if commit_end > after_flag {
+                        flags = "${first_tok} ${raw[after_flag..commit_end]}"
+                        cur = skip_ws(raw, commit_end)
+                    } else {
+                        flags = first_tok
+                        cur = after_flag
+                    }
+                }
+            }
+            let label_end = scan_token_end(raw, cur)
+            let target = if label_end > cur { raw[cur..label_end].clone() } else { "" }
+            let msg_start = skip_ws(raw, label_end)
+            let message = if msg_start < n { raw[msg_start..n].clone() } else { "" }
+            .Action { action, raw_verb, flags, target, message }
+        }
+        .Label => {
+            let label_end = scan_token_end(raw, rest_start)
+            let target = if label_end > rest_start { raw[rest_start..label_end].clone() } else { "" }
+            let msg_start = skip_ws(raw, label_end)
+            let message = if msg_start < n { raw[msg_start..n].clone() } else { "" }
+            .Action { action, raw_verb, flags: "", target, message }
+        }
+        .Reset => {
+            let label_end = scan_token_end(raw, rest_start)
+            let target = if label_end > rest_start { raw[rest_start..label_end].clone() } else { "" }
+            let msg_start = skip_ws(raw, label_end)
+            let message = if msg_start < n { raw[msg_start..n].clone() } else { "" }
+            .Action { action, raw_verb, flags: "", target, message }
+        }
+        _ => {
+            // Pick, Reword, Edit, Squash, Drop
+            let commit_end = scan_token_end(raw, rest_start)
+            let target = if commit_end > rest_start { raw[rest_start..commit_end].clone() } else { "" }
+            let msg_start = skip_ws(raw, commit_end)
+            let message = if msg_start < n { raw[msg_start..n].clone() } else { "" }
+            .Action { action, raw_verb, flags: "", target, message }
+        }
+    }
+}
+
+/// Severity of an interactive rebase validation diagnostic.
+@derive(Copy, Eq, Show)
+pub enum RebaseDiagSeverity {
+    Error
+    Warning
+}
+
+/// Validation diagnostic produced by `RebasePlan.validate`.
+@derive(Eq, Show)
+pub struct RebaseDiagnostic {
+    pub severity: RebaseDiagSeverity = .Error
+    pub line_index: u64 = 0u64
+    pub code: str = ""
+    pub message: str = ""
+}
+
+/// Preview group showing a kept commit and every `squash`/`fixup` folded into it.
+@derive(Eq, Show)
+pub struct SquashGroup {
+    pub base_line_index: u64 = 0u64
+    pub base_action: RebaseAction = .Pick
+    pub base_commit: str = ""
+    pub base_message: str = ""
+    pub folded_line_indices: Vec<u64> = []
+    pub folded_commits: Vec<str> = []
+    pub folded_actions: Vec<RebaseAction> = []
+    pub uses_squash_message: bool = false
+}
+
+/// Snapshot stored inside the bounded undo/redo stacks.
+@derive(Eq, Show)
+pub struct RebaseSnapshot {
+    lines: Vec<TodoLine> = []
+}
+
+/// Editable interactive rebase todo plan with lossless round-tripping, validation,
+/// squash previews, and bounded undo/redo.
+@derive(Eq, Show)
+pub struct RebasePlan {
+    pub lines: Vec<TodoLine> = []
+    pub comment_char: u8 = 35u8 // '#'
+    pub default_ending: str = "\n"
+    pub max_undo: u64 = DEFAULT_MAX_UNDO
+    undo_stack: Vec<RebaseSnapshot> = []
+    redo_stack: Vec<RebaseSnapshot> = []
+}
+
+priv fn push_bounded_snapshot(mut stack: Vec<RebaseSnapshot>, lines: Vec<TodoLine>, max_undo: u64) {
+    if max_undo == 0u64 { return }
+    while stack.len() >= max_undo {
+        try { let _ = stack.remove(0u64)? } catch { std.NotFound { .. } => { break } }
+    }
+    stack.push(RebaseSnapshot { lines: lines.clone() })
+}
+
+priv fn pop_snapshot(mut stack: Vec<RebaseSnapshot>) -> Option<RebaseSnapshot> {
+    let n = stack.len()
+    if n == 0u64 { return .None }
+    let idx = n - 1u64
+    let snap = stack[idx].clone()
+    try { let _ = stack.remove(idx)? } catch { std.NotFound { .. } => {} }
+    .Some(snap)
+}
+
+priv fn str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+/// Parse a `git-rebase-todo` file using `'#'` as the comment character and `DEFAULT_MAX_UNDO`.
+pub fn RebasePlan.parse(input: str) -> RebasePlan {
+    RebasePlan.parse_with_options(input, 35u8, DEFAULT_MAX_UNDO)
+}
+
+/// Parse a `git-rebase-todo` file with a custom comment character and undo capacity.
+pub fn RebasePlan.parse_with_options(input: str, comment_char: u8, max_undo: u64) -> RebasePlan {
+    let raw_lines = split_lines_with_endings(input)
+    let default_ending = detect_default_ending(raw_lines)
+    let lines: Vec<TodoLine> = Vec.with_capacity(raw_lines.len())
+    for rl in raw_lines {
+        let kind = parse_todo_line_kind(rl.raw, comment_char)
+        lines.push(TodoLine {
+            kind,
+            raw: rl.raw.clone(),
+            ending: rl.ending.clone(),
+            modified: false,
+        })
+    }
+    RebasePlan {
+        lines,
+        comment_char,
+        default_ending,
+        max_undo,
+        undo_stack: [],
+        redo_stack: [],
+    }
+}
+
+/// Serialize the plan back to `git-rebase-todo` text.
+/// Unmodified plans serialize byte-for-byte identically to the parsed input.
+pub fn RebasePlan.serialize(plan: RebasePlan) -> str {
+    let b = std.text.Builder.with_capacity(256u64)
+    for line in plan.lines {
+        b.push_str(format_todo_line_body(line))
+        b.push_str(line.ending)
+    }
+    b.finish()
+}
+
+/// Indices into `plan.lines` that hold executable rebase actions (excluding comments/blanks).
+pub fn RebasePlan.action_indices(plan: RebasePlan) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..plan.lines.len() {
+        if plan.lines[i].kind is .Action { .. } {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Number of action lines in the plan.
+pub fn RebasePlan.action_count(plan: RebasePlan) -> u64 {
+    let count = 0u64
+    for line in plan.lines {
+        if line.kind is .Action { .. } {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn swap_todo_entries(mut lines: Vec<TodoLine>, a: u64, b: u64) {
+    // Preserve each slot's line ending so moving a trailing line without a newline never merges lines.
+    let ea = lines[a].ending.clone()
+    let eb = lines[b].ending.clone()
+    let la = lines[a].clone()
+    let lb = lines[b].clone()
+    la.ending = eb
+    lb.ending = ea
+    lines[a] = lb
+    lines[b] = la
+}
+
+/// Move the action at `line_index` up to swap with the preceding action (skipping comments/blanks).
+/// Returns `true` if moved.
+pub fn RebasePlan.move_line_up(mut plan: RebasePlan, line_index: u64) -> bool {
+    if line_index >= plan.lines.len() { return false }
+    if !(plan.lines[line_index].kind is .Action { .. }) { return false }
+
+    let prev = line_index
+    while prev > 0u64 {
+        prev -= 1u64
+        if plan.lines[prev].kind is .Action { .. } {
+            push_bounded_snapshot(mut plan.undo_stack, plan.lines, plan.max_undo)
+            plan.redo_stack.clear()
+            swap_todo_entries(mut plan.lines, prev, line_index)
+            return true
+        }
+    }
+    false
+}
+
+/// Move the action at `line_index` down to swap with the next action (skipping comments/blanks).
+/// Returns `true` if moved.
+pub fn RebasePlan.move_line_down(mut plan: RebasePlan, line_index: u64) -> bool {
+    let n = plan.lines.len()
+    if line_index >= n { return false }
+    if !(plan.lines[line_index].kind is .Action { .. }) { return false }
+
+    let next = line_index + 1u64
+    while next < n {
+        if plan.lines[next].kind is .Action { .. } {
+            push_bounded_snapshot(mut plan.undo_stack, plan.lines, plan.max_undo)
+            plan.redo_stack.clear()
+            swap_todo_entries(mut plan.lines, line_index, next)
+            return true
+        }
+        next += 1u64
+    }
+    false
+}
+
+/// Move the `entry_pos`-th action (0-based across actions only) up by one slot.
+pub fn RebasePlan.move_entry_up(mut plan: RebasePlan, entry_pos: u64) -> bool {
+    let idxs = plan.action_indices()
+    if entry_pos == 0u64 || entry_pos >= idxs.len() { return false }
+    plan.move_line_up(idxs[entry_pos])
+}
+
+/// Move the `entry_pos`-th action (0-based across actions only) down by one slot.
+pub fn RebasePlan.move_entry_down(mut plan: RebasePlan, entry_pos: u64) -> bool {
+    let idxs = plan.action_indices()
+    if entry_pos + 1u64 >= idxs.len() { return false }
+    plan.move_line_down(idxs[entry_pos])
+}
+
+/// Change the rebase action of the line at `line_index`.
+/// Commit actions (`pick`, `reword`, `edit`, `squash`, `fixup`, `drop`) may switch among one another.
+pub fn RebasePlan.set_action(mut plan: RebasePlan, line_index: u64, new_action: RebaseAction) -> Result<(), str> {
+    if line_index >= plan.lines.len() {
+        return Result.Err("line index ${line_index} out of range")
+    }
+    let cur = plan.lines[line_index].clone()
+    match cur.kind {
+        .Action { action, flags, target, message, .. } => {
+            if !action.can_change_to(new_action) {
+                return Result.Err("cannot change '${action.keyword()}' to '${new_action.keyword()}'")
+            }
+            if action == new_action {
+                return Result.Ok(())
+            }
+            push_bounded_snapshot(mut plan.undo_stack, plan.lines, plan.max_undo)
+            plan.redo_stack.clear()
+            let next_flags = if new_action is .Fixup { flags.clone() } else { "" }
+            cur.kind = .Action {
+                action: new_action,
+                raw_verb: new_action.keyword(),
+                flags: next_flags,
+                target: target.clone(),
+                message: message.clone(),
+            }
+            cur.modified = true
+            plan.lines[line_index] = cur
+            Result.Ok(())
+        }
+        _ => Result.Err("line ${line_index + 1u64} is not a rebase action"),
+    }
+}
+
+/// Change the action of the `entry_pos`-th action (0-based across actions only).
+pub fn RebasePlan.set_entry_action(mut plan: RebasePlan, entry_pos: u64, new_action: RebaseAction) -> Result<(), str> {
+    let idxs = plan.action_indices()
+    if entry_pos >= idxs.len() {
+        return Result.Err("action index ${entry_pos} out of range")
+    }
+    plan.set_action(idxs[entry_pos], new_action)
+}
+
+/// Undo history helpers.
+pub fn RebasePlan.can_undo(plan: RebasePlan) -> bool { !plan.undo_stack.is_empty() }
+pub fn RebasePlan.can_redo(plan: RebasePlan) -> bool { !plan.redo_stack.is_empty() }
+pub fn RebasePlan.undo_len(plan: RebasePlan) -> u64 { plan.undo_stack.len() }
+pub fn RebasePlan.redo_len(plan: RebasePlan) -> u64 { plan.redo_stack.len() }
+
+/// Undo the most recent plan edit. Returns `true` if state changed.
+pub fn RebasePlan.undo(mut plan: RebasePlan) -> bool {
+    match pop_snapshot(mut plan.undo_stack) {
+        .None => false,
+        .Some(snap) => {
+            push_bounded_snapshot(mut plan.redo_stack, plan.lines, plan.max_undo)
+            plan.lines = snap.lines
+            true
+        }
+    }
+}
+
+/// Redo the most recently undone plan edit. Returns `true` if state changed.
+pub fn RebasePlan.redo(mut plan: RebasePlan) -> bool {
+    match pop_snapshot(mut plan.redo_stack) {
+        .None => false,
+        .Some(snap) => {
+            push_bounded_snapshot(mut plan.undo_stack, plan.lines, plan.max_undo)
+            plan.lines = snap.lines
+            true
+        }
+    }
+}
+
+/// Validate rebase invariants and emit clear diagnostics.
+///
+/// Rejects `squash` and `fixup` when there is no preceding kept commit (including when earlier
+/// commits are dropped or only `exec`/`break`/`label` precede it), missing commit SHAs, empty
+/// `exec` commands, and missing labels; warns on duplicate or undefined labels, unknown lines,
+/// and plans that drop every commit.
+pub fn RebasePlan.validate(plan: RebasePlan) -> Vec<RebaseDiagnostic> {
+    let diags: Vec<RebaseDiagnostic> = []
+    let has_kept_commit = false
+    let commit_actions_seen = 0u64
+    let kept_commits = 0u64
+    let defined_labels: Vec<str> = []
+
+    for i in 0..plan.lines.len() {
+        let line_no = i + 1u64
+        match plan.lines[i].kind {
+            .Action { action, target, .. } => {
+                match action {
+                    .Pick => {
+                        commit_actions_seen += 1u64
+                        if target.is_empty() {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "missing_commit",
+                                message: "line ${line_no}: 'pick' requires a commit SHA",
+                            })
+                        }
+                        has_kept_commit = true
+                        kept_commits += 1u64
+                    }
+                    .Reword => {
+                        commit_actions_seen += 1u64
+                        if target.is_empty() {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "missing_commit",
+                                message: "line ${line_no}: 'reword' requires a commit SHA",
+                            })
+                        }
+                        has_kept_commit = true
+                        kept_commits += 1u64
+                    }
+                    .Edit => {
+                        commit_actions_seen += 1u64
+                        if target.is_empty() {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "missing_commit",
+                                message: "line ${line_no}: 'edit' requires a commit SHA",
+                            })
+                        }
+                        has_kept_commit = true
+                        kept_commits += 1u64
+                    }
+                    .Squash => {
+                        commit_actions_seen += 1u64
+                        if target.is_empty() {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "missing_commit",
+                                message: "line ${line_no}: 'squash' requires a commit SHA",
+                            })
+                        }
+                        if !has_kept_commit {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "squash_first_commit",
+                                message: "line ${line_no}: cannot 'squash' without a preceding kept commit (first commit cannot be squashed)",
+                            })
+                        }
+                    }
+                    .Fixup => {
+                        commit_actions_seen += 1u64
+                        if target.is_empty() {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "missing_commit",
+                                message: "line ${line_no}: 'fixup' requires a commit SHA",
+                            })
+                        }
+                        if !has_kept_commit {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "fixup_first_commit",
+                                message: "line ${line_no}: cannot 'fixup' without a preceding kept commit (first commit cannot be fixed up)",
+                            })
+                        }
+                    }
+                    .Drop => {
+                        commit_actions_seen += 1u64
+                        if target.is_empty() {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "missing_commit",
+                                message: "line ${line_no}: 'drop' requires a commit SHA",
+                            })
+                        }
+                    }
+                    .Exec => {
+                        if target.is_empty() {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "empty_exec",
+                                message: "line ${line_no}: 'exec' requires a shell command",
+                            })
+                        }
+                    }
+                    .Break => {}
+                    .Label => {
+                        if target.is_empty() {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "missing_label",
+                                message: "line ${line_no}: 'label' requires a label name",
+                            })
+                        } else if str_vec_contains(defined_labels, target) {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Warning,
+                                line_index: i,
+                                code: "duplicate_label",
+                                message: "line ${line_no}: label '${target}' is already defined",
+                            })
+                        } else {
+                            defined_labels.push(target.clone())
+                        }
+                    }
+                    .Reset => {
+                        if target.is_empty() {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "missing_label",
+                                message: "line ${line_no}: 'reset' requires a label name",
+                            })
+                        } else if target != "onto" && !str_vec_contains(defined_labels, target) {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Warning,
+                                line_index: i,
+                                code: "unknown_label",
+                                message: "line ${line_no}: 'reset' references undefined label '${target}'",
+                            })
+                        }
+                    }
+                    .Merge => {
+                        if target.is_empty() {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Error,
+                                line_index: i,
+                                code: "missing_merge_label",
+                                message: "line ${line_no}: 'merge' requires a target label",
+                            })
+                        } else if target != "onto" && !str_vec_contains(defined_labels, target) {
+                            diags.push(RebaseDiagnostic {
+                                severity: .Warning,
+                                line_index: i,
+                                code: "unknown_label",
+                                message: "line ${line_no}: 'merge' references undefined label '${target}'",
+                            })
+                        }
+                        has_kept_commit = true
+                        kept_commits += 1u64
+                    }
+                }
+            }
+            .Unknown => {
+                diags.push(RebaseDiagnostic {
+                    severity: .Warning,
+                    line_index: i,
+                    code: "unknown_line",
+                    message: "line ${line_no}: unrecognized rebase instruction",
+                })
+            }
+            _ => {}
+        }
+    }
+
+    if commit_actions_seen > 0u64 && kept_commits == 0u64 {
+        diags.push(RebaseDiagnostic {
+            severity: .Warning,
+            line_index: 0u64,
+            code: "all_commits_dropped",
+            message: "all commits in this rebase plan are dropped or folded with no kept commit",
+        })
+    }
+
+    diags
+}
+
+/// True iff `plan.validate()` emits no `.Error` diagnostics.
+pub fn RebasePlan.is_valid(plan: RebasePlan) -> bool {
+    for d in plan.validate() {
+        if d.severity is .Error {
+            return false
+        }
+    }
+    true
+}
+
+/// Number of commits that will remain after executing this rebase plan.
+/// Counts `pick`, `reword`, `edit`, and `merge`; excludes `drop`, `squash`, and `fixup`.
+pub fn RebasePlan.resulting_commit_count(plan: RebasePlan) -> u64 {
+    let count = 0u64
+    for line in plan.lines {
+        if line.kind is .Action { action, .. } {
+            if action.keeps_commit() {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Compute squash/fixup preview groups for each kept commit in order.
+pub fn RebasePlan.preview_squash_groups(plan: RebasePlan) -> Vec<SquashGroup> {
+    let groups: Vec<SquashGroup> = []
+    for i in 0..plan.lines.len() {
+        if plan.lines[i].kind is .Action { action, target, message, .. } {
+            if action.keeps_commit() {
+                groups.push(SquashGroup {
+                    base_line_index: i,
+                    base_action: action,
+                    base_commit: target.clone(),
+                    base_message: message.clone(),
+                    folded_line_indices: [],
+                    folded_commits: [],
+                    folded_actions: [],
+                    uses_squash_message: false,
+                })
+            } else if action.is_fold_action() {
+                let gcount = groups.len()
+                if gcount > 0u64 {
+                    let g = groups[gcount - 1u64].clone()
+                    g.folded_line_indices.push(i)
+                    g.folded_commits.push(target.clone())
+                    g.folded_actions.push(action)
+                    if action is .Squash {
+                        g.uses_squash_message = true
+                    }
+                    groups[gcount - 1u64] = g
+                }
+            }
+        }
+    }
+    groups
+}

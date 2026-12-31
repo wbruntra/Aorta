@@ -109,13 +109,46 @@ fn App.install_menu(mut s: App, move items: Vec<aorta.menus.Item>, mut cmds: ui.
     s.frame.menu.clear()
     for i in 0..s.frame.items.len() {
         let it = s.frame.items[i]
-        if it.kind is .Separator { s.frame.menu.push(.Separator); continue }
         let row = aorta.menus.describe_row(it, platform)
+        if row.separator { s.frame.menu.push(.Separator); continue }
         let enabled = frame_item_enabled(it)
-        let shortcut = if it.kind is .Submenu { "\u{203A}" } else { row.shortcut }
-        s.frame.menu.push(.Action { id: it.id.clone(), label: row.label, shortcut, disabled: row.disabled || !enabled })
+        let label = if row.checked { "\u{2713} ${row.label}" } else { row.label }
+        let shortcut = if row.submenu { "\u{203A}" } else { row.shortcut }
+        s.frame.menu.push(.Action {
+            id: it.id.clone(), label, shortcut
+            disabled: row.disabled || !enabled, destructive: row.destructive
+        })
     }
     aorta.chrome.menu_open(mut s.look.menu, s.frame.menu, ui.key("root").child("frame-menu"), mut cmds)
+}
+
+test "install_menu normalizes separators, formats checked and destructive rows and keeps platform shortcuts" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = App {}
+    let boom = aorta.menus.act("workbench.action.quit", "&Quit", "Ctrl+Q")
+    boom.destructive = true
+    s.install_menu([
+        aorta.menus.sep(),
+        aorta.menus.check("file.toggleAutoSave", "A&uto Save", true, "Alt+Z"),
+        aorta.menus.sep(),
+        aorta.menus.sep(),
+        boom,
+        aorta.menus.sep(),
+    ], mut cmds)
+    assert s.frame.menu.len() == 3u64
+    assert s.frame.menu[1] is .Separator
+    match s.frame.menu[0] {
+        .Action { label, shortcut, .. } => {
+            assert label == "\u{2713} Auto Save"
+            let expected = aorta.menus.format_accelerator("Alt+Z", frame_platform())
+            assert shortcut == expected
+        }
+        _ => assert false
+    }
+    match s.frame.menu[2] {
+        .Action { label, destructive, .. } => assert label == "Quit" && destructive
+        _ => assert false
+    }
 }
 
 test "menu rows the app cannot carry out are disabled, including empty submenus" {
@@ -150,7 +183,7 @@ test "the About menu opens the version dialog and OK dismisses it" {
         s.install_menu([aorta.menus.act("workbench.action.showAboutDialog", "About", "")], mut cmds)
         s.frame_menu(.Pick { ix: 0u32 }, mut cmds)
         assert s.look.dialogs.is_open() && s.look.tags[0] == "about"
-        assert about_dialog().message == "Aorta 0.1.6"
+        assert about_dialog().message == "Aorta 0.1.7"
         s.on_dialog(.Button { ix: 0u64 }, mut cmds)
         assert !s.look.dialogs.is_open() && s.look.answers.is_empty()
     }
@@ -223,8 +256,13 @@ pub fn App.frame_title(mut s: App, act: aorta.chrome.TitleAct, mut cmds: ui.Cmds
             let has = s.has_file()
             let menus = aorta.menus.default_menus(aorta.menus.Context {
                 has_file: has, has_tab: has, has_folder: !s.root.is_empty()
-                side: s.side, panel: s.panel, auto_save: s.ux.auto_save
+                has_selection: has && s.bufs[s.active].anchor != s.bufs[s.active].caret
+                dirty: has && s.bufs[s.active].dirty
+                can_undo: has && s.bufs[s.active].doc.can_undo()
+                can_redo: has && s.bufs[s.active].doc.can_redo()
+                side: s.side, panel: s.panel, auto_save: s.ux.auto_save, word_wrap: s.word_wrap
                 can_go_back: !s.frame.back.is_empty(), can_go_forward: !s.frame.forward.is_empty()
+                debug_running: !(s.debug.state is .Idle), breakpoints_exist: !s.debug.breakpoints.is_empty()
                 platform: frame_platform()
             })
             if i >= menus.len() { return }
@@ -347,10 +385,10 @@ pub fn draw_frame_overlays(s: App, mut v: ui.View<Msg>) {
             s.look.menu_x
         } else if s.frame.menu_index < 8 {
             // Match title_bar_view: macOS starts the menus after the traffic-light clearance.
-            let mac = std.os.target_os() == 1u8
+            let mac = frame_platform() is .Mac
             let sum = aorta.chrome.title_lead(s.full_screen, mac)
             let names = title_menus()
-            for i in 0..s.frame.menu_index { sum += v.measure_text(names[i], aorta.chrome.regular(13.0)) + 2.0 * aorta.chrome.TITLE_MENU_PAD }
+            for i in 0..s.frame.menu_index { sum += v.measure_text(names[i], aorta.chrome.regular(aorta.chrome.TITLE_MENU_PT)) + 2.0 * aorta.chrome.TITLE_MENU_PAD }
             sum
         } else if s.frame.menu_index == 8 { s.w - aorta.chrome.WIN_CONTROLS_W } else { ACT_W }
         aorta.chrome.context_menu(mut v, "frame-menu", s.look.menu, s.frame.menu, x, s.look.menu_y, look, |act| Msg.LookMenu { act })

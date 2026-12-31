@@ -1,0 +1,540 @@
+/// Comprehensive native test suite and 5,000-commit benchmark for `aorta.gitgraph`.
+namespace aorta.gitgraph
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn push_record(
+    mut b: std.bytes.Bytes,
+    hash: str,
+    parents: str,
+    refs: str,
+    author: str,
+    ts: i64,
+    subject: str,
+    rs_delim: bool,
+) {
+    b.push_str(hash)
+    b.push_byte(0u8)
+    b.push_str(parents)
+    b.push_byte(0u8)
+    b.push_str(refs)
+    b.push_byte(0u8)
+    b.push_str(author)
+    b.push_byte(0u8)
+    b.push_i64(ts)
+    b.push_byte(0u8)
+    b.push_str(subject)
+    if rs_delim {
+        b.push_byte(30u8)
+    } else {
+        b.push_byte(10u8)
+    }
+}
+
+priv fn mk_commit(hash: str, parents: Vec<str>) -> CommitNode {
+    CommitNode {
+        hash: hash.clone()
+        parents: parents.clone()
+        refs: []
+        author: "Dev"
+        timestamp_s: 1_700_000_000
+        subject: "Commit ${hash}"
+    }
+}
+
+priv fn assert_layout_invariants(layout: GraphLayout) {
+    let n = layout.rows.len()
+    let i: u64 = 0
+    while i < n {
+        let row = layout.rows[i]
+        assert row.row_index == i
+        assert row.max_lanes == layout.max_lanes
+        assert row.lane_index < layout.max_lanes
+        assert row.color_slot < COLOR_COUNT
+        assert row.is_merge == (row.commit.parents.len() >= 2u64)
+        for e in row.incoming_edges {
+            assert e.from_lane < layout.max_lanes
+            assert e.to_lane == row.lane_index
+            assert e.color_slot < COLOR_COUNT
+        }
+        for e in row.outgoing_edges {
+            assert e.from_lane == row.lane_index
+            assert e.to_lane < layout.max_lanes
+            assert e.color_slot < COLOR_COUNT
+        }
+        for p in row.pass_through_lanes {
+            assert p.lane_index < layout.max_lanes
+            assert p.to_lane < layout.max_lanes
+            assert p.lane_index != row.lane_index
+            assert p.color_slot < COLOR_COUNT
+        }
+        i += 1u64
+    }
+}
+
+test "all exported types satisfy std.Storable" {
+    needs_storable<RefKind>()
+    needs_storable<RefBadge>()
+    needs_storable<CommitNode>()
+    needs_storable<ParseResult>()
+    needs_storable<GraphEdge>()
+    needs_storable<PassThroughLane>()
+    needs_storable<LayoutRow>()
+    needs_storable<GraphLayout>()
+    needs_storable<GraphFilter>()
+}
+
+test "empty repository parses and lays out cleanly" {
+    let res = parse_git_log_checked("")
+    assert res.commits.len() == 0u64
+    assert res.skipped_records == 0u64
+    assert parse_git_log("\n\r\n   \n").len() == 0u64
+
+    let layout = layout_graph(res.commits)
+    assert layout.is_empty()
+    assert layout.len() == 0u64
+    assert layout.max_lanes == 0u64
+    assert layout.visible_rows(0u64, 10u64).len() == 0u64
+}
+
+test "ref-badge parsing covers HEAD, branches, tags, remotes, and symbolic refs" {
+    let badges = parse_refs("HEAD -> main, tag: v0.1.7, origin/main")
+    assert badges.len() == 4u64
+    assert badges[0] == RefBadge { kind: .Head, name: "HEAD", is_head_target: true }
+    assert badges[1] == RefBadge { kind: .LocalBranch, name: "main", is_head_target: true }
+    assert badges[2] == RefBadge { kind: .Tag, name: "v0.1.7", is_head_target: false }
+    assert badges[3] == RefBadge { kind: .RemoteBranch, name: "origin/main", is_head_target: false }
+
+    // Detached HEAD + remote symbolic pointer deduplicates origin/main.
+    let detached = parse_refs("HEAD, origin/HEAD -> origin/main, origin/main, feature/graph")
+    assert detached.len() == 3u64
+    assert detached[0].kind == .Head && detached[0].is_head_target
+    assert detached[1] == RefBadge { kind: .RemoteBranch, name: "origin/main", is_head_target: false }
+    assert detached[2] == RefBadge { kind: .LocalBranch, name: "feature/graph", is_head_target: false }
+
+    // Fully qualified refs and explicit remote list.
+    let fq = parse_refs("refs/heads/release/1, refs/remotes/myremote/dev, refs/tags/v1.0.0")
+    assert fq.len() == 3u64
+    assert fq[0].kind == .LocalBranch && fq[0].name == "release/1"
+    assert fq[1].kind == .RemoteBranch && fq[1].name == "myremote/dev"
+    assert fq[2].kind == .Tag && fq[2].name == "v1.0.0"
+
+    let custom = parse_refs_with_remotes("corp/main, team/ui", ["corp"])
+    assert custom.len() == 2u64
+    assert custom[0].kind == .RemoteBranch && custom[0].name == "corp/main"
+    assert custom[1].kind == .LocalBranch && custom[1].name == "team/ui"
+
+    assert RefKind.Head.label() == "HEAD"
+    assert RefKind.LocalBranch.label() == "branch"
+    assert RefKind.RemoteBranch.label() == "remote"
+    assert RefKind.Tag.label() == "tag"
+}
+
+test "RS/NUL parser handles roots, merges, octopus merges, and Unicode text" {
+    let buf = std.bytes.Bytes.new()
+    push_record(mut buf, "h4", "h3 h2 h1", "HEAD -> main, tag: v0.1.7, origin/main", "Ada λ", 1_700_000_400, "Octopus merge", true)
+    push_record(mut buf, "h3", "h2 h1", "", "Bob", 1_700_000_300, "Merge branch 'feat'", true)
+    push_record(mut buf, "h2", "h1", "feat", "Cara", 1_700_000_200, "Add parser ✨", true)
+    push_record(mut buf, "h1", "", "", "Dan", 1_700_000_100, "Initial root", true)
+    let raw = buf.to_str() catch { _ => "" }
+
+    let res = parse_git_log_checked(raw)
+    assert res.skipped_records == 0u64
+    assert res.commits.len() == 4u64
+
+    assert res.commits[0].is_octopus_merge() && res.commits[0].is_merge() && !res.commits[0].is_root()
+    assert res.commits[0].is_head()
+    assert res.commits[0].has_ref("v0.1.7")
+    assert res.commits[0].parents.len() == 3u64
+    assert res.commits[0].author == "Ada λ"
+    assert res.commits[0].timestamp_s == 1_700_000_400
+
+    assert res.commits[1].is_merge() && !res.commits[1].is_octopus_merge()
+    assert res.commits[2].subject == "Add parser ✨"
+    assert res.commits[3].is_root() && !res.commits[3].is_merge()
+}
+
+test "newline/NUL parser handles malformed records safely" {
+    let buf = std.bytes.Bytes.new()
+    push_record(mut buf, "good1", "root1", "main", "Alice", 100, "Valid commit", false)
+    // Missing fields (only 2 NULs).
+    buf.push_str("bad1")
+    buf.push_byte(0u8)
+    buf.push_str("p")
+    buf.push_byte(0u8)
+    buf.push_str("oops\n")
+    // Empty hash.
+    push_record(mut buf, "", "root1", "", "Alice", 100, "No hash", false)
+    // Whitespace inside hash.
+    push_record(mut buf, "bad hash", "", "", "Alice", 100, "Space hash", false)
+    // Invalid timestamp.
+    buf.push_str("badts")
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_str("Alice")
+    buf.push_byte(0u8)
+    buf.push_str("not-a-number")
+    buf.push_byte(0u8)
+    buf.push_str("Bad ts\n")
+    // Final valid commit without trailing newline.
+    buf.push_str("root1")
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_str("Alice")
+    buf.push_byte(0u8)
+    buf.push_str("50")
+    buf.push_byte(0u8)
+    buf.push_str("Root")
+    let raw = buf.to_str() catch { _ => "" }
+
+    let res = parse_git_log_checked(raw)
+    assert res.commits.len() == 2u64
+    assert res.skipped_records == 4u64
+    assert res.commits[0].hash == "good1"
+    assert res.commits[1].hash == "root1"
+    assert res.commits[1].timestamp_s == 50
+}
+
+test "linear history uses exactly one lane and one color" {
+    let commits: Vec<CommitNode> = [
+        mk_commit("c3", ["c2"])
+        mk_commit("c2", ["c1"])
+        mk_commit("c1", [])
+    ]
+    let layout = layout_graph(commits)
+    assert layout.len() == 3u64
+    assert layout.max_lanes == 1u64
+    assert_layout_invariants(layout)
+
+    assert layout.rows[0].lane_index == 0u64 && layout.rows[0].incoming_edges.len() == 0u64
+    assert layout.rows[0].outgoing_edges.len() == 1u64
+    assert layout.rows[0].outgoing_edges[0].from_lane == 0u64
+    assert layout.rows[0].outgoing_edges[0].to_lane == 0u64
+
+    assert layout.rows[1].lane_index == 0u64 && layout.rows[1].incoming_edges.len() == 1u64
+    assert layout.rows[1].outgoing_edges.len() == 1u64
+    assert layout.rows[1].color_slot == layout.rows[0].color_slot
+
+    assert layout.rows[2].lane_index == 0u64 && layout.rows[2].incoming_edges.len() == 1u64
+    assert layout.rows[2].outgoing_edges.len() == 0u64
+    assert layout.rows[2].color_slot == layout.rows[0].color_slot
+}
+
+test "feature branch and merge uses two lanes with proper edges" {
+    let commits: Vec<CommitNode> = [
+        mk_commit("M", ["A", "B"])
+        mk_commit("A", ["C"])
+        mk_commit("B", ["C"])
+        mk_commit("C", [])
+    ]
+    let layout = layout_graph(commits)
+    assert layout.max_lanes == 2u64
+    assert_layout_invariants(layout)
+
+    let m = layout.rows[0]
+    assert m.is_merge && m.lane_index == 0u64
+    assert m.outgoing_edges.len() == 2u64
+    assert m.outgoing_edges[0].to_lane == 0u64 && !m.outgoing_edges[0].is_merge_edge
+    assert m.outgoing_edges[1].to_lane == 1u64 && m.outgoing_edges[1].is_merge_edge
+    assert m.outgoing_edges[0].color_slot != m.outgoing_edges[1].color_slot
+
+    let a = layout.rows[1]
+    assert a.lane_index == 0u64 && a.pass_through_lanes.len() == 1u64
+    assert a.pass_through_lanes[0].lane_index == 1u64 && a.pass_through_lanes[0].to_lane == 1u64
+
+    let b = layout.rows[2]
+    assert b.lane_index == 1u64 && b.pass_through_lanes.len() == 1u64
+    assert b.pass_through_lanes[0].lane_index == 0u64 && b.pass_through_lanes[0].to_lane == 0u64
+    assert b.outgoing_edges.len() == 1u64 && b.outgoing_edges[0].to_lane == 0u64
+
+    let c = layout.rows[3]
+    assert c.lane_index == 0u64 && c.pass_through_lanes.len() == 0u64
+    assert c.outgoing_edges.len() == 0u64
+}
+
+test "octopus merge fans out across three lanes and compacts back to one" {
+    let commits: Vec<CommitNode> = [
+        mk_commit("O", ["A", "B", "C"])
+        mk_commit("A", ["R"])
+        mk_commit("B", ["R"])
+        mk_commit("C", ["R"])
+        mk_commit("R", [])
+    ]
+    let layout = layout_graph(commits)
+    assert layout.max_lanes == 3u64
+    assert_layout_invariants(layout)
+
+    let o = layout.rows[0]
+    assert o.is_merge && o.commit.is_octopus_merge()
+    assert o.outgoing_edges.len() == 3u64
+    assert o.outgoing_edges[0].to_lane == 0u64 && !o.outgoing_edges[0].is_merge_edge
+    assert o.outgoing_edges[1].to_lane == 1u64 && o.outgoing_edges[1].is_merge_edge
+    assert o.outgoing_edges[2].to_lane == 2u64 && o.outgoing_edges[2].is_merge_edge
+
+    // When B joins R on lane 0, lane 2 (waiting for C) compacts left to lane 1.
+    let b = layout.rows[2]
+    assert b.lane_index == 1u64
+    assert b.outgoing_edges[0].to_lane == 0u64
+    assert b.pass_through_lanes.len() == 2u64
+    assert b.pass_through_lanes[1].lane_index == 2u64
+    assert b.pass_through_lanes[1].to_lane == 1u64
+
+    // C now arrives on compacted lane 1 and closes back into R on lane 0.
+    let c = layout.rows[3]
+    assert c.lane_index == 1u64
+    assert c.outgoing_edges[0].to_lane == 0u64
+
+    assert layout.rows[4].lane_index == 0u64
+}
+
+test "multiple sequential and interleaved roots reuse and compact lanes" {
+    let seq: Vec<CommitNode> = [
+        mk_commit("a2", ["a1"])
+        mk_commit("a1", [])
+        mk_commit("b2", ["b1"])
+        mk_commit("b1", [])
+    ]
+    let seq_layout = layout_graph(seq)
+    assert seq_layout.max_lanes == 1u64
+    assert_layout_invariants(seq_layout)
+    assert seq_layout.rows[0].lane_index == 0u64
+    assert seq_layout.rows[2].lane_index == 0u64
+    assert seq_layout.rows[0].color_slot != seq_layout.rows[2].color_slot
+
+    // Interleaved unrelated histories: lane 0 finishes at r1, lane 1 compacts left to lane 0.
+    let interleaved: Vec<CommitNode> = [
+        mk_commit("a1", ["r1"])
+        mk_commit("b1", ["r2"])
+        mk_commit("r1", [])
+        mk_commit("r2", [])
+    ]
+    let il = layout_graph(interleaved)
+    assert il.max_lanes == 2u64
+    assert_layout_invariants(il)
+    assert il.rows[2].lane_index == 0u64
+    assert il.rows[2].pass_through_lanes.len() == 1u64
+    assert il.rows[2].pass_through_lanes[0].lane_index == 1u64
+    assert il.rows[2].pass_through_lanes[0].to_lane == 0u64
+    assert il.rows[3].lane_index == 0u64
+}
+
+test "lane reuse and compaction keep width tight across 40 sequential branches" {
+    let commits: Vec<CommitNode> = []
+    let i: u64 = 40
+    while i > 0u64 {
+        let m = "m${i}"
+        let main_p = "main${i}"
+        let feat_p = "feat${i}"
+        let base = if i == 1u64 { "root" } else { "m${i - 1u64}" }
+        commits.push(mk_commit(m, [main_p.clone(), feat_p.clone()]))
+        commits.push(mk_commit(main_p, [base.clone()]))
+        commits.push(mk_commit(feat_p, [base]))
+        i -= 1u64
+    }
+    commits.push(mk_commit("root", []))
+
+    let layout = layout_graph(commits)
+    assert layout.max_lanes == 2u64
+    assert_layout_invariants(layout)
+}
+
+test "eight accessible branch colors cycle cleanly" {
+    assert COLOR_COUNT == 8u64
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < COLOR_COUNT {
+        let c = branch_color(i)
+        assert c.starts_with("#") && c.len() == 7u64
+        assert seen.insert(c)
+        i += 1u64
+    }
+    assert branch_color(8u64) == branch_color(0u64)
+    assert branch_color(11u64) == branch_color(3u64)
+
+    // 10 sequential unrelated roots cycle past slot 7 back to 0 and 1.
+    let commits: Vec<CommitNode> = []
+    let r: u64 = 0
+    while r < 10u64 {
+        commits.push(mk_commit("r${r}", []))
+        r += 1u64
+    }
+    let layout = layout_graph(commits)
+    assert layout.max_lanes == 1u64
+    assert layout.rows[0].color_slot == 0u64
+    assert layout.rows[7].color_slot == 7u64
+    assert layout.rows[8].color_slot == 0u64
+    assert layout.rows[9].color_slot == 1u64
+}
+
+test "filtering supports ref, author, case-insensitive message/hash, and combined queries" {
+    let commits: Vec<CommitNode> = [
+        CommitNode {
+            hash: "aaaa1111deadbeef"
+            parents: ["bbbb2222"]
+            refs: parse_refs("HEAD -> main, tag: v0.1.7")
+            author: "Alice Smith"
+            timestamp_s: 300
+            subject: "Implement DAG Layout"
+        }
+        CommitNode {
+            hash: "bbbb2222cafebabe"
+            parents: ["cccc3333"]
+            refs: parse_refs("origin/main, feature/search")
+            author: "Bob Jones"
+            timestamp_s: 200
+            subject: "Add parser tests"
+        }
+        CommitNode {
+            hash: "cccc333300001111"
+            parents: []
+            refs: []
+            author: "Alice Smith"
+            timestamp_s: 100
+            subject: "Initial commit"
+        }
+    ]
+    let layout = layout_graph(commits)
+
+    assert filter_commits(commits, GraphFilter {}).len() == 3u64
+    assert filter_commits(commits, GraphFilter.by_ref("main", true)).len() == 1u64
+    assert filter_commits(commits, GraphFilter.by_ref("main", false)).len() == 2u64
+    assert filter_commits(commits, GraphFilter.by_ref("V0.1.7", true)).len() == 1u64
+    assert filter_commits(commits, GraphFilter.by_author("alice")).len() == 2u64
+    assert filter_commits(commits, GraphFilter.by_text("dag layout")).len() == 1u64
+    assert filter_commits(commits, GraphFilter.by_text("CAFEBABE")).len() == 1u64
+    assert filter_commits(commits, GraphFilter.by_text("missing")).len() == 0u64
+
+    let combined = GraphFilter {
+        ref_query: "main"
+        author_query: "BOB"
+        text_query: "parser"
+        exact_ref: false
+    }
+    let idx = filter_row_indices(layout, combined)
+    assert idx.len() == 1u64 && idx[0] == 1u64
+    let rows = filter_rows(layout, combined)
+    assert rows.len() == 1u64 && rows[0].commit.hash == "bbbb2222cafebabe"
+}
+
+test "O(1) virtualized viewport slicing clamps cleanly and avoids overflow" {
+    let commits: Vec<CommitNode> = []
+    let i: u64 = 0
+    while i < 10u64 {
+        let p: Vec<str> = if i + 1u64 < 10u64 { ["c${i + 1u64}"] } else { [] }
+        commits.push(mk_commit("c${i}", p))
+        i += 1u64
+    }
+    let layout = layout_graph(commits)
+
+    let mid = layout.visible_rows(3u64, 4u64)
+    assert mid.len() == 4u64
+    assert mid[0].commit.hash == "c3" && mid[3].commit.hash == "c6"
+
+    let tail = layout.visible_rows(8u64, 10u64)
+    assert tail.len() == 2u64
+    assert tail[0].commit.hash == "c8" && tail[1].commit.hash == "c9"
+
+    assert layout.visible_rows(10u64, 5u64).len() == 0u64
+    assert layout.visible_rows(99u64, 5u64).len() == 0u64
+    assert layout.visible_rows(2u64, 0u64).len() == 0u64
+    assert layout.visible_rows(7u64, u64.MAX).len() == 3u64
+}
+
+test "relative timestamp formatting and short_hash handle edge cases" {
+    let now: i64 = 100_000_000
+    assert format_relative_time(now + 50, now) == "just now"
+    assert format_relative_time(now - 59, now) == "just now"
+    assert format_relative_time(now - 60, now) == "1m ago"
+    assert format_relative_time(now - 3599, now) == "59m ago"
+    assert format_relative_time(now - 3600, now) == "1h ago"
+    assert format_relative_time(now - 86400, now) == "1d ago"
+    assert format_relative_time(now - 604800, now) == "1w ago"
+    assert format_relative_time(now - 2592000, now) == "1mo ago"
+    assert format_relative_time(now - 31536000, now) == "1y ago"
+    assert format_relative_time(i64.MAX, i64.MIN) == "just now"
+    assert format_relative_time(i64.MIN, i64.MAX).ends_with("y ago")
+
+    assert short_hash("0123456789abcdef0123456789abcdef01234567") == "0123456"
+    assert short_hash("abc") == "abc"
+    assert short_hash("") == ""
+    assert short_hash_len("0123456789abcdef", 12u64) == "0123456789ab"
+    assert short_hash_len("0123456789abcdef", 0u64) == ""
+    assert short_hash_len("λabcdef", 2u64) == "λ"
+}
+
+test "layout is deterministic and ignores degenerate self or duplicate parents" {
+    let commits: Vec<CommitNode> = [
+        mk_commit("M", ["M", "A", "A", "B"])
+        mk_commit("A", ["C"])
+        mk_commit("B", ["C"])
+        mk_commit("C", [])
+    ]
+    let first = layout_graph(commits)
+    let second = layout_graph(commits)
+    assert first == second
+    assert first.max_lanes == 2u64
+    assert first.rows[0].outgoing_edges.len() == 2u64
+    assert_layout_invariants(first)
+}
+
+test "5,000-commit DAG parse, layout, filter, and viewport benchmark" {
+    provide { std.sys.Clock.Live } {
+        let n: u64 = 5_000
+        let buf = std.bytes.Bytes.with_capacity(n * 64u64)
+        let i: u64 = n
+        while i > 0u64 {
+            let hash = "c${i}"
+            let parents: str = if i == 1u64 {
+                ""
+            } else if i % 10u64 == 0u64 && i > 4u64 {
+                // Periodic merge commit referencing two ancestors.
+                "c${i - 1u64} c${i - 4u64}"
+            } else {
+                "c${i - 1u64}"
+            }
+            let refs = if i == n {
+                "HEAD -> main, origin/main"
+            } else if i % 500u64 == 0u64 {
+                "tag: v${i / 500u64}"
+            } else {
+                ""
+            }
+            let author = if i % 3u64 == 0u64 { "Alice" } else { "Bob" }
+            push_record(mut buf, hash, parents, refs, author, (1_700_000_000u64 + i).to_i64(), "Change ${i}", true)
+            i -= 1u64
+        }
+        let raw = buf.to_str() catch { _ => "" }
+
+        let t0 = std.sys.Clock.now()
+        let parsed = parse_git_log_checked(raw)
+        let parse_ns = std.sys.Clock.now().saturating_sub(t0)
+        assert parsed.skipped_records == 0u64
+        assert parsed.commits.len() == n
+
+        let t1 = std.sys.Clock.now()
+        let layout = layout_graph(parsed.commits)
+        let layout_ns = std.sys.Clock.now().saturating_sub(t1)
+        assert layout.len() == n
+        assert layout.max_lanes == 2u64
+        assert_layout_invariants(layout)
+
+        let t2 = std.sys.Clock.now()
+        let tagged = filter_row_indices(layout, GraphFilter.by_ref("tag:", false))
+        let matches = filter_row_indices(layout, GraphFilter.by_text("change 2500"))
+        let view_slice = layout.visible_rows(2_000u64, 50u64)
+        let query_ns = std.sys.Clock.now().saturating_sub(t2)
+
+        assert tagged.len() == 0u64 // badge names strip the "tag: " prefix
+        assert filter_row_indices(layout, GraphFilter.by_ref("v5", true)).len() == 1u64
+        assert matches.len() == 1u64
+        assert view_slice.len() == 50u64
+        assert view_slice[0].commit.hash == "c3000"
+
+        // Generous wall-clock budgets for loaded CI hosts while still catching O(n^2) regressions.
+        assert parse_ns < 2_000_000_000u64
+        assert layout_ns < 2_000_000_000u64
+        assert query_ns < 1_000_000_000u64
+    }
+}

@@ -1,0 +1,2263 @@
+/// Native Vim modal editing engine for Aorta.
+///
+/// Supports `Normal`, `Insert`, `Visual`, `VisualLine`, and `Command` (`:` ex-command) modes
+/// with count prefix accumulation, operator-pending state (`d`, `c`, `y`, `>`, `<`), register/yank
+/// buffer (charwise and linewise), snapshot undo/redo (`u`, `Ctrl+R`), core motions, text
+/// objects, ex-commands, and a status-bar mode badge descriptor.
+///
+/// All offsets are UTF-8 byte offsets clamped to extended grapheme boundaries via
+/// `aorta.graphemes`. Every type is plain owned data (`std.Storable`) so `State` can live
+/// directly inside the app's `S` state struct.
+namespace aorta.vim
+
+/// Editing mode of the Vim state machine.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Normal
+    Insert
+    Visual
+    VisualLine
+    Command
+}
+
+/// Theme-aware accent role for rendering the status-bar mode badge.
+@derive(Copy, Eq, Show)
+pub enum AccentRole {
+    Neutral
+    Success
+    Accent
+    Warning
+    Info
+}
+
+/// Pending or active operator in Normal mode.
+@derive(Copy, Eq, Show)
+pub enum Operator {
+    None
+    Delete
+    Change
+    Yank
+    Indent
+    Dedent
+}
+
+/// Direction and inclusivity for `f`/`F`/`t`/`T` character searches.
+@derive(Copy, Eq, Show)
+pub enum FindKind {
+    Forward
+    Backward
+    TillForward
+    TillBack
+}
+
+/// Scope for text objects (`i` inner / `a` around).
+@derive(Copy, Eq, Show)
+pub enum TextObjScope {
+    Inner
+    Around
+}
+
+/// Multi-key pending sequence after any optional count and operator.
+@derive(Copy, Eq, Show)
+pub enum Pending {
+    None
+    G
+    Find(FindKind)
+    TextObj(TextObjScope)
+}
+
+/// Key class fed to the engine.
+@derive(Copy, Eq, Show)
+pub enum KeyKind {
+    Char
+    Escape
+    Enter
+    Backspace
+    Delete
+    Tab
+    Left
+    Right
+    Up
+    Down
+}
+
+/// A single input key event.
+@derive(Eq, Show)
+pub struct Key {
+    pub text: str = ""
+    pub kind: KeyKind = .Char
+    pub ctrl: bool = false
+    pub alt: bool = false
+}
+
+/// Convenience constructors for key events.
+pub fn Key.ch(s: str) -> Key { Key { text: s.clone(), kind: .Char } }
+pub fn Key.ctrl_ch(s: str) -> Key { Key { text: s.clone(), kind: .Char, ctrl: true } }
+pub fn Key.esc() -> Key { Key { kind: .Escape } }
+pub fn Key.enter() -> Key { Key { kind: .Enter } }
+pub fn Key.backspace() -> Key { Key { kind: .Backspace } }
+pub fn Key.delete() -> Key { Key { kind: .Delete } }
+pub fn Key.tab() -> Key { Key { kind: .Tab } }
+pub fn Key.left() -> Key { Key { kind: .Left } }
+pub fn Key.right() -> Key { Key { kind: .Right } }
+pub fn Key.up() -> Key { Key { kind: .Up } }
+pub fn Key.down() -> Key { Key { kind: .Down } }
+
+/// Half-open UTF-8 byte span `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Register / yank buffer contents.
+@derive(Eq, Show)
+pub struct Register {
+    pub text: str = ""
+    pub linewise: bool = false
+}
+
+/// Ex-command emitted when the user confirms `:` command mode.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    None
+    Write
+    Quit
+    WriteQuit
+    ForceQuit
+    GotoLine(u64)
+    Unknown
+}
+
+/// Status-bar mode badge descriptor with theme-aware accent role.
+@derive(Eq, Show)
+pub struct ModeBadge {
+    pub label: str
+    pub pending: str
+    pub role: AccentRole
+    pub role_key: str
+    pub command_line: str
+}
+
+/// Saved document snapshot for undo/redo.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub text: str
+    pub anchor: u64
+    pub caret: u64
+}
+
+/// Result returned by processing one key or command.
+@derive(Eq, Show)
+pub struct Outcome {
+    pub text: str
+    pub anchor: u64
+    pub caret: u64
+    pub changed: bool
+    pub handled: bool
+    pub command: Command
+    pub message: str
+}
+
+/// Mutable state of the Vim engine. Plain owned data (`std.Storable`).
+@derive(Eq, Show)
+pub struct State {
+    pub mode: Mode = .Normal
+    pub count: u64 = 0u64
+    pub op: Operator = .None
+    pub op_count: u64 = 0u64
+    pub pending: Pending = .None
+    pub reg: Register = Register {}
+    pub cmd_buf: str = ""
+    pub want_col: u64 = 0u64
+    pub want_eol: bool = false
+    pub indent_width: u64 = 4u64
+    pub max_undo: u64 = 100u64
+    pub insert_dirty: bool = false
+    pub pending_insert_snap: Option<Snapshot> = .None
+    pub undo_stack: Vec<Snapshot> = []
+    pub redo_stack: Vec<Snapshot> = []
+}
+
+priv const MAX_PASTE_BYTES: u64 = 16_777_216u64
+
+/// Construct a fresh Vim engine in `Normal` mode.
+pub fn State.new() -> State { State {} }
+
+/// Short uppercase mode label for the status bar.
+pub fn Mode.label(m: Mode) -> str {
+    match m {
+        .Normal => "NORMAL"
+        .Insert => "INSERT"
+        .Visual => "VISUAL"
+        .VisualLine => "V-LINE"
+        .Command => "COMMAND"
+    }
+}
+
+/// Theme-aware accent role for a mode.
+pub fn Mode.accent(m: Mode) -> AccentRole {
+    match m {
+        .Normal => .Neutral
+        .Insert => .Success
+        .Visual => .Accent
+        .VisualLine => .Warning
+        .Command => .Info
+    }
+}
+
+/// Stable theme role key string for host palette lookup.
+pub fn AccentRole.key(r: AccentRole) -> str {
+    match r {
+        .Neutral => "vim.normal"
+        .Success => "vim.insert"
+        .Accent => "vim.visual"
+        .Warning => "vim.visual_line"
+        .Info => "vim.command"
+    }
+}
+
+/// Single-character operator symbol used in the pending-keys display.
+pub fn Operator.symbol(op: Operator) -> str {
+    match op {
+        .None => ""
+        .Delete => "d"
+        .Change => "c"
+        .Yank => "y"
+        .Indent => ">"
+        .Dedent => "<"
+    }
+}
+
+/// Build the pending key sequence display (for example `""`, `"2"`, `"2d"`, `"2d3"`, `"di"`).
+pub fn State.pending_keys(s: State) -> str {
+    let out = std.text.Builder.with_capacity(16u64)
+    if s.count > 0u64 { out.push_str("${s.count}") }
+    if s.op != .None { out.push_str(s.op.symbol()) }
+    if s.op_count > 0u64 { out.push_str("${s.op_count}") }
+    match s.pending {
+        .None => {}
+        .G => out.push_str("g")
+        .Find(fk) => {
+            match fk {
+                .Forward => out.push_str("f")
+                .Backward => out.push_str("F")
+                .TillForward => out.push_str("t")
+                .TillBack => out.push_str("T")
+            }
+        }
+        .TextObj(sc) => {
+            match sc {
+                .Inner => out.push_str("i")
+                .Around => out.push_str("a")
+            }
+        }
+    }
+    out.finish()
+}
+
+/// Crisp status-bar mode badge descriptor for the current state.
+pub fn State.badge(s: State) -> ModeBadge {
+    let role = s.mode.accent()
+    let cmd = if s.mode == .Command { ":${s.cmd_buf}" } else { "" }
+    ModeBadge {
+        label: s.mode.label()
+        pending: s.pending_keys()
+        role: role
+        role_key: role.key()
+        command_line: cmd
+    }
+}
+
+/// Compact single-string badge text (for example `"NORMAL"`, `"NORMAL 2d"`, `"COMMAND :wq"`).
+pub fn State.badge_text(s: State) -> str {
+    let b = s.badge()
+    if s.mode == .Command {
+        return "${b.label} ${b.command_line}"
+    }
+    if b.pending.is_empty() { b.label } else { "${b.label} ${b.pending}" }
+}
+
+/// Reset pending count, operator, and multi-key state without changing mode.
+pub fn State.clear_pending(mut s: State) {
+    s.count = 0u64
+    s.op = .None
+    s.op_count = 0u64
+    s.pending = .None
+}
+
+/// Effective repeat count (`max(1, count) * max(1, op_count)`), saturating safely.
+priv fn effective_count(s: State) -> u64 {
+    let a: u64 = if s.count == 0u64 { 1u64 } else { s.count }
+    let b: u64 = if s.op_count == 0u64 { 1u64 } else { s.op_count }
+    if a > 100000u64 / b { 100000u64 } else { a * b }
+}
+
+/// Parse an ex-command string (with or without a leading `:`).
+pub fn parse_ex_command(raw: str) -> Command {
+    let trimmed = raw.trim()
+    let body = if !trimmed.is_empty() && trimmed.byte(0u64) == 58u8 {
+        trimmed[1u64..].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() { return .None }
+    if body == "w" || body == "write" { return .Write }
+    if body == "q" || body == "quit" { return .Quit }
+    if body == "wq" || body == "x" || body == "xit" { return .WriteQuit }
+    if body == "q!" || body == "quit!" { return .ForceQuit }
+    let n = body.len()
+    let i: u64 = 0u64
+    let val: u64 = 0u64
+    let all_digits = true
+    while i < n {
+        let b = body.byte(i)
+        if b < 48u8 || b > 57u8 {
+            all_digits = false
+            break
+        }
+        let d = (b - 48u8).to_u64()
+        val = if val > 100000000u64 { 100000000u64 } else { val * 10u64 + d }
+        i += 1u64
+    }
+    if all_digits {
+        return .GotoLine(if val == 0u64 { 1u64 } else { val })
+    }
+    .Unknown
+}
+
+/// Return the active Visual / VisualLine selection as a half-open byte span `[start, end)`.
+/// In other modes returns an empty span at the snapped caret.
+pub fn State.selection_span(s: State, text: str, anchor: u64, caret: u64) -> Span {
+    let a = aorta.graphemes.snap_left(text, anchor)
+    let c = aorta.graphemes.snap_left(text, caret)
+    let lo = if a <= c { a } else { c }
+    let hi = if a <= c { c } else { a }
+    match s.mode {
+        .Visual => {
+            let end = if hi < text.len() {
+                aorta.graphemes.cursor_right(text, hi)
+            } else {
+                hi
+            }
+            Span { start: lo, end: end }
+        }
+        .VisualLine => {
+            let lb_lo = line_bounds(text, lo)
+            let lb_hi = line_bounds(text, hi)
+            Span { start: lb_lo.start, end: lb_hi.full_end }
+        }
+        _ => Span { start: c, end: c }
+    }
+}
+
+/// Process a single key event against `(text, anchor, caret)` and return the updated outcome.
+pub fn State.press(mut s: State, text: str, anchor: u64, caret: u64, key: Key) -> Outcome {
+    match s.mode {
+        .Normal => s.handle_normal(text, anchor, caret, key)
+        .Insert => s.handle_insert(text, anchor, caret, key)
+        .Visual | .VisualLine => s.handle_visual(text, anchor, caret, key)
+        .Command => s.handle_command(text, anchor, caret, key)
+    }
+}
+
+/// Alias for [[State.press]].
+pub fn State.handle_key(mut s: State, text: str, anchor: u64, caret: u64, key: Key) -> Outcome {
+    s.press(text, anchor, caret, key)
+}
+
+/// Feed a sequence of UTF-8 characters (one `Key.ch` per extended grapheme cluster) into the
+/// engine. Handy for scripting and tests.
+pub fn State.feed(mut s: State, text: str, anchor: u64, caret: u64, seq: str) -> Outcome {
+    let cur_text = text.clone()
+    let cur_anchor = anchor
+    let cur_caret = caret
+    let any_changed = false
+    let last_cmd: Command = .None
+    let last_msg = ""
+    let i: u64 = 0u64
+    let n = seq.len()
+    while i < n {
+        let next = aorta.graphemes.cursor_right(seq, i)
+        let ch = seq[i..next].clone()
+        let out = s.press(cur_text, cur_anchor, cur_caret, Key.ch(ch))
+        cur_text = out.text
+        cur_anchor = out.anchor
+        cur_caret = out.caret
+        if out.changed { any_changed = true }
+        if out.command != .None { last_cmd = out.command }
+        if !out.message.is_empty() { last_msg = out.message }
+        i = next
+    }
+    Outcome {
+        text: cur_text
+        anchor: cur_anchor
+        caret: cur_caret
+        changed: any_changed
+        handled: true
+        command: last_cmd
+        message: last_msg
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Undo / redo helpers
+
+priv fn State.push_undo(mut s: State, text: str, anchor: u64, caret: u64) {
+    if s.max_undo == 0u64 { return }
+    if s.undo_stack.len() >= s.max_undo {
+        try { let _ = s.undo_stack.remove(0u64)? } catch { _ => {} }
+    }
+    s.undo_stack.push(Snapshot { text: text.clone(), anchor: anchor, caret: caret })
+    s.redo_stack.clear()
+}
+
+priv fn State.do_undo(mut s: State, text: str, anchor: u64, caret: u64, count: u64) -> Outcome {
+    if s.undo_stack.is_empty() {
+        return unchanged(text, caret, caret, true, "Already at oldest change")
+    }
+    let cur_text = text.clone()
+    let cur_anchor = anchor
+    let cur_caret = caret
+    let steps: u64 = 0u64
+    while steps < count && !s.undo_stack.is_empty() {
+        s.redo_stack.push(Snapshot { text: cur_text.clone(), anchor: cur_anchor, caret: cur_caret })
+        let snap = try { s.undo_stack.pop()? } catch { _ => break }
+        cur_text = snap.text
+        cur_anchor = snap.anchor
+        cur_caret = snap.caret
+        steps += 1u64
+    }
+    let clamped = clamp_normal(cur_text, cur_caret)
+    s.sync_want_col(cur_text, clamped)
+    Outcome {
+        text: cur_text
+        anchor: clamped
+        caret: clamped
+        changed: true
+        handled: true
+        command: .None
+        message: if steps == 1u64 { "Undid 1 change" } else { "Undid ${steps} changes" }
+    }
+}
+
+priv fn State.do_redo(mut s: State, text: str, anchor: u64, caret: u64, count: u64) -> Outcome {
+    if s.redo_stack.is_empty() {
+        return unchanged(text, caret, caret, true, "Already at newest change")
+    }
+    let cur_text = text.clone()
+    let cur_anchor = anchor
+    let cur_caret = caret
+    let steps: u64 = 0u64
+    while steps < count && !s.redo_stack.is_empty() {
+        s.undo_stack.push(Snapshot { text: cur_text.clone(), anchor: cur_anchor, caret: cur_caret })
+        let snap = try { s.redo_stack.pop()? } catch { _ => break }
+        cur_text = snap.text
+        cur_anchor = snap.anchor
+        cur_caret = snap.caret
+        steps += 1u64
+    }
+    let clamped = clamp_normal(cur_text, cur_caret)
+    s.sync_want_col(cur_text, clamped)
+    Outcome {
+        text: cur_text
+        anchor: clamped
+        caret: clamped
+        changed: true
+        handled: true
+        command: .None
+        message: if steps == 1u64 { "Redid 1 change" } else { "Redid ${steps} changes" }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outcome helpers
+
+priv fn unchanged(text: str, anchor: u64, caret: u64, handled: bool, msg: str) -> Outcome {
+    Outcome {
+        text: text.clone()
+        anchor: anchor
+        caret: caret
+        changed: false
+        handled: handled
+        command: .None
+        message: msg.clone()
+    }
+}
+
+priv fn replace_span(text: str, start: u64, end: u64, replacement: str) -> str {
+    let n = text.len()
+    let s = if start <= n { start } else { n }
+    let e = if end >= s && end <= n { end } else if end < s { s } else { n }
+    let out = std.text.Builder.with_capacity(n - (e - s) + replacement.len())
+    out.push_str_range(text, 0u64, s)
+    out.push_str(replacement)
+    out.push_str_range(text, e, n - e)
+    out.finish()
+}
+
+priv fn line_ending(text: str) -> str {
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 13u8 && i + 1u64 < n && text.byte(i + 1u64) == 10u8 {
+            return "\r\n"
+        }
+        if b == 10u8 {
+            return "\n"
+        }
+        i += 1u64
+    }
+    "\n"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Line & column navigation helpers (CRLF-safe, grapheme-safe)
+
+@derive(Copy, Eq)
+priv struct LineBounds {
+    start: u64
+    content_end: u64
+    full_end: u64
+}
+
+/// Bounds of the line containing byte offset `at`.
+/// `content_end` excludes `\r\n` / `\n`; `full_end` includes it.
+@budget(max_heap_allocs: 0)
+priv fn line_bounds(text: str, at: u64) -> LineBounds {
+    let n = text.len()
+    if n == 0u64 {
+        return LineBounds { start: 0u64, content_end: 0u64, full_end: 0u64 }
+    }
+    let pos = if at > n { n } else { at }
+    // A trailing newline at EOF belongs to the last line, not a phantom empty line.
+    if pos == n && pos > 0u64 && text.byte(pos - 1u64) == 10u8 {
+        pos -= 1u64
+    }
+    let start = pos
+    while start > 0u64 && text.byte(start - 1u64) != 10u8 {
+        start -= 1u64
+    }
+    let content_end = pos
+    while content_end < n && text.byte(content_end) != 10u8 {
+        content_end += 1u64
+    }
+    let full_end = if content_end < n && text.byte(content_end) == 10u8 {
+        content_end + 1u64
+    } else {
+        content_end
+    }
+    if content_end > start && text.byte(content_end - 1u64) == 13u8 {
+        content_end -= 1u64
+    }
+    LineBounds { start: start, content_end: content_end, full_end: full_end }
+}
+
+/// Total number of logical lines in `text` (empty text has 1 line; trailing `\n` does not add one).
+@budget(max_heap_allocs: 0)
+priv fn line_count(text: str) -> u64 {
+    let n = text.len()
+    if n == 0u64 { return 1u64 }
+    let count: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 && i + 1u64 < n {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Bounds of the 1-indexed line `target` (clamped to `[1, line_count]`).
+@budget(max_heap_allocs: 0)
+priv fn nth_line_bounds(text: str, target: u64) -> LineBounds {
+    let n = text.len()
+    if n == 0u64 {
+        return LineBounds { start: 0u64, content_end: 0u64, full_end: 0u64 }
+    }
+    let want = if target == 0u64 { 1u64 } else { target }
+    let cur: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n && cur < want {
+        if text.byte(i) == 10u8 {
+            if i + 1u64 < n {
+                cur += 1u64
+                i += 1u64
+                continue
+            }
+            break
+        }
+        i += 1u64
+    }
+    line_bounds(text, i)
+}
+
+/// First non-blank (`' '` / `'\t'`) byte offset on the line containing `at`.
+@budget(max_heap_allocs: 0)
+priv fn first_non_blank(text: str, lb: LineBounds) -> u64 {
+    let i = lb.start
+    while i < lb.content_end {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 { return i }
+        i += 1u64
+    }
+    if lb.content_end > lb.start {
+        aorta.graphemes.cursor_left(text, lb.content_end)
+    } else {
+        lb.start
+    }
+}
+
+/// Last grapheme byte offset on a line, or `lb.start` when the line is empty.
+@budget(max_heap_allocs: 0)
+priv fn last_grapheme_on_line(text: str, lb: LineBounds) -> u64 {
+    if lb.content_end <= lb.start { return lb.start }
+    let prev = aorta.graphemes.cursor_left(text, lb.content_end)
+    if prev < lb.start { lb.start } else { prev }
+}
+
+/// Clamp `at` to a valid Normal-mode position (snapped left, never sitting on newline/EOF unless line is empty).
+@budget(max_heap_allocs: 0)
+priv fn clamp_normal(text: str, at: u64) -> u64 {
+    let snapped = aorta.graphemes.snap_left(text, at)
+    let lb = line_bounds(text, snapped)
+    if lb.content_end <= lb.start { return lb.start }
+    if snapped >= lb.content_end {
+        return last_grapheme_on_line(text, lb)
+    }
+    if snapped < lb.start { lb.start } else { snapped }
+}
+
+/// Clamp `at` to a valid Insert-mode position (snapped left, may sit at `content_end`).
+@budget(max_heap_allocs: 0)
+priv fn clamp_insert(text: str, at: u64) -> u64 {
+    let snapped = aorta.graphemes.snap_left(text, at)
+    let n = text.len()
+    if snapped > n { n } else { snapped }
+}
+
+/// Grapheme column index from `lb.start` to `at`.
+@budget(max_heap_allocs: 0)
+priv fn grapheme_col(text: str, lb: LineBounds, at: u64) -> u64 {
+    let target = if at < lb.start { lb.start } else if at > lb.content_end { lb.content_end } else { at }
+    let col: u64 = 0u64
+    let i = lb.start
+    while i < target {
+        let next = aorta.graphemes.cursor_right(text, i)
+        if next <= i || next > lb.content_end { break }
+        i = next
+        col += 1u64
+    }
+    col
+}
+
+/// Byte offset on line `lb` at grapheme column `col`, clamped for Normal or Insert mode.
+@budget(max_heap_allocs: 0)
+priv fn offset_at_col(text: str, lb: LineBounds, col: u64, normal: bool) -> u64 {
+    if lb.content_end <= lb.start { return lb.start }
+    let i = lb.start
+    let c: u64 = 0u64
+    while c < col && i < lb.content_end {
+        let next = aorta.graphemes.cursor_right(text, i)
+        if next <= i || next > lb.content_end { break }
+        if normal && next >= lb.content_end { break }
+        i = next
+        c += 1u64
+    }
+    i
+}
+
+priv fn State.sync_want_col(mut s: State, text: str, at: u64) {
+    let lb = line_bounds(text, at)
+    s.want_col = grapheme_col(text, lb, at)
+    s.want_eol = false
+}
+
+/// Bounds spanning `count` lines starting at the line containing `at`.
+@budget(max_heap_allocs: 0)
+priv fn multi_line_bounds(text: str, at: u64, count: u64) -> LineBounds {
+    let first = line_bounds(text, at)
+    let cur = first
+    let i: u64 = 1u64
+    let n = text.len()
+    while i < count && cur.full_end < n {
+        cur = line_bounds(text, cur.full_end)
+        i += 1u64
+    }
+    LineBounds {
+        start: first.start
+        content_end: cur.content_end
+        full_end: cur.full_end
+    }
+}
+
+/// Move `at` down `count` lines, returning the target line's bounds.
+@budget(max_heap_allocs: 0)
+priv fn step_line_down(text: str, at: u64, count: u64) -> LineBounds {
+    let n = text.len()
+    let cur = line_bounds(text, at)
+    let i: u64 = 0u64
+    while i < count && cur.full_end < n {
+        cur = line_bounds(text, cur.full_end)
+        i += 1u64
+    }
+    cur
+}
+
+/// Move `at` up `count` lines, returning the target line's bounds.
+@budget(max_heap_allocs: 0)
+priv fn step_line_up(text: str, at: u64, count: u64) -> LineBounds {
+    let cur = line_bounds(text, at)
+    let i: u64 = 0u64
+    while i < count && cur.start > 0u64 {
+        cur = line_bounds(text, cur.start - 1u64)
+        i += 1u64
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------------------------
+// Character classification for Vim word motions
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+/// Character class: 0 = whitespace, 1 = keyword (alnum/_ or non-ASCII), 2 = punctuation.
+@budget(max_heap_allocs: 0)
+priv fn char_class(text: str, at: u64) -> u8 {
+    let b = text.byte(at)
+    if b < 128u8 {
+        if is_ascii_space(b) { 0u8 }
+        else if is_word_byte(b) { 1u8 }
+        else { 2u8 }
+    } else {
+        // UTF-8 non-breaking space (C2 A0) treated as whitespace; other non-ASCII as word.
+        if b == 0xC2u8 && at + 1u64 < text.len() && text.byte(at + 1u64) == 0xA0u8 {
+            0u8
+        } else {
+            1u8
+        }
+    }
+}
+
+/// Forward word motion (`w`), once.
+@budget(max_heap_allocs: 0)
+priv fn motion_w_once(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let i = aorta.graphemes.snap_left(text, at)
+    if i >= n { return n }
+    let cls = char_class(text, i)
+    if cls != 0u8 {
+        while i < n && char_class(text, i) == cls {
+            let next = aorta.graphemes.cursor_right(text, i)
+            if next <= i { return n }
+            i = next
+        }
+    }
+    while i < n && char_class(text, i) == 0u8 {
+        let next = aorta.graphemes.cursor_right(text, i)
+        if next <= i { return n }
+        i = next
+    }
+    i
+}
+
+/// Forward word-end motion (`e`), once. Returns the byte offset of the last grapheme of the word.
+@budget(max_heap_allocs: 0)
+priv fn motion_e_once(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let i = aorta.graphemes.snap_left(text, at)
+    if i >= n { return n }
+    let next = aorta.graphemes.cursor_right(text, i)
+    if next >= n { return i }
+    i = next
+    while i < n && char_class(text, i) == 0u8 {
+        let step = aorta.graphemes.cursor_right(text, i)
+        if step <= i { return aorta.graphemes.cursor_left(text, n) }
+        i = step
+    }
+    if i >= n { return aorta.graphemes.cursor_left(text, n) }
+    let cls = char_class(text, i)
+    while i < n {
+        let step = aorta.graphemes.cursor_right(text, i)
+        if step >= n || char_class(text, step) != cls { break }
+        i = step
+    }
+    i
+}
+
+/// Backward word motion (`b`), once.
+@budget(max_heap_allocs: 0)
+priv fn motion_b_once(text: str, at: u64) -> u64 {
+    let i = aorta.graphemes.snap_left(text, at)
+    if i == 0u64 { return 0u64 }
+    i = aorta.graphemes.cursor_left(text, i)
+    while i > 0u64 && char_class(text, i) == 0u8 {
+        i = aorta.graphemes.cursor_left(text, i)
+    }
+    let cls = char_class(text, i)
+    while i > 0u64 {
+        let prev = aorta.graphemes.cursor_left(text, i)
+        if char_class(text, prev) != cls { break }
+        i = prev
+    }
+    i
+}
+
+/// For `cw`, stop at the end of the current word instead of consuming trailing whitespace.
+@budget(max_heap_allocs: 0)
+priv fn motion_cw_end(text: str, at: u64, count: u64) -> u64 {
+    let n = text.len()
+    let i = aorta.graphemes.snap_left(text, at)
+    if i >= n { return n }
+    if char_class(text, i) == 0u8 {
+        let pos = i
+        let k: u64 = 0u64
+        while k < count {
+            pos = motion_w_once(text, pos)
+            k += 1u64
+        }
+        return pos
+    }
+    let pos = i
+    let k: u64 = 0u64
+    while k < count {
+        if k > 0u64 {
+            while pos < n && char_class(text, pos) == 0u8 {
+                let step = aorta.graphemes.cursor_right(text, pos)
+                if step <= pos { return n }
+                pos = step
+            }
+        }
+        if pos >= n { return n }
+        let cls = char_class(text, pos)
+        while pos < n && char_class(text, pos) == cls {
+            let step = aorta.graphemes.cursor_right(text, pos)
+            if step <= pos { return n }
+            pos = step
+        }
+        k += 1u64
+    }
+    pos
+}
+
+/// Compare the grapheme cluster starting at `at` with `target`.
+@budget(max_heap_allocs: 0)
+priv fn cluster_eq(text: str, at: u64, target: str) -> bool {
+    let tlen = target.len()
+    if tlen == 0u64 || at + tlen > text.len() { return false }
+    let i: u64 = 0u64
+    while i < tlen {
+        if text.byte(at + i) != target.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Find `count`-th occurrence of `target` on the current line (`f`/`F`/`t`/`T`).
+priv fn motion_find(text: str, at: u64, kind: FindKind, target: str, count: u64) -> Option<u64> {
+    if target.is_empty() { return .None }
+    let lb = line_bounds(text, at)
+    let found: u64 = 0u64
+    match kind {
+        .Forward | .TillForward => {
+            let i = aorta.graphemes.cursor_right(text, at)
+            while i < lb.content_end {
+                if cluster_eq(text, i, target) {
+                    found += 1u64
+                    if found == count {
+                        return if kind == .Forward {
+                            .Some(i)
+                        } else {
+                            let prev = aorta.graphemes.cursor_left(text, i)
+                            .Some(if prev < at { at } else { prev })
+                        }
+                    }
+                }
+                let next = aorta.graphemes.cursor_right(text, i)
+                if next <= i { break }
+                i = next
+            }
+            .None
+        }
+        .Backward | .TillBack => {
+            let i = aorta.graphemes.snap_left(text, at)
+            while i > lb.start {
+                i = aorta.graphemes.cursor_left(text, i)
+                if cluster_eq(text, i, target) {
+                    found += 1u64
+                    if found == count {
+                        return if kind == .Backward {
+                            .Some(i)
+                        } else {
+                            let next = aorta.graphemes.cursor_right(text, i)
+                            .Some(if next > at { at } else { next })
+                        }
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Matching bracket byte for `%` (`()`, `[]`, `{}`). Returns `(partner, forward)`.
+@budget(max_heap_allocs: 0)
+priv fn bracket_pair(b: u8) -> Option<(u8, bool)> {
+    match b {
+        40u8 => .Some((41u8, true))
+        41u8 => .Some((40u8, false))
+        91u8 => .Some((93u8, true))
+        93u8 => .Some((91u8, false))
+        123u8 => .Some((125u8, true))
+        125u8 => .Some((123u8, false))
+        _ => .None
+    }
+}
+
+/// Matching bracket motion (`%`). Searches forward on the current line if caret is not on a bracket.
+@budget(max_heap_allocs: 0)
+priv fn motion_match_bracket(text: str, at: u64) -> Option<u64> {
+    let n = text.len()
+    if n == 0u64 { return .None }
+    let lb = line_bounds(text, at)
+    let start = aorta.graphemes.snap_left(text, at)
+    let found_pos = start
+    let pair: Option<(u8, bool)> = if start < lb.content_end { bracket_pair(text.byte(start)) } else { .None }
+    if pair is .None {
+        let i = start
+        while i < lb.content_end {
+            let p = bracket_pair(text.byte(i))
+            if p is .Some(_) {
+                found_pos = i
+                pair = p
+                break
+            }
+            i += 1u64
+        }
+    }
+    let .Some(info) = pair else { return .None }
+    let open_b = text.byte(found_pos)
+    let (close_b, forward) = info
+    if forward {
+        let depth: u64 = 1u64
+        let i = found_pos + 1u64
+        while i < n {
+            let b = text.byte(i)
+            if b == open_b { depth += 1u64 }
+            else if b == close_b {
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i) }
+            }
+            i += 1u64
+        }
+    } else {
+        let depth: u64 = 1u64
+        let i = found_pos
+        while i > 0u64 {
+            i -= 1u64
+            let b = text.byte(i)
+            if b == open_b { depth += 1u64 }
+            else if b == close_b {
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i) }
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text objects (`iw`/`aw`, `i(`/a(`, `i{`/a{`, `i"`/`a"`)
+
+priv fn text_object_word(text: str, at: u64, scope: TextObjScope) -> Option<Span> {
+    let n = text.len()
+    if n == 0u64 { return .None }
+    let pos = aorta.graphemes.snap_left(text, at)
+    if pos >= n { pos = aorta.graphemes.cursor_left(text, n) }
+    let cls = char_class(text, pos)
+    let start = pos
+    while start > 0u64 {
+        let prev = aorta.graphemes.cursor_left(text, start)
+        if char_class(text, prev) != cls { break }
+        start = prev
+    }
+    let end = aorta.graphemes.cursor_right(text, pos)
+    while end < n && char_class(text, end) == cls {
+        let next = aorta.graphemes.cursor_right(text, end)
+        if next <= end { break }
+        end = next
+    }
+    if scope == .Around {
+        if cls != 0u8 {
+            let lb = line_bounds(text, pos)
+            let trail = end
+            while trail < lb.content_end && char_class(text, trail) == 0u8 {
+                let next = aorta.graphemes.cursor_right(text, trail)
+                if next <= trail { break }
+                trail = next
+            }
+            if trail > end {
+                end = trail
+            } else {
+                let lead = start
+                while lead > lb.start {
+                    let prev = aorta.graphemes.cursor_left(text, lead)
+                    if char_class(text, prev) != 0u8 { break }
+                    lead = prev
+                }
+                start = lead
+            }
+        } else {
+            let lb = line_bounds(text, pos)
+            if end < lb.content_end {
+                let wcls = char_class(text, end)
+                while end < lb.content_end && char_class(text, end) == wcls {
+                    let next = aorta.graphemes.cursor_right(text, end)
+                    if next <= end { break }
+                    end = next
+                }
+            }
+        }
+    }
+    .Some(Span { start: start, end: end })
+}
+
+priv fn text_object_pair(text: str, at: u64, open_b: u8, close_b: u8, scope: TextObjScope) -> Option<Span> {
+    let n = text.len()
+    if n == 0u64 { return .None }
+    let pos = aorta.graphemes.snap_left(text, at)
+    if pos >= n { pos = n - 1u64 }
+
+    // If standing directly on the opening bracket, match forward from it.
+    let open_idx: Option<u64> = if text.byte(pos) == open_b {
+        .Some(pos)
+    } else {
+        // Scan backward for an unmatched opening bracket.
+        let i = pos
+        let depth: u64 = 0u64
+        let found: Option<u64> = .None
+        while i > 0u64 {
+            i -= 1u64
+            let b = text.byte(i)
+            if b == close_b {
+                depth += 1u64
+            } else if b == open_b {
+                if depth == 0u64 {
+                    found = .Some(i)
+                    break
+                }
+                depth -= 1u64
+            }
+        }
+        found
+    }
+
+    let .Some(oi) = open_idx else { return .None }
+    let depth: u64 = 1u64
+    let j = oi + 1u64
+    while j < n {
+        let b = text.byte(j)
+        if b == open_b { depth += 1u64 }
+        else if b == close_b {
+            depth -= 1u64
+            if depth == 0u64 {
+                return if scope == .Inner {
+                    .Some(Span { start: oi + 1u64, end: j })
+                } else {
+                    .Some(Span { start: oi, end: j + 1u64 })
+                }
+            }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn is_escaped(text: str, at: u64) -> bool {
+    let i = at
+    let count: u64 = 0u64
+    while i > 0u64 && text.byte(i - 1u64) == 92u8 {
+        count += 1u64
+        i -= 1u64
+    }
+    count % 2u64 == 1u64
+}
+
+priv fn text_object_quote(text: str, at: u64, q: u8, scope: TextObjScope) -> Option<Span> {
+    let lb = line_bounds(text, at)
+    if lb.content_end <= lb.start { return .None }
+    let pos = aorta.graphemes.snap_left(text, at)
+    // Collect unescaped quote indices on the current line and find the enclosing or next pair.
+    let i = lb.start
+    let open_q: Option<u64> = .None
+    let close_q: Option<u64> = .None
+    let in_pair = false
+    let pair_start: u64 = 0u64
+    while i < lb.content_end {
+        if text.byte(i) == q && !is_escaped(text, i) {
+            if !in_pair {
+                in_pair = true
+                pair_start = i
+            } else {
+                // Pair is [pair_start, i].
+                if pos <= i {
+                    open_q = .Some(pair_start)
+                    close_q = .Some(i)
+                    break
+                }
+                in_pair = false
+            }
+        }
+        i += 1u64
+    }
+    let .Some(oq) = open_q else { return .None }
+    let .Some(cq) = close_q else { return .None }
+    if scope == .Inner {
+        .Some(Span { start: oq + 1u64, end: cq })
+    } else {
+        .Some(Span { start: oq, end: cq + 1u64 })
+    }
+}
+
+priv fn resolve_text_object(text: str, at: u64, scope: TextObjScope, ch: str) -> Option<Span> {
+    match ch {
+        "w" => text_object_word(text, at, scope)
+        "(" | ")" | "b" => text_object_pair(text, at, 40u8, 41u8, scope)
+        "{" | "}" | "B" => text_object_pair(text, at, 123u8, 125u8, scope)
+        "[" | "]" => text_object_pair(text, at, 91u8, 93u8, scope)
+        "\"" => text_object_quote(text, at, 34u8, scope)
+        "'" => text_object_quote(text, at, 39u8, scope)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Linewise delete / indent / dedent / paste helpers
+
+priv fn delete_lines_raw(text: str, span_start: u64, span_end: u64) -> (str, str, u64) {
+    let n = text.len()
+    let lb = LineBounds {
+        start: span_start
+        content_end: span_end
+        full_end: span_end
+    }
+    let yank_slice = text[lb.start..lb.full_end]
+    let reg_text = if !yank_slice.is_empty() && yank_slice.byte(yank_slice.len() - 1u64) == 10u8 {
+        yank_slice.clone()
+    } else {
+        "${yank_slice}${line_ending(text)}"
+    }
+    // If deleting the last line without a trailing newline, also drop the preceding newline.
+    let del_start = lb.start
+    let del_end = lb.full_end
+    if del_end == n && del_start > 0u64 && text.byte(del_start - 1u64) == 10u8 {
+        del_start -= 1u64
+        if del_start > 0u64 && text.byte(del_start - 1u64) == 13u8 {
+            del_start -= 1u64
+        }
+    }
+    let new_text = replace_span(text, del_start, del_end, "")
+    let new_caret = if new_text.is_empty() {
+        0u64
+    } else if del_start >= new_text.len() {
+        let prev_lb = line_bounds(new_text, new_text.len() - 1u64)
+        first_non_blank(new_text, prev_lb)
+    } else {
+        let cur_lb = line_bounds(new_text, del_start)
+        first_non_blank(new_text, cur_lb)
+    }
+    (new_text, reg_text, clamp_normal(new_text, new_caret))
+}
+
+priv fn spaces(n: u64) -> str {
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_str(" ")
+        i += 1u64
+    }
+    out.finish()
+}
+
+/// Indent or dedent all lines overlapping `[start, end]`.
+priv fn shift_lines(text: str, start: u64, end: u64, width: u64, indent: bool) -> (str, u64, bool) {
+    let n = text.len()
+    let lb_start = line_bounds(text, start)
+    let end_pos = if end > start { end - 1u64 } else { start }
+    let lb_end = line_bounds(text, end_pos)
+    let pad = spaces(width)
+    let out = std.text.Builder.with_capacity(n + 32u64)
+    out.push_str_range(text, 0u64, lb_start.start)
+
+    let changed = false
+    let pos = lb_start.start
+    while pos <= lb_end.start {
+        let lb = line_bounds(text, pos)
+        if indent {
+            if lb.content_end > lb.start {
+                out.push_str(pad)
+                changed = true
+            }
+            out.push_str_range(text, lb.start, lb.full_end - lb.start)
+        } else {
+            let drop: u64 = 0u64
+            let p = lb.start
+            while p < lb.content_end && drop < width {
+                let b = text.byte(p)
+                if b == 32u8 {
+                    p += 1u64
+                    drop += 1u64
+                } else if b == 9u8 {
+                    p += 1u64
+                    drop = width
+                    break
+                } else {
+                    break
+                }
+            }
+            if p > lb.start { changed = true }
+            out.push_str_range(text, p, lb.full_end - p)
+        }
+        if lb.full_end >= n || lb.full_end <= pos { break }
+        pos = lb.full_end
+    }
+    if lb_end.full_end < n {
+        out.push_str_range(text, lb_end.full_end, n - lb_end.full_end)
+    }
+    let new_text = out.finish()
+    let first_lb = line_bounds(new_text, lb_start.start)
+    let new_caret = first_non_blank(new_text, first_lb)
+    (new_text, clamp_normal(new_text, new_caret), changed)
+}
+
+priv fn State.commit_pending_insert_undo(mut s: State) {
+    if std.mem.replace(mut s.pending_insert_snap, .None) is .Some(snap) {
+        s.push_undo(snap.text, snap.anchor, snap.caret)
+    }
+    s.insert_dirty = true
+}
+
+priv fn State.apply_paste(mut s: State, text: str, caret: u64, after: bool, count: u64) -> Outcome {
+    if s.reg.text.is_empty() {
+        return unchanged(text, caret, caret, true, "")
+    }
+    let n = text.len()
+    let eol = line_ending(text)
+    if s.reg.linewise {
+        let chunk_raw = s.reg.text
+        let has_nl = !chunk_raw.is_empty() && chunk_raw.byte(chunk_raw.len() - 1u64) == 10u8
+        let chunk_len = if has_nl { chunk_raw.len() } else { chunk_raw.len() + eol.len() }
+        if chunk_len > MAX_PASTE_BYTES || (count > 0u64 && chunk_len > MAX_PASTE_BYTES / count) {
+            return unchanged(text, caret, caret, true, "Paste exceeds 16 MiB limit")
+        }
+        let chunk = if has_nl { chunk_raw.clone() } else { "${chunk_raw}${eol}" }
+        s.push_undo(text, caret, caret)
+        let rep = std.text.Builder.with_capacity(chunk.len() * count)
+        let k: u64 = 0u64
+        while k < count {
+            rep.push_str(chunk)
+            k += 1u64
+        }
+        let repeated = rep.finish()
+        let lb = line_bounds(text, caret)
+        let new_text = ""
+        let insert_at: u64 = 0u64
+        if after {
+            if lb.full_end < n {
+                insert_at = lb.full_end
+                new_text = replace_span(text, insert_at, insert_at, repeated)
+            } else {
+                // Current line is the last line; ensure a newline separates it if missing.
+                let prefix = if n > 0u64 && text.byte(n - 1u64) != 10u8 { eol } else { "" }
+                let trimmed = if !repeated.is_empty() && repeated.byte(repeated.len() - 1u64) == 10u8 {
+                    let cut = repeated.len() - 1u64
+                    if cut > 0u64 && repeated.byte(cut - 1u64) == 13u8 { repeated[0u64..(cut - 1u64)].clone() }
+                    else { repeated[0u64..cut].clone() }
+                } else {
+                    repeated.clone()
+                }
+                insert_at = n + prefix.len()
+                let payload = "${prefix}${trimmed}"
+                new_text = replace_span(text, n, n, payload)
+            }
+        } else {
+            insert_at = lb.start
+            new_text = replace_span(text, insert_at, insert_at, repeated)
+        }
+        let land_lb = line_bounds(new_text, insert_at)
+        let land = clamp_normal(new_text, first_non_blank(new_text, land_lb))
+        s.sync_want_col(new_text, land)
+        return Outcome {
+            text: new_text
+            anchor: land
+            caret: land
+            changed: true
+            handled: true
+            command: .None
+            message: ""
+        }
+    }
+    // Charwise paste.
+    if s.reg.text.len() > MAX_PASTE_BYTES || (count > 0u64 && s.reg.text.len() > MAX_PASTE_BYTES / count) {
+        return unchanged(text, caret, caret, true, "Paste exceeds 16 MiB limit")
+    }
+    s.push_undo(text, caret, caret)
+    let rep = std.text.Builder.with_capacity(s.reg.text.len() * count)
+    let k: u64 = 0u64
+    while k < count {
+        rep.push_str(s.reg.text)
+        k += 1u64
+    }
+    let repeated = rep.finish()
+    let lb = line_bounds(text, caret)
+    let insert_at = if after {
+        if lb.content_end <= lb.start {
+            lb.start
+        } else {
+            aorta.graphemes.cursor_right(text, caret)
+        }
+    } else {
+        aorta.graphemes.snap_left(text, caret)
+    }
+    let new_text = replace_span(text, insert_at, insert_at, repeated)
+    let end_at = insert_at + repeated.len()
+    let land = if repeated.is_empty() {
+        clamp_normal(new_text, insert_at)
+    } else {
+        clamp_normal(new_text, aorta.graphemes.cursor_left(new_text, end_at))
+    }
+    s.sync_want_col(new_text, land)
+    Outcome {
+        text: new_text
+        anchor: land
+        caret: land
+        changed: true
+        handled: true
+        command: .None
+        message: ""
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Applying an operator to a resolved span
+
+priv fn State.apply_op_span(
+    mut s: State,
+    text: str,
+    caret: u64,
+    op: Operator,
+    span_start: u64,
+    span_end: u64,
+    linewise: bool,
+) -> Outcome {
+    s.clear_pending()
+    let lo = if span_start <= span_end { span_start } else { span_end }
+    let hi = if span_start <= span_end { span_end } else { span_start }
+    match op {
+        .Yank => {
+            if linewise {
+                let slice = text[lo..hi]
+                let reg_text = if !slice.is_empty() && slice.byte(slice.len() - 1u64) == 10u8 {
+                    slice.clone()
+                } else {
+                    "${slice}${line_ending(text)}"
+                }
+                s.reg = Register { text: reg_text, linewise: true }
+            } else {
+                s.reg = Register { text: text[lo..hi].clone(), linewise: false }
+            }
+            let nc = clamp_normal(text, caret)
+            unchanged(text, nc, nc, true, "")
+        }
+        .Delete => {
+            if !linewise && lo == hi {
+                return unchanged(text, caret, caret, true, "")
+            }
+            s.push_undo(text, caret, caret)
+            if linewise {
+                let (new_text, reg_text, new_caret) = delete_lines_raw(text, lo, hi)
+                s.reg = Register { text: reg_text, linewise: true }
+                s.sync_want_col(new_text, new_caret)
+                Outcome {
+                    text: new_text
+                    anchor: new_caret
+                    caret: new_caret
+                    changed: true
+                    handled: true
+                    command: .None
+                    message: ""
+                }
+            } else {
+                s.reg = Register { text: text[lo..hi].clone(), linewise: false }
+                let new_text = replace_span(text, lo, hi, "")
+                let new_caret = clamp_normal(new_text, lo)
+                s.sync_want_col(new_text, new_caret)
+                Outcome {
+                    text: new_text
+                    anchor: new_caret
+                    caret: new_caret
+                    changed: true
+                    handled: true
+                    command: .None
+                    message: ""
+                }
+            }
+        }
+        .Change => {
+            s.push_undo(text, caret, caret)
+            s.pending_insert_snap = .None
+            s.mode = .Insert
+            s.insert_dirty = true
+            if linewise {
+                let slice = text[lo..hi]
+                let has_nl = !slice.is_empty() && slice.byte(slice.len() - 1u64) == 10u8
+                let reg_text = if has_nl { slice.clone() } else { "${slice}${line_ending(text)}" }
+                s.reg = Register { text: reg_text, linewise: true }
+                let eol = if has_nl {
+                    if slice.len() >= 2u64 && slice.byte(slice.len() - 2u64) == 13u8 { "\r\n" } else { "\n" }
+                } else {
+                    ""
+                }
+                let new_text = replace_span(text, lo, hi, eol)
+                s.sync_want_col(new_text, lo)
+                Outcome {
+                    text: new_text
+                    anchor: lo
+                    caret: lo
+                    changed: slice != eol
+                    handled: true
+                    command: .None
+                    message: ""
+                }
+            } else {
+                s.reg = Register { text: text[lo..hi].clone(), linewise: false }
+                let new_text = replace_span(text, lo, hi, "")
+                let new_caret = clamp_insert(new_text, lo)
+                s.sync_want_col(new_text, new_caret)
+                Outcome {
+                    text: new_text
+                    anchor: new_caret
+                    caret: new_caret
+                    changed: hi > lo
+                    handled: true
+                    command: .None
+                    message: ""
+                }
+            }
+        }
+        .Indent | .Dedent => {
+            let (new_text, new_caret, did_change) = shift_lines(text, lo, hi, s.indent_width, op == .Indent)
+            if did_change {
+                s.push_undo(text, caret, caret)
+            }
+            s.sync_want_col(new_text, new_caret)
+            Outcome {
+                text: new_text
+                anchor: new_caret
+                caret: new_caret
+                changed: did_change
+                handled: true
+                command: .None
+                message: ""
+            }
+        }
+        .None => unchanged(text, caret, caret, false, "")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Motion resolution
+
+@derive(Copy, Eq)
+priv struct MotionResult {
+    caret: u64
+    span_start: u64
+    span_end: u64
+    linewise: bool
+    ok: bool
+    to_eol: bool
+}
+
+priv fn State.resolve_motion(
+    s: State,
+    text: str,
+    caret: u64,
+    ch: str,
+    count: u64,
+    has_explicit_count: bool,
+    for_op: Operator,
+    visual: bool,
+) -> MotionResult {
+    let n = text.len()
+    let lb = line_bounds(text, caret)
+    let none_res = MotionResult {
+        caret: caret, span_start: caret, span_end: caret,
+        linewise: false, ok: false, to_eol: false
+    }
+    match ch {
+        "h" => {
+            let pos = caret
+            let k: u64 = 0u64
+            while k < count && pos > lb.start {
+                let prev = aorta.graphemes.cursor_left(text, pos)
+                if prev < lb.start { break }
+                pos = prev
+                k += 1u64
+            }
+            MotionResult { caret: pos, span_start: pos, span_end: caret, linewise: false, ok: true, to_eol: false }
+        }
+        "l" => {
+            let limit = if for_op != .None { lb.content_end } else if visual { lb.content_end } else { last_grapheme_on_line(text, lb) }
+            let pos = caret
+            let k: u64 = 0u64
+            while k < count && pos < limit {
+                let next = aorta.graphemes.cursor_right(text, pos)
+                if next <= pos || next > limit { break }
+                pos = next
+                k += 1u64
+            }
+            let op_end = if for_op != .None {
+                let e = caret
+                let j: u64 = 0u64
+                while j < count && e < lb.content_end {
+                    let next = aorta.graphemes.cursor_right(text, e)
+                    if next <= e || next > lb.content_end { break }
+                    e = next
+                    j += 1u64
+                }
+                e
+            } else {
+                pos
+            }
+            MotionResult { caret: pos, span_start: caret, span_end: op_end, linewise: false, ok: true, to_eol: false }
+        }
+        "j" => {
+            let dst = step_line_down(text, caret, count)
+            let col = s.want_col
+            let nc = if s.want_eol {
+                last_grapheme_on_line(text, dst)
+            } else {
+                offset_at_col(text, dst, col, !visual)
+            }
+            MotionResult { caret: nc, span_start: lb.start, span_end: dst.full_end, linewise: true, ok: true, to_eol: s.want_eol }
+        }
+        "k" => {
+            let dst = step_line_up(text, caret, count)
+            let col = s.want_col
+            let nc = if s.want_eol {
+                last_grapheme_on_line(text, dst)
+            } else {
+                offset_at_col(text, dst, col, !visual)
+            }
+            MotionResult { caret: nc, span_start: dst.start, span_end: lb.full_end, linewise: true, ok: true, to_eol: s.want_eol }
+        }
+        "w" => {
+            if for_op == .Change {
+                let end = motion_cw_end(text, caret, count)
+                return MotionResult { caret: end, span_start: caret, span_end: end, linewise: false, ok: true, to_eol: false }
+            }
+            let pos = caret
+            let k: u64 = 0u64
+            while k < count {
+                pos = motion_w_once(text, pos)
+                k += 1u64
+            }
+            let nc = if for_op == .None && !visual { clamp_normal(text, pos) } else { pos }
+            MotionResult { caret: nc, span_start: caret, span_end: pos, linewise: false, ok: true, to_eol: false }
+        }
+        "b" => {
+            let pos = caret
+            let k: u64 = 0u64
+            while k < count {
+                pos = motion_b_once(text, pos)
+                k += 1u64
+            }
+            MotionResult { caret: pos, span_start: pos, span_end: caret, linewise: false, ok: true, to_eol: false }
+        }
+        "e" => {
+            let pos = caret
+            let k: u64 = 0u64
+            while k < count {
+                pos = motion_e_once(text, pos)
+                k += 1u64
+            }
+            let op_end = if pos < n { aorta.graphemes.cursor_right(text, pos) } else { n }
+            let nc = if for_op == .None && !visual { clamp_normal(text, pos) } else { pos }
+            MotionResult { caret: nc, span_start: caret, span_end: op_end, linewise: false, ok: true, to_eol: false }
+        }
+        "0" => {
+            MotionResult { caret: lb.start, span_start: lb.start, span_end: caret, linewise: false, ok: true, to_eol: false }
+        }
+        "^" => {
+            let target = first_non_blank(text, lb)
+            let lo = if target <= caret { target } else { caret }
+            let hi = if target <= caret { caret } else { target }
+            MotionResult { caret: target, span_start: lo, span_end: hi, linewise: false, ok: true, to_eol: false }
+        }
+        "$" => {
+            let dst = if count > 1u64 { step_line_down(text, caret, count - 1u64) } else { lb }
+            let nc = if visual { last_grapheme_on_line(text, dst) } else { last_grapheme_on_line(text, dst) }
+            MotionResult { caret: nc, span_start: caret, span_end: dst.content_end, linewise: false, ok: true, to_eol: true }
+        }
+        "G" => {
+            let dst = if has_explicit_count {
+                nth_line_bounds(text, count)
+            } else {
+                nth_line_bounds(text, line_count(text))
+            }
+            let nc = first_non_blank(text, dst)
+            let lo = if dst.start <= lb.start { dst.start } else { lb.start }
+            let hi = if dst.full_end >= lb.full_end { dst.full_end } else { lb.full_end }
+            MotionResult { caret: nc, span_start: lo, span_end: hi, linewise: true, ok: true, to_eol: false }
+        }
+        "%" => {
+            let .Some(match_pos) = motion_match_bracket(text, caret) else { return none_res }
+            let lo = if match_pos <= caret { match_pos } else { caret }
+            let hi = if match_pos <= caret { caret } else { match_pos }
+            let op_end = if hi < n { aorta.graphemes.cursor_right(text, hi) } else { n }
+            MotionResult { caret: match_pos, span_start: lo, span_end: op_end, linewise: false, ok: true, to_eol: false }
+        }
+        _ => none_res
+    }
+}
+
+priv fn resolve_find(
+    text: str,
+    caret: u64,
+    fk: FindKind,
+    target: str,
+    count: u64,
+) -> MotionResult {
+    let .Some(pos) = motion_find(text, caret, fk, target, count) else {
+        return MotionResult {
+            caret: caret, span_start: caret, span_end: caret,
+            linewise: false, ok: false, to_eol: false
+        }
+    }
+    let n = text.len()
+    match fk {
+        .Forward | .TillForward => {
+            let end = if pos < n { aorta.graphemes.cursor_right(text, pos) } else { n }
+            MotionResult { caret: pos, span_start: caret, span_end: end, linewise: false, ok: true, to_eol: false }
+        }
+        .Backward | .TillBack => {
+            MotionResult { caret: pos, span_start: pos, span_end: caret, linewise: false, ok: true, to_eol: false }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mode handlers
+
+priv fn State.handle_normal(mut s: State, text: str, _anchor: u64, caret: u64, key: Key) -> Outcome {
+    let cur = clamp_normal(text, caret)
+    // Escape cancels any pending state/count.
+    if key.kind == .Escape {
+        s.clear_pending()
+        return unchanged(text, cur, cur, true, "")
+    }
+    // Ctrl+R: redo.
+    if key.ctrl && key.kind == .Char && key.text == "r" {
+        let count = effective_count(s)
+        s.clear_pending()
+        return s.do_redo(text, cur, cur, count)
+    }
+    // Arrow keys map to h/j/k/l.
+    if key.kind == .Left { return s.handle_normal(text, cur, cur, Key.ch("h")) }
+    if key.kind == .Right { return s.handle_normal(text, cur, cur, Key.ch("l")) }
+    if key.kind == .Up { return s.handle_normal(text, cur, cur, Key.ch("k")) }
+    if key.kind == .Down { return s.handle_normal(text, cur, cur, Key.ch("j")) }
+
+    if key.kind != .Char || key.text.is_empty() {
+        return unchanged(text, cur, cur, false, "")
+    }
+    let ch = key.text
+
+    // Complete pending multi-key sequences first.
+    match s.pending {
+        .G => {
+            if ch == "g" {
+                let has_count = s.count > 0u64 || s.op_count > 0u64
+                let count = effective_count(s)
+                let op = s.op
+                let lb = line_bounds(text, cur)
+                let dst = if has_count { nth_line_bounds(text, count) } else { nth_line_bounds(text, 1u64) }
+                let nc = first_non_blank(text, dst)
+                if op != .None {
+                    let lo = if dst.start <= lb.start { dst.start } else { lb.start }
+                    let hi = if dst.full_end >= lb.full_end { dst.full_end } else { lb.full_end }
+                    return s.apply_op_span(text, cur, op, lo, hi, true)
+                }
+                s.clear_pending()
+                s.sync_want_col(text, nc)
+                return unchanged(text, nc, nc, true, "")
+            }
+            s.clear_pending()
+            return unchanged(text, cur, cur, true, "")
+        }
+        .Find(fk) => {
+            let count = effective_count(s)
+            let op = s.op
+            let res = resolve_find(text, cur, fk, ch, count)
+            if !res.ok {
+                s.clear_pending()
+                return unchanged(text, cur, cur, true, "")
+            }
+            if op != .None {
+                return s.apply_op_span(text, cur, op, res.span_start, res.span_end, false)
+            }
+            s.clear_pending()
+            s.sync_want_col(text, res.caret)
+            return unchanged(text, res.caret, res.caret, true, "")
+        }
+        .TextObj(sc) => {
+            let op = s.op
+            let .Some(sp) = resolve_text_object(text, cur, sc, ch) else {
+                s.clear_pending()
+                return unchanged(text, cur, cur, true, "")
+            }
+            if op != .None {
+                return s.apply_op_span(text, cur, op, sp.start, sp.end, false)
+            }
+            s.clear_pending()
+            return unchanged(text, cur, cur, true, "")
+        }
+        .None => {}
+    }
+
+    // Count prefix accumulation (`1`..`9` always; `0` only if a count is already accumulating).
+    if ch.len() == 1u64 {
+        let b = ch.byte(0u64)
+        if b >= 49u8 && b <= 57u8 || (b == 48u8 && (if s.op == .None { s.count > 0u64 } else { s.op_count > 0u64 })) {
+            let digit = (b - 48u8).to_u64()
+            if s.op == .None {
+                s.count = if s.count > 10000u64 { s.count } else { s.count * 10u64 + digit }
+            } else {
+                s.op_count = if s.op_count > 10000u64 { s.op_count } else { s.op_count * 10u64 + digit }
+            }
+            return unchanged(text, cur, cur, true, "")
+        }
+    }
+
+    // If an operator is already pending, check doubled linewise op, text object, `g`, `f`/`F`/`t`/`T`, or motion.
+    if s.op != .None {
+        let op = s.op
+        let count = effective_count(s)
+        let has_count = s.count > 0u64 || s.op_count > 0u64
+        if (op == .Delete && ch == "d")
+            || (op == .Yank && ch == "y")
+            || (op == .Change && ch == "c")
+            || (op == .Indent && ch == ">")
+            || (op == .Dedent && ch == "<") {
+            let span = multi_line_bounds(text, cur, count)
+            return s.apply_op_span(text, cur, op, span.start, span.full_end, true)
+        }
+        if ch == "i" { s.pending = .TextObj(.Inner); return unchanged(text, cur, cur, true, "") }
+        if ch == "a" { s.pending = .TextObj(.Around); return unchanged(text, cur, cur, true, "") }
+        if ch == "g" { s.pending = .G; return unchanged(text, cur, cur, true, "") }
+        if ch == "f" { s.pending = .Find(.Forward); return unchanged(text, cur, cur, true, "") }
+        if ch == "F" { s.pending = .Find(.Backward); return unchanged(text, cur, cur, true, "") }
+        if ch == "t" { s.pending = .Find(.TillForward); return unchanged(text, cur, cur, true, "") }
+        if ch == "T" { s.pending = .Find(.TillBack); return unchanged(text, cur, cur, true, "") }
+        let mr = s.resolve_motion(text, cur, ch, count, has_count, op, false)
+        if mr.ok {
+            return s.apply_op_span(text, cur, op, mr.span_start, mr.span_end, mr.linewise)
+        }
+        s.clear_pending()
+        return unchanged(text, cur, cur, true, "")
+    }
+
+    let has_count = s.count > 0u64
+    let count = effective_count(s)
+
+    // Pending prefixes.
+    if ch == "d" { s.op = .Delete; return unchanged(text, cur, cur, true, "") }
+    if ch == "c" { s.op = .Change; return unchanged(text, cur, cur, true, "") }
+    if ch == "y" { s.op = .Yank; return unchanged(text, cur, cur, true, "") }
+    if ch == ">" { s.op = .Indent; return unchanged(text, cur, cur, true, "") }
+    if ch == "<" { s.op = .Dedent; return unchanged(text, cur, cur, true, "") }
+    if ch == "g" { s.pending = .G; return unchanged(text, cur, cur, true, "") }
+    if ch == "f" { s.pending = .Find(.Forward); return unchanged(text, cur, cur, true, "") }
+    if ch == "F" { s.pending = .Find(.Backward); return unchanged(text, cur, cur, true, "") }
+    if ch == "t" { s.pending = .Find(.TillForward); return unchanged(text, cur, cur, true, "") }
+    if ch == "T" { s.pending = .Find(.TillBack); return unchanged(text, cur, cur, true, "") }
+
+    // Mode switches.
+    if ch == ":" {
+        s.clear_pending()
+        s.mode = .Command
+        s.cmd_buf = ""
+        return unchanged(text, cur, cur, true, "")
+    }
+    if ch == "v" {
+        s.clear_pending()
+        s.mode = .Visual
+        s.sync_want_col(text, cur)
+        return unchanged(text, cur, cur, true, "")
+    }
+    if ch == "V" {
+        s.clear_pending()
+        s.mode = .VisualLine
+        s.sync_want_col(text, cur)
+        return unchanged(text, cur, cur, true, "")
+    }
+
+    // Insert entry actions (defer undo push until the first mutating edit).
+    if ch == "i" {
+        s.clear_pending()
+        s.pending_insert_snap = .Some(Snapshot { text: text.clone(), anchor: cur, caret: cur })
+        s.mode = .Insert
+        s.insert_dirty = false
+        return unchanged(text, cur, cur, true, "")
+    }
+    if ch == "a" {
+        s.clear_pending()
+        s.pending_insert_snap = .Some(Snapshot { text: text.clone(), anchor: cur, caret: cur })
+        let lb = line_bounds(text, cur)
+        let at = if lb.content_end <= lb.start { lb.start } else { aorta.graphemes.cursor_right(text, cur) }
+        s.mode = .Insert
+        s.insert_dirty = false
+        s.sync_want_col(text, at)
+        return unchanged(text, at, at, true, "")
+    }
+    if ch == "I" {
+        s.clear_pending()
+        s.pending_insert_snap = .Some(Snapshot { text: text.clone(), anchor: cur, caret: cur })
+        let lb = line_bounds(text, cur)
+        let at = first_non_blank(text, lb)
+        s.mode = .Insert
+        s.insert_dirty = false
+        s.sync_want_col(text, at)
+        return unchanged(text, at, at, true, "")
+    }
+    if ch == "A" {
+        s.clear_pending()
+        s.pending_insert_snap = .Some(Snapshot { text: text.clone(), anchor: cur, caret: cur })
+        let lb = line_bounds(text, cur)
+        let at = lb.content_end
+        s.mode = .Insert
+        s.insert_dirty = false
+        s.sync_want_col(text, at)
+        return unchanged(text, at, at, true, "")
+    }
+    if ch == "o" {
+        s.clear_pending()
+        s.push_undo(text, cur, cur)
+        s.pending_insert_snap = .None
+        let lb = line_bounds(text, cur)
+        let eol = line_ending(text)
+        let insert_at = lb.content_end
+        let new_text = replace_span(text, insert_at, insert_at, eol)
+        let nc = insert_at + eol.len()
+        s.mode = .Insert
+        s.insert_dirty = true
+        s.sync_want_col(new_text, nc)
+        return Outcome { text: new_text, anchor: nc, caret: nc, changed: true, handled: true, command: .None, message: "" }
+    }
+    if ch == "O" {
+        s.clear_pending()
+        s.push_undo(text, cur, cur)
+        s.pending_insert_snap = .None
+        let lb = line_bounds(text, cur)
+        let eol = line_ending(text)
+        let new_text = replace_span(text, lb.start, lb.start, eol)
+        let nc = lb.start
+        s.mode = .Insert
+        s.insert_dirty = true
+        s.sync_want_col(new_text, nc)
+        return Outcome { text: new_text, anchor: nc, caret: nc, changed: true, handled: true, command: .None, message: "" }
+    }
+
+    // Immediate Normal editing actions.
+    if ch == "x" {
+        s.clear_pending()
+        let lb = line_bounds(text, cur)
+        if lb.content_end <= lb.start {
+            return unchanged(text, cur, cur, true, "")
+        }
+        let end = cur
+        let k: u64 = 0u64
+        while k < count && end < lb.content_end {
+            let next = aorta.graphemes.cursor_right(text, end)
+            if next <= end || next > lb.content_end { break }
+            end = next
+            k += 1u64
+        }
+        if end <= cur {
+            return unchanged(text, cur, cur, true, "")
+        }
+        s.push_undo(text, cur, cur)
+        s.reg = Register { text: text[cur..end].clone(), linewise: false }
+        let new_text = replace_span(text, cur, end, "")
+        let nc = clamp_normal(new_text, cur)
+        s.sync_want_col(new_text, nc)
+        return Outcome { text: new_text, anchor: nc, caret: nc, changed: true, handled: true, command: .None, message: "" }
+    }
+    if ch == "p" {
+        s.clear_pending()
+        return s.apply_paste(text, cur, true, count)
+    }
+    if ch == "P" {
+        s.clear_pending()
+        return s.apply_paste(text, cur, false, count)
+    }
+    if ch == "u" {
+        s.clear_pending()
+        return s.do_undo(text, cur, cur, count)
+    }
+
+    // Standalone motions.
+    let mr = s.resolve_motion(text, cur, ch, count, has_count, .None, false)
+    if mr.ok {
+        s.clear_pending()
+        let nc = clamp_normal(text, mr.caret)
+        if mr.to_eol {
+            s.want_eol = true
+        } else if ch != "j" && ch != "k" {
+            s.sync_want_col(text, nc)
+        }
+        return unchanged(text, nc, nc, true, "")
+    }
+
+    s.clear_pending()
+    unchanged(text, cur, cur, false, "")
+}
+
+priv fn State.handle_insert(mut s: State, text: str, _anchor: u64, caret: u64, key: Key) -> Outcome {
+    let cur = clamp_insert(text, caret)
+    match key.kind {
+        .Escape => {
+            s.mode = .Normal
+            s.clear_pending()
+            s.pending_insert_snap = .None
+            s.insert_dirty = false
+            let lb = line_bounds(text, cur)
+            let back = if cur > lb.start { aorta.graphemes.cursor_left(text, cur) } else { cur }
+            let nc = clamp_normal(text, back)
+            s.sync_want_col(text, nc)
+            unchanged(text, nc, nc, true, "")
+        }
+        .Enter => {
+            s.commit_pending_insert_undo()
+            let eol = line_ending(text)
+            let new_text = replace_span(text, cur, cur, eol)
+            let nc = cur + eol.len()
+            s.sync_want_col(new_text, nc)
+            Outcome { text: new_text, anchor: nc, caret: nc, changed: true, handled: true, command: .None, message: "" }
+        }
+        .Backspace => {
+            let ed = aorta.graphemes.apply_backspace(text, cur)
+            let did_change = !ed.span.is_empty()
+            if did_change { s.commit_pending_insert_undo() }
+            s.sync_want_col(ed.text, ed.caret)
+            Outcome { text: ed.text, anchor: ed.caret, caret: ed.caret, changed: did_change, handled: true, command: .None, message: "" }
+        }
+        .Delete => {
+            let ed = aorta.graphemes.apply_delete(text, cur)
+            let did_change = !ed.span.is_empty()
+            if did_change { s.commit_pending_insert_undo() }
+            s.sync_want_col(ed.text, ed.caret)
+            Outcome { text: ed.text, anchor: ed.caret, caret: ed.caret, changed: did_change, handled: true, command: .None, message: "" }
+        }
+        .Tab => {
+            s.commit_pending_insert_undo()
+            let pad = spaces(s.indent_width)
+            let new_text = replace_span(text, cur, cur, pad)
+            let nc = cur + pad.len()
+            s.sync_want_col(new_text, nc)
+            Outcome { text: new_text, anchor: nc, caret: nc, changed: true, handled: true, command: .None, message: "" }
+        }
+        .Left => {
+            let nc = aorta.graphemes.cursor_left(text, cur)
+            s.sync_want_col(text, nc)
+            unchanged(text, nc, nc, true, "")
+        }
+        .Right => {
+            let nc = aorta.graphemes.cursor_right(text, cur)
+            s.sync_want_col(text, nc)
+            unchanged(text, nc, nc, true, "")
+        }
+        .Up => {
+            let dst = step_line_up(text, cur, 1u64)
+            let nc = offset_at_col(text, dst, s.want_col, false)
+            unchanged(text, nc, nc, true, "")
+        }
+        .Down => {
+            let dst = step_line_down(text, cur, 1u64)
+            let nc = offset_at_col(text, dst, s.want_col, false)
+            unchanged(text, nc, nc, true, "")
+        }
+        .Char => {
+            if key.ctrl || key.text.is_empty() {
+                return unchanged(text, cur, cur, false, "")
+            }
+            s.commit_pending_insert_undo()
+            let new_text = replace_span(text, cur, cur, key.text)
+            let nc = cur + key.text.len()
+            s.sync_want_col(new_text, nc)
+            Outcome { text: new_text, anchor: nc, caret: nc, changed: true, handled: true, command: .None, message: "" }
+        }
+    }
+}
+
+priv fn State.handle_visual(mut s: State, text: str, anchor: u64, caret: u64, key: Key) -> Outcome {
+    let anc = clamp_normal(text, anchor)
+    let cur = clamp_normal(text, caret)
+    if key.kind == .Escape {
+        s.mode = .Normal
+        s.clear_pending()
+        return unchanged(text, cur, cur, true, "")
+    }
+    if key.kind == .Left { return s.handle_visual(text, anc, cur, Key.ch("h")) }
+    if key.kind == .Right { return s.handle_visual(text, anc, cur, Key.ch("l")) }
+    if key.kind == .Up { return s.handle_visual(text, anc, cur, Key.ch("k")) }
+    if key.kind == .Down { return s.handle_visual(text, anc, cur, Key.ch("j")) }
+
+    if key.kind != .Char || key.text.is_empty() {
+        return unchanged(text, anc, cur, false, "")
+    }
+    let ch = key.text
+
+    // Pending sequences in Visual mode (`gg`, `f`/`F`/`t`/`T`, text objects `iw`/`aw`/...).
+    match s.pending {
+        .G => {
+            if ch == "g" {
+                let has_count = s.count > 0u64
+                let count = effective_count(s)
+                let dst = if has_count { nth_line_bounds(text, count) } else { nth_line_bounds(text, 1u64) }
+                let nc = first_non_blank(text, dst)
+                s.clear_pending()
+                s.sync_want_col(text, nc)
+                return unchanged(text, anc, nc, true, "")
+            }
+            s.clear_pending()
+            return unchanged(text, anc, cur, true, "")
+        }
+        .Find(fk) => {
+            let count = effective_count(s)
+            let res = resolve_find(text, cur, fk, ch, count)
+            s.clear_pending()
+            if !res.ok { return unchanged(text, anc, cur, true, "") }
+            s.sync_want_col(text, res.caret)
+            return unchanged(text, anc, res.caret, true, "")
+        }
+        .TextObj(sc) => {
+            s.clear_pending()
+            let .Some(sp) = resolve_text_object(text, cur, sc, ch) else {
+                return unchanged(text, anc, cur, true, "")
+            }
+            if sp.is_empty() { return unchanged(text, anc, cur, true, "") }
+            let end_caret = aorta.graphemes.cursor_left(text, sp.end)
+            s.sync_want_col(text, end_caret)
+            return unchanged(text, sp.start, end_caret, true, "")
+        }
+        .None => {}
+    }
+
+    // Count prefix in Visual mode.
+    if ch.len() == 1u64 {
+        let b = ch.byte(0u64)
+        if b >= 49u8 && b <= 57u8 || (b == 48u8 && s.count > 0u64) {
+            let digit = (b - 48u8).to_u64()
+            s.count = if s.count > 10000u64 { s.count } else { s.count * 10u64 + digit }
+            return unchanged(text, anc, cur, true, "")
+        }
+    }
+
+    // Mode toggles.
+    if ch == "v" {
+        s.clear_pending()
+        s.mode = if s.mode == .Visual { .Normal } else { .Visual }
+        let out_anc = if s.mode == .Normal { cur } else { anc }
+        return unchanged(text, out_anc, cur, true, "")
+    }
+    if ch == "V" {
+        s.clear_pending()
+        s.mode = if s.mode == .VisualLine { .Normal } else { .VisualLine }
+        let out_anc = if s.mode == .Normal { cur } else { anc }
+        return unchanged(text, out_anc, cur, true, "")
+    }
+    if ch == ":" {
+        s.clear_pending()
+        s.mode = .Command
+        s.cmd_buf = ""
+        return unchanged(text, anc, cur, true, "")
+    }
+
+    // Multi-key starters.
+    if ch == "g" { s.pending = .G; return unchanged(text, anc, cur, true, "") }
+    if ch == "f" { s.pending = .Find(.Forward); return unchanged(text, anc, cur, true, "") }
+    if ch == "F" { s.pending = .Find(.Backward); return unchanged(text, anc, cur, true, "") }
+    if ch == "t" { s.pending = .Find(.TillForward); return unchanged(text, anc, cur, true, "") }
+    if ch == "T" { s.pending = .Find(.TillBack); return unchanged(text, anc, cur, true, "") }
+    if ch == "i" { s.pending = .TextObj(.Inner); return unchanged(text, anc, cur, true, "") }
+    if ch == "a" { s.pending = .TextObj(.Around); return unchanged(text, anc, cur, true, "") }
+
+    // Visual operators.
+    let linewise = s.mode == .VisualLine
+    if ch == "d" || ch == "x" {
+        let sp = s.selection_span(text, anc, cur)
+        s.mode = .Normal
+        return s.apply_op_span(text, sp.start, .Delete, sp.start, sp.end, linewise)
+    }
+    if ch == "y" {
+        let sp = s.selection_span(text, anc, cur)
+        s.mode = .Normal
+        return s.apply_op_span(text, sp.start, .Yank, sp.start, sp.end, linewise)
+    }
+    if ch == "c" {
+        let sp = s.selection_span(text, anc, cur)
+        s.mode = .Normal
+        return s.apply_op_span(text, sp.start, .Change, sp.start, sp.end, linewise)
+    }
+    if ch == ">" {
+        let sp = s.selection_span(text, anc, cur)
+        s.mode = .Normal
+        return s.apply_op_span(text, sp.start, .Indent, sp.start, sp.end, true)
+    }
+    if ch == "<" {
+        let sp = s.selection_span(text, anc, cur)
+        s.mode = .Normal
+        return s.apply_op_span(text, sp.start, .Dedent, sp.start, sp.end, true)
+    }
+
+    // Motions extend selection.
+    let has_count = s.count > 0u64
+    let count = effective_count(s)
+    let mr = s.resolve_motion(text, cur, ch, count, has_count, .None, true)
+    if mr.ok {
+        s.clear_pending()
+        let nc = clamp_normal(text, mr.caret)
+        if mr.to_eol {
+            s.want_eol = true
+        } else if ch != "j" && ch != "k" {
+            s.sync_want_col(text, nc)
+        }
+        return unchanged(text, anc, nc, true, "")
+    }
+    unchanged(text, anc, cur, false, "")
+}
+
+priv fn State.handle_command(mut s: State, text: str, _anchor: u64, caret: u64, key: Key) -> Outcome {
+    let cur = clamp_normal(text, caret)
+    match key.kind {
+        .Escape => {
+            s.mode = .Normal
+            s.cmd_buf = ""
+            s.clear_pending()
+            unchanged(text, cur, cur, true, "")
+        }
+        .Backspace => {
+            if s.cmd_buf.is_empty() {
+                s.mode = .Normal
+                return unchanged(text, cur, cur, true, "")
+            }
+            let ed = aorta.graphemes.apply_backspace(s.cmd_buf, s.cmd_buf.len())
+            s.cmd_buf = ed.text
+            unchanged(text, cur, cur, true, "")
+        }
+        .Enter => {
+            let raw = s.cmd_buf.clone()
+            s.cmd_buf = ""
+            s.mode = .Normal
+            s.clear_pending()
+            let cmd = parse_ex_command(raw)
+            match cmd {
+                .None => unchanged(text, cur, cur, true, "")
+                .Write => Outcome { text: text.clone(), anchor: cur, caret: cur, changed: false, handled: true, command: .Write, message: "write" }
+                .Quit => Outcome { text: text.clone(), anchor: cur, caret: cur, changed: false, handled: true, command: .Quit, message: "quit" }
+                .WriteQuit => Outcome { text: text.clone(), anchor: cur, caret: cur, changed: false, handled: true, command: .WriteQuit, message: "write & quit" }
+                .ForceQuit => Outcome { text: text.clone(), anchor: cur, caret: cur, changed: false, handled: true, command: .ForceQuit, message: "quit!" }
+                .GotoLine(line) => {
+                    let lb = nth_line_bounds(text, line)
+                    let nc = clamp_normal(text, first_non_blank(text, lb))
+                    s.sync_want_col(text, nc)
+                    Outcome { text: text.clone(), anchor: nc, caret: nc, changed: false, handled: true, command: .GotoLine(line), message: "line ${line}" }
+                }
+                .Unknown => Outcome { text: text.clone(), anchor: cur, caret: cur, changed: false, handled: true, command: .Unknown, message: "unknown command: :${raw}" }
+            }
+        }
+        .Char => {
+            if key.ctrl || key.text.is_empty() {
+                return unchanged(text, cur, cur, false, "")
+            }
+            s.cmd_buf = "${s.cmd_buf}${key.text}"
+            unchanged(text, cur, cur, true, "")
+        }
+        _ => unchanged(text, cur, cur, false, "")
+    }
+}
+
+test "vim: counted paste cap prevents OOM/overflow and empty insert preserves redo and undo history" {
+    // 1. Counted paste exceeding 16 MiB cap is rejected without mutating text or undo/redo.
+    let s1 = State.new()
+    let big = "a".repeat(100_000u64)
+    s1.reg = Register { text: big, linewise: false }
+    let o = s1.feed("base", 0u64, 0u64, "99999p")
+    assert o.text == "base"
+    assert !o.changed
+    assert s1.undo_stack.is_empty()
+
+    // Linewise paste cap also rejects huge multiplication and overflow counts.
+    let s2 = State.new()
+    s2.reg = Register { text: "x".repeat(100_000u64), linewise: true }
+    let o2 = s2.feed("base", 0u64, 0u64, "99999p")
+    assert o2.text == "base"
+    assert !o2.changed
+
+    // 2. Entering Insert mode and pressing Escape without edits preserves redo stack and oldest undo entry.
+    let s3 = State.new()
+    s3.max_undo = 2u64
+    let r = s3.feed("abc", 0u64, 0u64, "x") // text="bc", undo=["abc"]
+    r = s3.feed(r.text, r.anchor, r.caret, "x") // text="c", undo=["abc", "bc"]
+    r = s3.feed(r.text, r.anchor, r.caret, "u") // text="bc", undo=["abc"], redo=["c"]
+    assert s3.undo_stack.len() == 1u64
+    assert s3.redo_stack.len() == 1u64
+
+    // `i` -> no-op Backspace at 0 -> Right -> Escape must not clear redo or evict undo.
+    r = s3.press(r.text, 0u64, 0u64, Key.ch("i"))
+    r = s3.press(r.text, r.anchor, r.caret, Key.backspace())
+    r = s3.press(r.text, r.anchor, r.caret, Key.right())
+    r = s3.press(r.text, r.anchor, r.caret, Key.esc())
+    assert s3.mode == .Normal
+    assert s3.undo_stack.len() == 1u64
+    assert s3.redo_stack.len() == 1u64
+
+    // Oldest undo entry is still intact, and redo still works.
+    let r_redo = s3.press(r.text, r.anchor, r.caret, Key.ctrl_ch("r"))
+    assert r_redo.text == "c"
+
+    // Mutating in Insert mode DOES push the pre-insert snapshot and clears redo.
+    let s4 = State.new()
+    let m = s4.feed("ab", 0u64, 0u64, "x")
+    m = s4.feed(m.text, m.anchor, m.caret, "u")
+    assert s4.redo_stack.len() == 1u64
+    m = s4.press(m.text, m.anchor, m.caret, Key.ch("i"))
+    m = s4.press(m.text, m.anchor, m.caret, Key.ch("Z"))
+    m = s4.press(m.text, m.anchor, m.caret, Key.esc())
+    assert m.text == "Zab"
+    assert s4.redo_stack.is_empty()
+    m = s4.feed(m.text, m.anchor, m.caret, "u")
+    assert m.text == "ab"
+}

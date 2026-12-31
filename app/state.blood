@@ -307,6 +307,17 @@ pub struct SelStatsCache {
     pub scalars: u64 = 0
 }
 
+/// Vim moves inclusive grapheme endpoints. The buffer displays a half-open selection.
+@derive(Copy)
+pub struct VimVisual {
+    pub id: u64
+    pub rev: u64
+    pub anchor: u64
+    pub caret: u64
+    pub shown_anchor: u64
+    pub shown_caret: u64
+}
+
 pub struct App {
     release_profile: ReleaseProfile = ReleaseProfile {}
     pub updater: UpdateState = UpdateState {}
@@ -401,6 +412,8 @@ pub struct App {
     pub unicode_box: aorta.unicodehl.BoxColors = aorta.unicodehl.BoxColors { border: 0xCCA700u32 }
     // --- end theme picker state ---
     pub prefs: aorta.preferences.Preferences = aorta.preferences.Preferences.new()
+    pub vim: VimMode = VimMode {}
+    pub vim_visual: Option<VimVisual> = .None
     // settings page state (app/settings_page.blood): plain owned data, fits `S`.
     pub settings_page: aorta.settingsui.Page = aorta.settingsui.Page {}
     pub settings_open: bool = false
@@ -481,6 +494,7 @@ pub struct App {
     pub selecting: bool = false
     /// The window covers the display: the title bar drops its icon and window buttons.
     pub full_screen: bool = false
+    pub zen: ZenState = ZenState.new()
     /// The window is maximized: the title bar switches the caption button to Restore.
     pub maximized: bool = false
     pub notice: str = ""
@@ -538,10 +552,10 @@ pub struct App {
     pub todos_filter: aorta.todos.Filter = aorta.todos.Filter.all()
     pub sticky_on: bool = false
     /// Sticky scope cache for the active buffer revision.
-    pub sticky_buf: u64 = 0
-    pub sticky_rev: u64 = 0
+    pub sticky_index: aorta.sticky.StickyIndex = aorta.sticky.StickyIndex.new()
+    pub sticky_index_buf: u64 = 0
+    pub sticky_index_rev: u64 = 0
     pub sticky_ready: bool = false
-    pub sticky_scopes: Vec<aorta.sticky.Scope> = []
     /// Sticky scopes visible for the current viewport top row.
     pub sticky_view: Vec<aorta.sticky.Scope> = []
     pub sticky_view_top: u64 = 0
@@ -703,6 +717,12 @@ pub struct App {
     pub test_filter: aorta.testtree.Filter = aorta.testtree.Filter.all()
     pub test_last_rerun_count: u64 = 0
     pub ext_terminal_last: str = ""
+    // --- Wave 18 desktop adapters ---
+    pub editor_pro: EditorProState = EditorProState.new()
+    pub viewers_pro: ViewersProState = ViewersProState.new()
+    pub git_pro: GitProState = GitProState.new()
+    pub dev_panels: DevPanelsState = DevPanelsState.new()
+    pub workspace_pro: WorkspaceProState = WorkspaceProState.new()
 }
 
 /// Dragging the sidebar's right edge: `x` is where the edge should be, in window pixels.

@@ -275,9 +275,6 @@ fn draw_minimap_overlay_with_cols(s: App, b: Buffer, mut v: ui.View<Msg>, width:
     if bar.size > 0.0 {
         fill(mut v, edge, bar.slider, 14.0, bar.size, scroll_color(s))
     }
-    let t_r = if perf_on { std.perf.now_ns() } else { 0u64 }
-    ruler_marks(s, b, mut v, edge, height, total)
-    let d_r = if perf_on { std.perf.now_ns() - t_r } else { 0u64 }
     let t_h = if perf_on { std.perf.now_ns() } else { 0u64 }
     let hbar = if cached_max_cols >= 0i64 {
         horizontal_from_cols(s, b, width, cached_max_cols.to_u64())
@@ -286,31 +283,41 @@ fn draw_minimap_overlay_with_cols(s: App, b: Buffer, mut v: ui.View<Msg>, width:
     }
     let d_h = if perf_on { std.perf.now_ns() - t_h } else { 0u64 }
     if hbar.size > 0.0 { fill(mut v, hbar.slider, height - 12.0, hbar.size, 12.0, scroll_color(s)) }
-    if s.scroll_gesture.rail == .Map || s.scroll_hover == .Map {
-        let layout = aorta.minimap.layout(b.rows(), b.top, height, s.row_h())
-        let state = slider_state(s)
-        let style = aorta.minimap.slider_style(state)
-        let panel = aorta.minimap.slider_rect(aorta.minimap.Overlay { y: layout.slider, h: layout.size }, map, state)
-        if panel.w > 0.0 && panel.h > 0.0 {
-            fill(mut v, x + panel.x, panel.y, panel.w, panel.h, scroll_color(s))
-            // Crisp 1 px outline separates the thumb from dense minimap bars.
-            let edge_col = ui.Color.from_rgb(rgb_u32(style.outline), style.outline.a.to_f32() / 255.0)
-            fill(mut v, x + panel.x, panel.y, panel.w, style.outline_px, edge_col)
-            fill(mut v, x + panel.x, panel.y + panel.h - style.outline_px, panel.w, style.outline_px, edge_col)
-            fill(mut v, x + panel.x, panel.y, style.outline_px, panel.h, edge_col)
-            fill(mut v, x + panel.x + panel.w - style.outline_px, panel.y, style.outline_px, panel.h, edge_col)
-        }
-    }
-    let cursor = b.row_of(b.caret).to_f32() * s.row_h() * height / total
-    fill(mut v, edge, cursor, 14.0, 2.0, col(s.pal.text))
+    // The layers share the editor's origin without taking height from its other children.
+    let layers = v.open_stack("minimap-layers", ui.Box { h: .Fixed(0.0) })
+    v.decorative()
     if map > 0.0 && !s.minimap.image.is_none() && s.minimap.id == b.id {
         let style = v.style(ui.Style { pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 }, clip_children: true })
-        v.row("minimap", ui.Box { h: .Fill, style }) { mut v =>
-            v.image("lines", ui.Size { w: map, h: s.minimap.lines.len().to_f32() * 2.0 }, s.minimap.image)
+        v.row("minimap", ui.Box { h: .Fixed(height), style }) { mut v =>
             v.decorative()
+            v.image("lines", ui.Size { w: map, h: s.minimap.lines.len().to_f32() * 2.0 }, s.minimap.image)
         }
-        v.decorative()
     }
+    // Stack siblings paint in declaration order, with the glyph texture under the slider and marks.
+    let overlay = v.open_row("minimap-marks", ui.Box { h: .Fixed(height) })
+    v.decorative()
+    if map > 0.0 {
+        let layout = aorta.minimap.layout(b.rows(), b.top, height, s.row_h())
+        let state = map_slider_state(s)
+        let style = aorta.minimap.slider_style_for_theme(state, s.pal.dark)
+        let panel = aorta.minimap.slider_rect(aorta.minimap.Overlay { y: layout.slider, h: layout.size }, map, state)
+        if panel.w > 0.0 && panel.h > 0.0 {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(x + panel.x, panel.y, panel.w, panel.h)
+                fill: rgba_color(style.fill)
+                radius: style.radius
+                border_w: style.outline_px
+                border_color: rgba_color(style.outline)
+            })
+        }
+    }
+    let t_r = if perf_on { std.perf.now_ns() } else { 0u64 }
+    ruler_marks(s, b, mut v, edge, height, total)
+    let d_r = if perf_on { std.perf.now_ns() - t_r } else { 0u64 }
+    let cursor = b.row_of(b.caret).to_f32() * s.row_h() * height / total
+    fill(mut v, edge, cursor, 14.0, 2.0, col(s.pal.text))
+    v.end(move overlay)
+    v.end(move layers)
     if perf_on {
         perf_append("${s.perf.out}.map", "map us=${(std.perf.now_ns() - t0) / 1000u64} ruler_us=${d_r / 1000u64} horiz_us=${d_h / 1000u64} q=${selection_query(b).len}\n")
     }
@@ -318,6 +325,67 @@ fn draw_minimap_overlay_with_cols(s: App, b: Buffer, mut v: ui.View<Msg>, width:
 
 priv fn rgb_u32(c: aorta.minimap.Rgba) -> u32 {
     c.r.to_u32() * 65536u32 + c.g.to_u32() * 256u32 + c.b.to_u32()
+}
+
+priv fn rgba_color(c: aorta.minimap.Rgba) -> ui.Color {
+    ui.Color.from_rgb(rgb_u32(c), c.a.to_f32() / 255.0)
+}
+
+pub fn minimap_decoration_color(kind: aorta.minimap.DecorationKind, dark: bool = true) -> ui.Color {
+    rgba_color(aorta.minimap.decoration_color_for_theme(kind, dark))
+}
+
+pub fn minimap_diagnostic_kind(sev: aorta.problems.Severity) -> Option<aorta.minimap.DecorationKind> {
+    match sev {
+        .Error => .Some(.Error)
+        .Warning => .Some(.Warning)
+        .Info | .Hint => .None
+    }
+}
+
+pub fn minimap_git_kind(kind: aorta.git.MarkKind) -> aorta.minimap.DecorationKind {
+    match kind {
+        .Added => .GitAdded
+        .Changed => .GitModified
+        .Removed => .GitDeleted
+    }
+}
+
+pub fn minimap_is_section_header(line: str) -> bool {
+    // Trim ASCII whitespace by index: str.trim() allocates a fresh string per
+    // call, which made every redraw allocate once per visible minimap line.
+    let lo: u64 = 0
+    while lo < line.len() && (line.byte(lo) == 32u8 || line.byte(lo) == 9u8 || line.byte(lo) == 13u8 || line.byte(lo) == 10u8) { lo += 1 }
+    let hi: u64 = line.len()
+    while hi > lo && (line.byte(hi - 1u64) == 32u8 || line.byte(hi - 1u64) == 9u8 || line.byte(hi - 1u64) == 13u8 || line.byte(hi - 1u64) == 10u8) { hi -= 1 }
+    if lo >= hi { return false }
+    let t = line[lo..hi]
+    t.starts_with("// #region")
+        || t.starts_with("//#region")
+        || t.starts_with("/// #region")
+        || t.starts_with("// region ")
+        || t == "// region"
+        || t.starts_with("// MARK:")
+        || t.starts_with("/// MARK:")
+        || t.starts_with("// ---")
+        || t.starts_with("// ===")
+        || t.starts_with("# #region")
+        || t.starts_with("#region")
+        || t.starts_with("-- #region")
+        || t.starts_with("-- region ")
+        || t.starts_with("/* #region")
+        || t.starts_with("/* region ")
+}
+
+pub fn map_slider_state(s: App) -> aorta.minimap.SliderState {
+    if s.scroll_gesture.rail == .Map { .Dragging }
+    else if s.scroll_hover == .Map { .Hover }
+    else { .Resting }
+}
+
+pub fn map_slider_colors(s: App, state: aorta.minimap.SliderState) -> (ui.Color, ui.Color) {
+    let style = aorta.minimap.slider_style_for_theme(state, s.pal.dark)
+    (rgba_color(style.fill), rgba_color(style.outline))
 }
 
 priv fn slider_state(s: App) -> aorta.minimap.SliderState {
@@ -329,8 +397,7 @@ priv fn slider_state(s: App) -> aorta.minimap.SliderState {
 priv fn scroll_color(s: App) -> ui.Color {
     let state = slider_state(s)
     if s.pal.dark {
-        let fill = aorta.minimap.slider_style(state).fill
-        return ui.Color.from_rgb(rgb_u32(fill), fill.a.to_f32() / 255.0)
+        return rgba_color(aorta.minimap.slider_style(state).fill)
     }
     let alpha = match state {
         .Resting => 192.0f32
@@ -497,12 +564,14 @@ priv fn occurrence_ruler_color() -> ui.Color { ui.Color.from_rgb(0xA0A0A0, 204.0
 
 /// Search-view match marks (searchModel FileMatch `_FIND_MATCH`): VS Code Dark 2026
 /// editorOverviewRuler.findMatchForeground (#3a94bc99) and minimap.findMatchHighlight
-/// (same at 80% opacity); Light 2026 uses #0069CC99.
+/// (same at 80% opacity), with the light-theme minimap accent on light backgrounds.
 pub fn search_ruler_color(dark: bool) -> ui.Color {
-    ui.Color.from_rgb(if dark { 0x3A94BC } else { 0x0069CC }, 153.0 / 255.0)
+    if dark { return ui.Color.from_rgb(0x3A94BC, 153.0 / 255.0) }
+    minimap_decoration_color(.SearchHit, false)
 }
 pub fn search_map_color(dark: bool) -> ui.Color {
-    ui.Color.from_rgb(if dark { 0x3A94BC } else { 0x0069CC }, 153.0 / 255.0 * 0.8)
+    let color = search_ruler_color(dark)
+    color.with_alpha(color.a * 0.8)
 }
 
 /// Columns `[c0, c1)` of one match span clipped to the row byte range `[a, z)`.
@@ -662,6 +731,191 @@ pub fn draw_occurrences(s: App, b: Buffer, mut v: ui.View<Msg>, query: str, a: u
     draw_occurrences_in_line(s, mut v, query, line, a, lo, hi, x, y, cell, right, color)
 }
 
+priv fn draw_minimap_section_headers(s: App, b: Buffer, mut v: ui.View<Msg>, edge: f32, first: u64, stop: u64, map: f32) {
+    if !s.minimap_on || map <= 8.0 || s.minimap.id != b.id { return }
+    let visible = if stop > first { stop - first } else { 0u64 }
+    if visible == 0u64 { return }
+    if visible > s.minimap.lines.len() { visible = s.minimap.lines.len() }
+    let sc = aorta.minimap.section_header_color()
+    let rule_col = if s.pal.dark { rgba_color(sc) } else { ui.Color.from_rgb(0x000000u32, sc.a.to_f32() / 255.0) }
+    let h = visible.to_f32() * 2.0
+    for r in 0..visible {
+        if minimap_is_section_header(s.minimap.lines[r]) {
+            let rule = aorta.minimap.section_header_rect(r, visible, visible, map, h)
+            if rule.w > 0.0 && rule.h > 0.0 {
+                fill(mut v, edge - map + rule.x, rule.y, rule.w, rule.h, rule_col)
+            }
+        }
+    }
+}
+
+/// One bit per marker lane and kind. Ordinary viewports fit inline.
+priv struct MinimapPixels {
+    rows: [u8; 4096] = [0u8; 4096]
+    extra: Vec<u8> = []
+}
+
+priv fn MinimapPixels.claim(mut pixels: MinimapPixels, row: u64, mask: u8) -> bool {
+    if row < 4096u64 {
+        let before = pixels.rows[row]
+        pixels.rows[row] = before | mask
+        return (before & mask) == 0u8
+    }
+    let i = row - 4096u64
+    while pixels.extra.len() <= i { pixels.extra.push(0u8) }
+    let before = pixels.extra[i]
+    pixels.extra[i] = before | mask
+    (before & mask) == 0u8
+}
+
+priv fn MinimapPixels.at(pixels: MinimapPixels, row: u64) -> u8 {
+    if row < 4096u64 { return pixels.rows[row] }
+    let i = row - 4096u64
+    if i < pixels.extra.len() { pixels.extra[i] } else { 0u8 }
+}
+
+priv fn draw_minimap_git_marks(s: App, b: Buffer, mut v: ui.View<Msg>, edge: f32, height: f32, scale: f32, first: u64, stop: u64, map: f32) {
+    let .Some(mi) = s.scm_find_marks(b.id) else { return }
+    let marks = s.scm.marks[mi].marks
+    if marks.is_empty() { return }
+    let visible = if stop > first { stop - first } else { 0u64 }
+    let map_h = visible.to_f32() * 2.0
+    let max_row = if b.rows() > 0u64 { b.rows() - 1u64 } else { 0u64 }
+    let pixels = MinimapPixels {}
+    let h = if scale < 2.0 { 2.0 } else { scale }
+    let bottom = if height > h { height - h } else { 0.0 }
+    for m in marks {
+        let row = if m.row > max_row { max_row } else { m.row }
+        let kind = minimap_git_kind(m.kind)
+        let color = minimap_decoration_color(kind, s.pal.dark)
+        let y = std.f32.min(row.to_f32() * scale, bottom).to_u64()
+        let mask = match m.kind {
+            .Added => 1u8
+            .Changed => 2u8
+            .Removed => 4u8
+        }
+        if pixels.claim(y, mask) {
+            fill(mut v, edge + 1.0, y.to_f32(), 3.0, h, color)
+        }
+        if map > 8.0 && visible > 0u64 && row >= first && row < stop {
+            let rect = aorta.minimap.decoration_rect(kind, row - first, visible, map, map_h)
+            if rect.w > 0.0 && rect.h > 0.0 && pixels.claim(rect.y.to_u64(), mask << 3u8) {
+                fill(mut v, edge - map + rect.x, rect.y, rect.w, rect.h, color)
+            }
+        }
+    }
+}
+
+priv fn minimap_fold_path_char(c: std.text.Char) -> std.text.Char {
+    if c == std.text.Char(47u32) { std.text.Char(92u32) } else { std.text.lower_char(c) }
+}
+
+/// The same case and separator folding as files.same_path, over borrowed path slices.
+priv fn minimap_same_path(a: view str, b: view str) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n && j < n {
+        let ca = a.byte(i)
+        let cb = b.byte(j)
+        if ca < 128u8 && cb < 128u8 {
+            let fa = if ca == 47u8 { 92u8 } else { std.text.ascii_lower(ca) }
+            let fb = if cb == 47u8 { 92u8 } else { std.text.ascii_lower(cb) }
+            if fa != fb { return false }
+            i += 1u64
+            j += 1u64
+        } else {
+            let da = std.text.decode_char_bounded(a, i, n)
+            let db = std.text.decode_char_bounded(b, j, n)
+            if minimap_fold_path_char(da.c) != minimap_fold_path_char(db.c) { return false }
+            i += da.len
+            j += db.len
+        }
+    }
+    i == n && j == n
+}
+
+priv fn minimap_relative_start(root: view str, path: view str) -> u64 {
+    let n = root.len()
+    if n == 0u64 || path.len() <= n || !minimap_same_path(path[0..n], root) { return 0u64 }
+    let last = root.byte(n - 1u64)
+    if last == 47u8 || last == 92u8 { return n }
+    if path.byte(n) == 47u8 || path.byte(n) == 92u8 { return n + 1u64 }
+    0u64
+}
+
+priv fn minimap_matches_diagnostic_path(file: view str, path: view str, relative: view str) -> bool {
+    if minimap_same_path(file, path) { return true }
+    if file.is_empty() || relative.is_empty() { return false }
+    let win = std.os.target() is .Windows
+    let rooted = file.starts_with("/") || (win && (file.starts_with("\\") || (file.len() >= 3u64 && file.byte(1u64) == 58u8)))
+    !rooted && minimap_same_path(file, relative)
+}
+
+priv fn minimap_note_diagnostic(mut pixels: MinimapPixels, row: u64, severity: aorta.problems.Severity, max_row: u64, scale: f32, height: f32, mark_h: f32, first: u64, stop: u64) {
+    let .Some(kind) = minimap_diagnostic_kind(severity) else { return }
+    let mask = if kind == .Error { 2u8 } else { 1u8 }
+    let row = if row > max_row { max_row } else { row }
+    let y = std.f32.max(row.to_f32() * scale - (mark_h - scale) * 0.5, 0.0)
+    let y = std.f32.min(y, std.f32.max(height - mark_h, 0.0)).to_u64()
+    let _ = pixels.claim(y, mask)
+    if row >= first && row < stop {
+        let _ = pixels.claim((row - first) * 2u64, mask << 2u8)
+    }
+}
+
+priv fn draw_minimap_diagnostic_marks(s: App, b: Buffer, mut v: ui.View<Msg>, edge: f32, height: f32, scale: f32, first: u64, stop: u64, map: f32) {
+    if s.problems.is_empty() { return }
+    let .Some(bp) = b.path else { return }
+    let rel_start = minimap_relative_start(s.root, bp)
+    let relative: view str = if rel_start == 0u64 { "" } else { bp[rel_start..bp.len()] }
+    let visible = if stop > first { stop - first } else { 0u64 }
+    let map_h = visible.to_f32() * 2.0
+    let max_row = if b.rows() > 0u64 { b.rows() - 1u64 } else { 0u64 }
+    let h = std.f32.max(scale, 6.0)
+    let pixels = MinimapPixels {}
+    // Read the same task and language server diagnostics that refresh_markers publishes.
+    for d in s.dock.task_markers {
+        if minimap_matches_diagnostic_path(d.file, bp, relative) {
+            minimap_note_diagnostic(mut pixels, d.range.start_line, d.severity, max_row, scale, height, h, first, stop)
+        }
+    }
+    if s.lsp.started {
+        for file in s.lsp.client.all_problems() {
+            if !minimap_matches_diagnostic_path(file.path, bp, relative) { continue }
+            for d in file.list {
+                let severity: aorta.problems.Severity = match d.severity {
+                    2u64 => .Warning
+                    3u64 => .Info
+                    4u64 => .Hint
+                    _ => .Error
+                }
+                minimap_note_diagnostic(mut pixels, d.span.start.line, severity, max_row, scale, height, h, first, stop)
+            }
+        }
+    }
+    // Paint warnings first so overlapping errors remain visible.
+    for mask in [1u8, 2u8] {
+        let kind: aorta.minimap.DecorationKind = if mask == 2u8 { .Error } else { .Warning }
+        let color = minimap_decoration_color(kind, s.pal.dark)
+        for y in 0..(std.f32.max(height - h, 0.0).to_u64() + 1u64) {
+            if (pixels.at(y) & mask) != 0u8 {
+                fill(mut v, edge + 5.0, y.to_f32(), 5.0, h, color)
+            }
+        }
+        if map > 8.0 {
+            for row in 0..visible {
+                if (pixels.at(row * 2u64) & (mask << 2u8)) == 0u8 { continue }
+                let rect = aorta.minimap.decoration_rect(kind, row, visible, map, map_h)
+                if rect.w > 0.0 && rect.h > 0.0 {
+                    fill(mut v, edge - map + rect.x, rect.y, rect.w, rect.h, color)
+                }
+            }
+        }
+    }
+}
+
 priv fn ruler_marks(s: App, b: Buffer, mut v: ui.View<Msg>, edge: f32, height: f32, total: f32) {
     let scale = s.row_h() * height / total
     let first = (b.top / s.row_h()).to_u64()
@@ -670,13 +924,17 @@ priv fn ruler_marks(s: App, b: Buffer, mut v: ui.View<Msg>, edge: f32, height: f
     else { count = s.visible_rows() + 2 }
     let stop = first + count
     if stop > b.rows() { stop = b.rows() }
+    let map = s.map_width(b.rows())
+    draw_minimap_section_headers(s, b, mut v, edge, first, stop, map)
+    draw_minimap_git_marks(s, b, mut v, edge, height, scale, first, stop, map)
+    draw_minimap_diagnostic_marks(s, b, mut v, edge, height, scale, first, stop, map)
     // Search view match marks: overview ruler and minimap for every match in the open editor.
     let spans = s.search_spans_for(b)
     if !spans.is_empty() {
-        let map = s.map_width(b.rows())
         let rc = search_ruler_color(s.pal.dark)
         let mc = search_map_color(s.pal.dark)
-        let last_search = -10.0f32
+        let pixels = MinimapPixels {}
+        let visible = if stop > first { stop - first } else { 0u64 }
         let len = b.len()
         for span in spans {
             if span.lo >= len { continue }
@@ -686,14 +944,15 @@ priv fn ruler_marks(s: App, b: Buffer, mut v: ui.View<Msg>, edge: f32, height: f
             let h = scale
             if h < 6.0 { y -= (6.0 - h) / 2.0; h = 6.0 }
             if y < 0.0 { y = 0.0 }
-            if y - last_search >= 1.0 {
-                fill(mut v, edge + 5.0, y, 5.0, h, rc)
-                last_search = y
+            let pixel = y.to_u64()
+            if pixels.claim(pixel, 1u8) {
+                fill(mut v, edge + 5.0, pixel.to_f32(), 5.0, h, rc)
             }
             if map > 8.0 {
-                let visible = if stop > first { stop - first } else { 0u64 }
                 let mark = aorta.minimap.decoration_rect(.SearchHit, row - first, visible, map, visible.to_f32() * 2.0)
-                if mark.w > 0.0 && mark.h > 0.0 { fill(mut v, edge - map + mark.x, mark.y, mark.w, mark.h, mc) }
+                if mark.w > 0.0 && mark.h > 0.0 && pixels.claim(mark.y.to_u64(), 2u8) {
+                    fill(mut v, edge - map + mark.x, mark.y, mark.w, mark.h, mc)
+                }
             }
         }
     }
@@ -747,7 +1006,7 @@ test "search view highlights map match ranges to columns and VS Code Dark 2026 r
     // minimap.findMatchHighlight = same at 80% opacity (Light 2026 #0069CC99).
     assert search_ruler_color(true) == ui.Color.from_rgb(0x3A94BC, 153.0 / 255.0)
     assert search_map_color(true) == ui.Color.from_rgb(0x3A94BC, 153.0 / 255.0 * 0.8)
-    assert search_ruler_color(false) == ui.Color.from_rgb(0x0069CC, 153.0 / 255.0)
+    assert search_ruler_color(false) == minimap_decoration_color(.SearchHit, false)
     // Each "Hessian" span maps to its editor cells; a span from another line or a stale range is clipped/ignored.
     let b = Buffer.new(1, .Some("C:/w/hessian.go"), "hessian.go", "x Hessian y Hessian\nnext\n")
     let row0 = b.row_span(0)
@@ -854,4 +1113,180 @@ test "occ_step_col never splits combining marks or emoji ZWJ during occurrence h
     draw_occurrences_in_line(s, mut v, "नमस्ते", row0, a, 0, 0, 0.0, 0.0, 7.2, 80u64, occurrence_color(true))
     let _ = horizontal(s, b, 800.0, 600.0)
     ui.View.finish_build(v)
+}
+
+test "minimap slider states distinguish resting, hover and dragging on the map rail" {
+    let s = App { w: 800.0, h: 600.0 }
+    assert map_slider_state(s) == .Resting
+    let (rf, re) = map_slider_colors(s, .Resting)
+    // Hovering a different rail leaves the minimap slider resting.
+    s.scroll_hover = .Horizontal
+    assert map_slider_state(s) == .Resting
+    s.scroll_hover = .Map
+    assert map_slider_state(s) == .Hover
+    let (hf, he) = map_slider_colors(s, .Hover)
+    s.scroll_gesture = ScrollGesture { rail: .Horizontal, start: 0.0, offset: 0.0, ratio: 1.0 }
+    assert map_slider_state(s) == .Hover
+    s.scroll_gesture = ScrollGesture { rail: .Map, start: 0.0, offset: 0.0, ratio: 1.0 }
+    assert map_slider_state(s) == .Dragging
+    let (df, de) = map_slider_colors(s, .Dragging)
+    assert rf.a < hf.a && hf.a < df.a
+    assert re.a < he.a && he.a < de.a
+    let st_r = aorta.minimap.slider_style(.Resting)
+    let st_h = aorta.minimap.slider_style(.Hover)
+    let st_d = aorta.minimap.slider_style(.Dragging)
+    assert rf == ui.Color.from_rgb(rgb_u32(st_r.fill), st_r.fill.a.to_f32() / 255.0)
+    assert hf == ui.Color.from_rgb(rgb_u32(st_h.fill), st_h.fill.a.to_f32() / 255.0)
+    assert df == ui.Color.from_rgb(rgb_u32(st_d.fill), st_d.fill.a.to_f32() / 255.0)
+    // Light theme keeps distinct increasing contrast with a dark outline.
+    s.pal = aorta.themes.light_2026()
+    let (lrf, lre) = map_slider_colors(s, .Resting)
+    let (lhf, lhe) = map_slider_colors(s, .Hover)
+    let (ldf, lde) = map_slider_colors(s, .Dragging)
+    assert lrf.a >= 0.18 && lrf.a <= 0.24
+    assert lrf.a < lhf.a && lhf.a < ldf.a
+    assert lre.a < lhe.a && lhe.a < lde.a
+}
+
+test "minimap decoration mapping covers diagnostics, git marks and section headers" {
+    assert minimap_diagnostic_kind(.Error) == .Some(.Error)
+    assert minimap_diagnostic_kind(.Warning) == .Some(.Warning)
+    assert minimap_diagnostic_kind(.Info) == .None
+    assert minimap_diagnostic_kind(.Hint) == .None
+    assert minimap_git_kind(.Added) == .GitAdded
+    assert minimap_git_kind(.Changed) == .GitModified
+    assert minimap_git_kind(.Removed) == .GitDeleted
+    assert minimap_decoration_color(.Error) == ui.Color.from_rgb(0xF48771u32, 1.0)
+    assert minimap_decoration_color(.Warning) == ui.Color.from_rgb(0xE5BA7Du32, 1.0)
+    assert minimap_decoration_color(.GitAdded) == ui.Color.from_rgb(0x73C991u32, 1.0)
+    assert minimap_decoration_color(.GitModified) == ui.Color.from_rgb(0x6AB890u32, 1.0)
+    assert minimap_decoration_color(.GitDeleted) == ui.Color.from_rgb(0xF48771u32, 1.0)
+    assert minimap_is_section_header("    // #region Helpers")
+    assert minimap_is_section_header("// ---- Gutter marks ----")
+    assert minimap_is_section_header("// MARK: Rendering")
+    assert minimap_is_section_header("#region setup")
+    assert minimap_is_section_header("// === Section ===")
+    assert !minimap_is_section_header("let x = 1")
+    assert !minimap_is_section_header("// regular comment")
+    assert !minimap_is_section_header("")
+}
+
+test "minimap overlay renders resting slider, diagnostics, git marks and section headers" {
+    let s = App { w: 1000.0, h: 600.0 }
+    let text = ""
+    for i in 0..40u64 {
+        if i == 5u64 { text.push("// #region Alpha\n") }
+        else { text.push("let value_${i} = ${i}\n") }
+    }
+    let b = Buffer.new(1u64, .Some("C:/w/demo.blood"), "demo.blood", move text)
+    s.bufs.push(b)
+    s.active = 0u64
+    s.root = "C:/w"
+    s.dock.task_markers.push(aorta.problems.Diagnostic {
+        file: "C:/w/demo.blood"
+        severity: .Error
+        message: "boom"
+        range: aorta.problems.Range.at(10u64, 0u64)
+        code: ""
+        source: "blood"
+    })
+    s.dock.task_markers.push(aorta.problems.Diagnostic {
+        file: "C:/w/demo.blood"
+        severity: .Warning
+        message: "warn"
+        range: aorta.problems.Range.at(12u64, 0u64)
+        code: ""
+        source: "blood"
+    })
+    s.dock.task_markers.push(aorta.problems.Diagnostic {
+        file: "C:/w/other.blood"
+        severity: .Error
+        message: "ignored"
+        range: aorta.problems.Range.at(14u64, 0u64)
+        code: ""
+        source: "blood"
+    })
+    s.refresh_markers()
+    s.scm.marks.push(BufMarks {
+        buf: 1u64
+        marks: [
+            aorta.git.LineMark { row: 2u64, kind: .Added, below: false }
+            aorta.git.LineMark { row: 4u64, kind: .Changed, below: false }
+            aorta.git.LineMark { row: 6u64, kind: .Removed, below: true }
+        ]
+    })
+    s.minimap.sync(s.bufs[0], s.syntax_cache, s.pal, 0u64, 100u64, 40u64)
+    let v = ui.View.new<Msg>(256, 1000.0, 600.0)
+    provide { std.sys.SystemFs } {
+        draw_minimap_overlay(s, s.bufs[0], mut v, 1000.0, 600.0)
+    }
+    ui.View.finish_build(v)
+    // Verify row comparison kept zero-alloc synced state intact.
+    assert s.minimap.lines[5u64] == "// #region Alpha"
+    assert s.minimap.first == 0u64 && s.minimap.rev == s.bufs[0].rev()
+}
+
+test "minimap paints deduplicated markers above the image without diagnostic allocations" {
+    let s = App { w: 1000.0, h: 600.0 }
+    s.pal = aorta.themes.light_2026()
+    s.root = "C:/workspace/minimap-fixtures"
+    let path = "C:/workspace/minimap-fixtures/notes/\u{00C4}-diagnostics-demo.blood"
+    let relative = "notes/\u{00E4}-diagnostics-demo.blood"
+    s.bufs.push(Buffer.new(1u64, .Some(path.clone()), "demo.blood", "let row = 1\n".repeat(40u64)))
+    s.dock.task_markers = [
+        aorta.problems.Diagnostic { file: relative.clone(), severity: .Error, message: "e2", range: aorta.problems.Range.at(20u64, 0u64), code: "", source: "blood" }
+        aorta.problems.Diagnostic { file: "C:\\workspace\\minimap-fixtures\\notes\\\u{00C4}-diagnostics-demo.blood", severity: .Warning, message: "w1", range: aorta.problems.Range.at(5u64, 0u64), code: "", source: "blood" }
+        aorta.problems.Diagnostic { file: path, severity: .Error, message: "e1", range: aorta.problems.Range.at(5u64, 0u64), code: "", source: "blood" }
+        aorta.problems.Diagnostic { file: relative, severity: .Error, message: "duplicate", range: aorta.problems.Range.at(20u64, 0u64), code: "", source: "blood" }
+        aorta.problems.Diagnostic { file: "other.blood", severity: .Error, message: "other file", range: aorta.problems.Range.at(11u64, 0u64), code: "", source: "blood" }
+    ]
+    s.refresh_markers()
+    s.scm.marks.push(BufMarks {
+        buf: 1u64
+        marks: [
+            aorta.git.LineMark { row: 25u64, kind: .Added, below: false }
+            aorta.git.LineMark { row: 3u64, kind: .Added, below: false }
+            aorta.git.LineMark { row: 3u64, kind: .Added, below: false }
+        ]
+    })
+    s.minimap.sync(s.bufs[0], s.syntax_cache, s.pal, 0u64, 100u64, 40u64)
+    s.minimap.image = ui.ImageId { raw: 1u32 }
+    let v = ui.View.new<Msg>(256, 1000.0, 600.0)
+    provide { std.sys.SystemFs } {
+        draw_minimap_overlay_with_cols(s, s.bufs[0], mut v, 1000.0, 600.0, 12i64)
+    }
+    ui.View.finish_build(v)
+    assert v.decl.images.len() == 1u64
+    let image_node = v.decl.images[0].node
+    let (slider, _) = map_slider_colors(s, .Resting)
+    let errors = 0u64
+    let warnings = 0u64
+    let adds = 0u64
+    let sliders = 0u64
+    for paint in v.decl.paints {
+        let color = paint.mark.fill
+        if color == slider {
+            assert paint.node > image_node
+            sliders += 1u64
+        } else if color == minimap_decoration_color(.Warning, false) {
+            assert paint.node > image_node && errors == 0u64
+            warnings += 1u64
+        } else if color == minimap_decoration_color(.Error, false) {
+            assert paint.node > image_node
+            errors += 1u64
+        } else if color == minimap_decoration_color(.GitAdded, false) {
+            assert paint.node > image_node
+            adds += 1u64
+        }
+    }
+    // Each distinct marker paints once in the ruler and once on the minimap.
+    assert sliders == 1u64 && warnings == 2u64 && errors == 4u64 && adds == 4u64
+
+    let v = ui.View.new<Msg>(256, 1000.0, 600.0)
+    let group = v.open_row("diagnostics", ui.Box.fill())
+    v.decl.paints.reserve(16u64)
+    let allocs = std.perf.heap_allocs()
+    draw_minimap_diagnostic_marks(s, s.bufs[0], mut v, 986.0, 600.0, 3.0, 0u64, 40u64, s.map_width(41u64))
+    assert std.perf.heap_allocs() == allocs
+    v.end(move group)
 }

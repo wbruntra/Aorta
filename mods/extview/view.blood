@@ -596,7 +596,7 @@ pub fn sidebar<M>(mut v: ui.View<M>, st: State, look: Look, width: f32, height: 
         })
         v.text_box("ext-count", "${shown.len()}", .Hug, .Fixed(18.0), badge_st)
     }
-    let footer_h: f32 = if st.message.is_empty() { 32.0 } else { 48.0 }
+    let footer_h: f32 = if st.message.is_empty() { 60.0 } else { 76.0 }
     let list_h = height - HEADER_H - 32.0 - (SECTION_H + 6.0) - footer_h
     let list_hh = if list_h > 0.0 { list_h } else { 0.0 }
     let list_st = v.style(ui.Style { bg: .Some(look.side), clip_children: true })
@@ -720,15 +720,16 @@ pub fn sidebar<M>(mut v: ui.View<M>, st: State, look: Look, width: f32, height: 
     }
     v.end(move list)
     v.spacer("ext-spacer", .Fill, .Fill)
-    // Footer: Install from VSIX and status message.
+    // Footer: Import VS Code, Install from VSIX and status message.
     let foot_st = v.style(ui.Style {
-        bg: .Some(look.side), pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 4.0 }
+        bg: .Some(look.side), pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }
     })
-    v.col("ext-foot", ui.Box { w: .Fill, h: .Fixed(footer_h), style: foot_st }) { mut v =>
+    v.col("ext-foot", ui.Box { w: .Fill, h: .Fixed(footer_h), gap: 4.0, style: foot_st }) { mut v =>
         let install_st = v.style(ui.Style {
             color: .Some(look.text), bg: .Some(look.raised), hover_bg: .Some(look.hover), border: .Some(look.edge), border_w: 1.0
             radius: 3.0, font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center), pad: ui.Insets.xy(8.0, 0.0)
         })
+        v.button_box("ext-import-vscode", "Import VS Code", .Fill, .Fixed(24.0), install_st, send(.ImportVsCode))
         v.button_box("ext-install", "Install from VSIX...", .Fill, .Fixed(24.0), install_st, send(.InstallVsix))
     }
     if !st.message.is_empty() {

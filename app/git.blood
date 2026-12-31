@@ -4,6 +4,7 @@
 namespace aorta.app
 
 pub fn git_look(pal: aorta.themes.Palette) -> aorta.git.Look {
+    let c = chrome_colors(pal)
     aorta.git.Look {
         side: col(pal.side)
         raised: col(pal.raised)
@@ -16,6 +17,18 @@ pub fn git_look(pal: aorta.themes.Palette) -> aorta.git.Look {
         error: col(pal.error)
         added: col(pal.tone(aorta.themes.tone_id(.Addition)))
         removed: col(pal.tone(aorta.themes.tone_id(.Deletion)))
+        badge_bg: c.badge_bg
+        badge_fg: c.badge_fg
+        placeholder: c.input_placeholder
+        btn_bg: c.button_bg
+        btn_fg: c.button_fg
+        btn_hover: c.button_hover_bg
+        deco_added: c.git_added
+        deco_modified: c.git_modified
+        deco_deleted: c.git_deleted
+        deco_renamed: c.git_untracked
+        deco_untracked: c.git_untracked
+        deco_conflict: c.git_conflict
     }
 }
 
@@ -553,4 +566,28 @@ test "app drives git worker through status, stage, discard and commit" {
             assert clean.count() == 0 && s.git.message == ""
         }
     }
+}
+
+test "git_look carries theme-aware chrome colors for dark and light palettes" {
+    let dark_pal = aorta.themes.dark_2026()
+    let dark_c = chrome_colors(dark_pal)
+    let dark_look = git_look(dark_pal)
+    assert dark_look.deco_added == dark_c.git_added
+    assert dark_look.deco_modified == dark_c.git_modified
+    assert dark_look.deco_deleted == dark_c.git_deleted
+    assert dark_look.deco_untracked == dark_c.git_untracked
+    assert dark_look.deco_conflict == dark_c.git_conflict
+    assert dark_look.badge_bg == dark_c.badge_bg && dark_look.badge_fg == dark_c.badge_fg
+    assert dark_look.btn_bg == dark_c.button_bg && dark_look.btn_fg == dark_c.button_fg
+
+    let light_pal = aorta.themes.light_modern()
+    let light_c = chrome_colors(light_pal)
+    let light_look = git_look(light_pal)
+    assert light_look.deco_modified == light_c.git_modified
+    assert light_look.deco_added == light_c.git_added
+    assert light_look.deco_deleted == light_c.git_deleted
+    assert light_look.deco_conflict == light_c.git_conflict
+    assert light_look.placeholder == light_c.input_placeholder
+    assert light_look.btn_hover == light_c.button_hover_bg
+    assert light_look.deco_modified != dark_look.deco_modified
 }

@@ -7,19 +7,73 @@ namespace aorta.app
 
 // ---- blame helpers ----
 
-/// Small content fingerprint used as the buffer revision for blame cache keys.
-priv fn text_rev(text: str) -> u64 {
-    let h: u64 = text.len()
-    for i in 0..text.len() {
-        h ^= text.byte(i).to_u64() << ((i % 8) * 8)
-    }
-    h
-}
-
 /// Cache lookup used by the editor and by the native tests.
 pub fn App.blame_lookup(s: App, path: str, rev: u64, head: str, stamp: Option<aorta.blame.Stamp>, row: u64) -> Option<aorta.blame.Annotation> {
     let key = aorta.blame.Key { rev, head: head.clone(), stamp }
     aorta.blame.Cache.annotation(s.blame, path, key, row)
+}
+
+/// The current buffer's blame key, shared by the status line and hover lookup.
+priv struct BlameBuffer {
+    root: str
+    path: str
+    relative: str
+    key: aorta.blame.Key
+}
+
+priv fn blame_buffer(s: App) -> Option<BlameBuffer> needs { std.sys.Fs } {
+    if !s.workspace_trusted() || !s.blame_on || s.blame_folder != s.root || !s.has_file() { return .None }
+    let b = s.bufs[s.active]
+    let .Some(path) = b.path else { return .None }
+    let .Some(root) = s.blame_root else { return .None }
+    let .Some(relative) = aorta.roots.path_relative(root, path.clone()) else { return .None }
+    let key = aorta.blame.Key { rev: b.rev(), head: s.blame_head.clone(), stamp: aorta.blame.stamp(path) }
+    .Some(BlameBuffer { root: root.clone(), path: path.clone(), relative, key })
+}
+
+/// The cache-backed card and the repository that owns its commit.
+pub struct BlameHover {
+    pub root: str
+    pub card: aorta.blame.HoverCard
+}
+
+pub struct BlameCommitMessage {
+    pub commit: str
+    pub text: str
+}
+
+/// Present the hovered row. A loaded message is only used if it belongs to that row's commit.
+pub fn App.blame_hover(s: App, row: u64, now: i64, message: Option<BlameCommitMessage>) -> Option<BlameHover> needs { std.sys.Fs } {
+    let .Some(b) = blame_buffer(s) else { return .None }
+    let .Some(annotation) = aorta.blame.Cache.annotation(s.blame, b.path, b.key, row) else { return .None }
+    let card = match message {
+        .Some(m) if m.commit == annotation.commit => aorta.blame.hover_card_message(annotation, now, m.text)
+        _ => aorta.blame.hover_card(annotation, now)
+    }
+    .Some(BlameHover { root: b.root, card })
+}
+
+pub struct BlameCommitTarget {
+    pub root: str
+    pub commit: str
+}
+
+/// Queue clipboard writes and return the repository and commit for an Open Commit action.
+pub fn App.blame_hover_action(mut s: App, hover: BlameHover, command: str) -> Option<BlameCommitTarget> {
+    if !s.workspace_trusted() || !s.blame_on || s.blame_folder != s.root { return .None }
+    let .Some(root) = s.blame_root else { return .None }
+    if root != hover.root { return .None }
+    for action in hover.card.actions {
+        if action.command != command { continue }
+        if command == aorta.blame.HoverAction.open_commit_command() {
+            return .Some(BlameCommitTarget { root: root.clone(), commit: action.payload.clone() })
+        }
+        if command == aorta.blame.HoverAction.copy_hash_command() || command == aorta.blame.HoverAction.copy_summary_command() {
+            s.chores.push(.Copy { text: action.payload.clone() })
+        }
+        break
+    }
+    .None
 }
 
 /// Track the open folder for the blame worker. When blame is on and the folder changed, drop old
@@ -27,7 +81,7 @@ pub fn App.blame_lookup(s: App, path: str, rev: u64, head: str, stamp: Option<ao
 pub fn App.blame_sync_folder(mut s: App) {
     // --- workspace trust: git blame runs git in the folder; no jobs while untrusted ---
     if !s.workspace_trusted() {
-        if s.blame_folder != s.root || !s.blame_outbox.is_empty() {
+        if s.blame_folder != s.root || s.blame_root is .Some(_) || s.blame_pending > 0 || !s.blame_outbox.is_empty() {
             s.blame_folder = s.root.clone()
             s.blame_gen += 1
             s.blame_root = .None
@@ -49,10 +103,12 @@ pub fn App.blame_sync_folder(mut s: App) {
     s.blame_req_rel = ""
     s.blame_req_rev = 0
     s.blame_req_stamp = .None
+    s.blame_pending = 0
     aorta.blame.Cache.clear(mut s.blame)
     s.blame_outbox.clear()
     if !s.root.is_empty() {
         s.blame_outbox.push(aorta.blame.Job { gen: s.blame_gen, ask: .Open { folder: s.root.clone() } })
+        s.blame_pending = 1
     }
 }
 
@@ -70,8 +126,8 @@ pub fn App.toggle_blame(mut s: App) {
 /// Handle one worker reply. Stale generations are dropped; a load is only cached while the file
 /// stamp still matches the stamp captured when the request was sent.
 pub fn App.blame_receive(mut s: App, move r: aorta.blame.Reply) needs { std.sys.Fs } {
-    if s.blame_pending > 0 { s.blame_pending -= 1 }
     if r.gen != s.blame_gen { return }
+    if s.blame_pending > 0 { s.blame_pending -= 1 }
     let did = r.did
     if r.problem is .Some(p) {
         let msg = aorta.blame.Problem.text(p)
@@ -100,32 +156,31 @@ pub fn App.blame_receive(mut s: App, move r: aorta.blame.Reply) needs { std.sys.
 
 /// Per-frame work for blame: show the cached annotation for the caret row, invalidate stale
 /// entries and ask the worker for a load when the active buffer has no fresh entry.
-pub fn App.blame_tick(mut s: App) needs { std.sys.Fs } {
-    if !s.workspace_trusted() || !s.blame_on || !s.has_file() { return }
+pub fn App.blame_tick(mut s: App) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.blame_on { return }
+    s.blame_tick_at(std.time.wall_ns() / 1_000_000_000i64)
+}
+
+priv fn App.blame_tick_at(mut s: App, now: i64) needs { std.sys.Fs } {
+    let .Some(b) = blame_buffer(s) else { return }
     let i = s.active
-    let .Some(path) = s.bufs[i].path.clone() else { return }
-    let .Some(root) = s.blame_root else { return }
-    let .Some(rel) = aorta.roots.path_relative(root, path.clone()) else { return }
-    let rev = text_rev(s.bufs[i].full_text())
-    let stamp = aorta.blame.stamp(path)
-    let key = aorta.blame.Key { rev, head: s.blame_head.clone(), stamp }
     let row = s.bufs[i].row_of(s.bufs[i].caret)
-    let hit = aorta.blame.Cache.annotation(s.blame, path, key.clone(), row)
-    let _ = aorta.blame.Cache.invalidate(mut s.blame, path, key.clone())
+    let hit = aorta.blame.Cache.annotation(s.blame, b.path, b.key, row)
     if hit is .Some(a) {
-        let msg = aorta.blame.Annotation.text(a)
-        s.say(msg, false)
+        let msg = aorta.blame.Annotation.inline_text_limited(a, now, aorta.blame.SUMMARY_MAX_CHARS)
+        if s.notice != msg || s.bad { s.say(msg, false) }
         return
     }
-    if !aorta.blame.Cache.is_fresh(s.blame, path, key) {
-        let same = s.blame_req_active && s.blame_req_path == path && s.blame_req_rev == rev && s.blame_req_stamp == stamp
+    if !aorta.blame.Cache.is_fresh(s.blame, b.path, b.key) {
+        let _ = aorta.blame.Cache.invalidate(mut s.blame, b.path, b.key)
+        let same = s.blame_req_active && s.blame_req_path == b.path && s.blame_req_rev == b.key.rev && s.blame_req_stamp == b.key.stamp
         if !same {
-            s.blame_outbox.push(aorta.blame.Job { gen: s.blame_gen, ask: .Load { path: rel.clone(), rev } })
+            s.blame_outbox.push(aorta.blame.Job { gen: s.blame_gen, ask: .Load { path: b.relative.clone(), rev: b.key.rev } })
             s.blame_req_active = true
-            s.blame_req_path = path.clone()
-            s.blame_req_rel = rel
-            s.blame_req_rev = rev
-            s.blame_req_stamp = stamp
+            s.blame_req_path = b.path.clone()
+            s.blame_req_rel = b.relative.clone()
+            s.blame_req_rev = b.key.rev
+            s.blame_req_stamp = b.key.stamp
             s.blame_pending += 1
             s.say("Loading line blame...", false)
         }
@@ -258,6 +313,62 @@ test "workspace pin: blame parsing and annotation lookup" {
     assert s.blame_outbox[0].ask is .Open { folder } && folder == "C:\\repo"
     s.toggle_blame()
     assert !s.blame_on
+}
+
+test "blame status and hover share fresh annotations and expose commit actions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-blame-presentation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("main.blood")?
+        let root = aorta.files.parent_dir(path)
+        let s = App { root: root.clone() }
+        s.new_file()
+        s.bufs[0].path = .Some(path.clone())
+        s.bufs[0].insert("let x = 1\nlet y = 2\n")
+        s.bufs[0].move_to(0, false)
+        s.toggle_blame()
+        assert s.blame_pending == 1
+        s.blame_receive(aorta.blame.Reply { gen: s.blame_gen, did: .Open, root: .Some(root.clone()) })
+        assert s.blame_pending == 0
+
+        let now = 1704067500i64
+        s.blame_tick_at(now)
+        assert s.blame_pending == 1 && s.blame_req_rel == "main.blood"
+        let lines = aorta.blame.parse(sample_porcelain())
+        lines[0].summary = "Résumé   with a long subject for checking the inline summary character limit"
+        lines[1].commit = "0000000000000000000000000000000000000000"
+        s.blame_receive(aorta.blame.Reply {
+            gen: s.blame_gen, did: .Load, head: "head", path: s.blame_req_rel.clone(), rev: s.blame_req_rev, lines
+        })
+        s.blame_tick_at(now)
+        assert s.notice.starts_with("Alice Example · 5m ago · 1111111 · Résumé with") && s.notice.ends_with("…")
+
+        let .Some(default_hover) = s.blame_hover(0, now, .None) else { assert false; return }
+        assert default_hover.card.short_commit == "1111111" && default_hover.card.body.is_empty()
+        let message = BlameCommitMessage { commit: default_hover.card.commit.clone(), text: "Real subject\n\nLonger explanation\n" }
+        let .Some(hover) = s.blame_hover(0, now, .Some(message.clone())) else { assert false; return }
+        assert hover.card.subject == "Real subject" && hover.card.relative_time == "5m ago"
+        assert hover.card.body.contains("Longer explanation") && hover.card.actions.len() == 3
+        assert s.blame_hover_action(hover, "blame.copyHash") is .None
+        assert s.blame_hover_action(hover, "blame.copySummary") is .None
+        assert s.chores.len() == 2
+        assert s.chores[0] is .Copy { text } && text == hover.card.commit
+        assert s.chores[1] is .Copy { text } && text == "Real subject"
+        let .Some(target) = s.blame_hover_action(hover, "blame.openCommit") else { assert false; return }
+        assert target.root == root && target.commit == hover.card.commit
+
+        let .Some(uncommitted) = s.blame_hover(1, now, .Some(message)) else { assert false; return }
+        assert uncommitted.card.uncommitted && uncommitted.card.actions.is_empty()
+        s.bufs[0].insert("// edit\n")
+        assert s.blame_hover(0, now, .None) is .None
+
+        let old_gen = s.blame_gen
+        s.root = std.path.join(root, "other")
+        s.blame_sync_folder()
+        s.blame_receive(aorta.blame.Reply { gen: old_gen, did: .Open, root: .Some(root.clone()) })
+        assert s.blame_pending == 1 && s.blame_root is .None
+        assert s.blame_hover_action(hover, "blame.openCommit") is .None
+    }
 }
 
 test "workspace pin: .code-workspace multi-root loading" {

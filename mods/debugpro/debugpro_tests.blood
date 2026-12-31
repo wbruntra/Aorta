@@ -1,0 +1,467 @@
+namespace aorta.debugpro
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn unwrap_view(opt: Option<DisassemblyView>) -> DisassemblyView {
+    match opt {
+        .Some(v) => v.clone(),
+        .None => DisassemblyView.from_instructions([], ""),
+    }
+}
+
+priv fn parse_json(text: str) -> std.json.Value {
+    let res: Result<std.json.Value, std.json.Bad> = try {
+        .Ok(std.json.Value.parse(text)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            .Null
+        }
+    }
+}
+
+test "all debugpro state and view types satisfy std.Storable" {
+    needs_storable<BreakpointKind>()
+    needs_storable<HitOp>()
+    needs_storable<HitCondition>()
+    needs_storable<ProBreakpoint>()
+    needs_storable<ExceptionFilter>()
+    needs_storable<BreakpointProStore>()
+    needs_storable<Variable>()
+    needs_storable<HitOutcome>()
+    needs_storable<LogPart>()
+    needs_storable<InlineBadge>()
+    needs_storable<DisassemblyInstruction>()
+    needs_storable<DisasmRowKind>()
+    needs_storable<DisasmRow>()
+    needs_storable<DisassemblyView>()
+    let s = BreakpointProStore.new()
+    let copy = s.clone()
+    assert len(s) == 0u64 && len(copy) == 0u64
+}
+
+test "store CRUD, kind priority, sorting, and clearing" {
+    let s = BreakpointProStore.new()
+    assert add_standard(mut s, "src/main.blood", 20u64)
+    assert !add_standard(mut s, "src/main.blood", 20u64)
+    assert add_conditional(mut s, "src/main.blood", 5u64, "x > 10")
+    assert add_hit_count(mut s, "src/main.blood", 12u64, ">= 3")
+    assert add_logpoint(mut s, "src/main.blood", 8u64, "val = {x}")
+    assert add_standard(mut s, "src/other.blood", 5u64)
+
+    assert len(s) == 5u64
+    assert file_len(s, "src/main.blood") == 4u64
+    assert file_len(s, "src/other.blood") == 1u64
+    assert exists(s, "src/main.blood", 20u64)
+    assert !exists(s, "src/main.blood", 99u64)
+
+    let listed = list(s, "src/main.blood")
+    assert listed.len() == 4u64
+    assert listed[0].line == 5u64 && kind_of(listed[0].clone()) == .Conditional
+    assert listed[1].line == 8u64 && kind_of(listed[1].clone()) == .Logpoint
+    assert listed[2].line == 12u64 && kind_of(listed[2].clone()) == .HitCount
+    assert listed[3].line == 20u64 && kind_of(listed[3].clone()) == .Standard
+
+    // Priority: Logpoint > HitCount > Conditional > Standard
+    assert set_condition(mut s, "src/main.blood", 20u64, .Some("  a == 1  "))
+    assert breakpoint_at(s, "src/main.blood", 20u64) is .Some(bp1) && kind_of(bp1) == .Conditional
+    assert set_hit_condition(mut s, "src/main.blood", 20u64, .Some("% 2"))
+    assert breakpoint_at(s, "src/main.blood", 20u64) is .Some(bp2) && kind_of(bp2) == .HitCount
+    assert set_log_message(mut s, "src/main.blood", 20u64, .Some("hit!"))
+    assert breakpoint_at(s, "src/main.blood", 20u64) is .Some(bp3) && kind_of(bp3) == .Logpoint
+
+    // Blank/whitespace clears, non-empty preserves surrounding spaces
+    assert set_log_message(mut s, "src/main.blood", 20u64, .Some("   "))
+    let .Some(bp4) = breakpoint_at(s, "src/main.blood", 20u64) else { assert false; return }
+    assert kind_of(bp4.clone()) == .HitCount
+    assert bp4.condition is .Some(c) && c == "  a == 1  "
+    assert set_hit_condition(mut s, "src/main.blood", 20u64, .None)
+    assert set_condition(mut s, "src/main.blood", 20u64, .Some(""))
+    assert breakpoint_at(s, "src/main.blood", 20u64) is .Some(bp5) && kind_of(bp5) == .Standard
+
+    assert remove(mut s, "src/main.blood", 8u64)
+    assert !remove(mut s, "src/main.blood", 8u64)
+    assert file_len(s, "src/main.blood") == 3u64
+    assert !set_enabled(mut s, "src/main.blood", 8u64, false)
+    assert set_enabled(mut s, "src/main.blood", 5u64, false)
+    assert breakpoint_at(s, "src/main.blood", 5u64) is .Some(bp6) && !bp6.enabled
+}
+
+test "hit-count parsing covers all DAP operators and rejects invalid syntax" {
+    let eq1 = parse_hit_condition("== 5")
+    assert eq1.valid && eq1.op == .Eq && eq1.value == 5u64
+    let eq2 = parse_hit_condition("=12")
+    assert eq2.valid && eq2.op == .Eq && eq2.value == 12u64
+    let bare = parse_hit_condition("  42 ")
+    assert bare.valid && bare.op == .Eq && bare.value == 42u64
+    let ge = parse_hit_condition(" >=  10 ")
+    assert ge.valid && ge.op == .Ge && ge.value == 10u64
+    let gt = parse_hit_condition("> 3")
+    assert gt.valid && gt.op == .Gt && gt.value == 3u64
+    let le = parse_hit_condition("<= 7")
+    assert le.valid && le.op == .Le && le.value == 7u64
+    let lt = parse_hit_condition("< 4")
+    assert lt.valid && lt.op == .Lt && lt.value == 4u64
+    let ne = parse_hit_condition("!= 2")
+    assert ne.valid && ne.op == .Ne && ne.value == 2u64
+    let md = parse_hit_condition("% 4")
+    assert md.valid && md.op == .Mod && md.value == 4u64
+
+    assert !parse_hit_condition("").valid
+    assert !parse_hit_condition("   ").valid
+    assert !parse_hit_condition(">= -1").valid
+    assert !parse_hit_condition("% abc").valid
+    assert !parse_hit_condition("== ").valid
+    assert !parse_hit_condition("?? 3").valid
+    assert !parse_hit_condition("99999999999999999999999").valid
+}
+
+test "hit-count evaluation handles ==, >=, %, <, <=, >, !=, mod 0, and invalid" {
+    assert !eval_hit("== 3", 1u64) && !eval_hit("== 3", 2u64)
+    assert eval_hit("== 3", 3u64) && !eval_hit("== 3", 4u64)
+    assert eval_hit("3", 3u64) && !eval_hit("3", 2u64)
+
+    assert !eval_hit(">= 3", 2u64) && eval_hit(">= 3", 3u64) && eval_hit(">= 3", 9u64)
+    assert !eval_hit("> 3", 3u64) && eval_hit("> 3", 4u64)
+    assert eval_hit("<= 3", 3u64) && !eval_hit("<= 3", 4u64)
+    assert eval_hit("< 3", 2u64) && !eval_hit("< 3", 3u64)
+    assert eval_hit("!= 2", 1u64) && !eval_hit("!= 2", 2u64)
+
+    assert !eval_hit("% 3", 1u64) && !eval_hit("% 3", 2u64) && eval_hit("% 3", 3u64)
+    assert !eval_hit("% 3", 4u64) && eval_hit("% 3", 6u64)
+    assert !eval_hit("% 0", 0u64) && !eval_hit("% 0", 5u64)
+    assert !eval_hit("not a cond", 1u64)
+}
+
+test "local hit recording advances counters and gates hit-count, disabled, and logpoints" {
+    let s = BreakpointProStore.new()
+    add_standard(mut s, "a.blood", 1u64)
+    add_hit_count(mut s, "a.blood", 2u64, "% 3")
+    add_logpoint(mut s, "a.blood", 3u64, "step {i}: x={x}")
+    add_standard(mut s, "a.blood", 4u64)
+    set_enabled(mut s, "a.blood", 4u64, false)
+
+    let miss = record_hit(mut s, "a.blood", 99u64)
+    assert !miss.found && miss.hits == 0u64 && !miss.should_stop && !miss.should_log
+
+    let std_hit = record_hit(mut s, "a.blood", 1u64)
+    assert std_hit.found && std_hit.hits == 1u64 && std_hit.should_stop && !std_hit.should_log
+
+    let h1 = record_hit(mut s, "a.blood", 2u64)
+    let h2 = record_hit(mut s, "a.blood", 2u64)
+    let h3 = record_hit(mut s, "a.blood", 2u64)
+    assert h1.found && !h1.should_stop && h1.hits == 1u64
+    assert !h2.should_stop && h2.hits == 2u64
+    assert h3.should_stop && !h3.should_log && h3.hits == 3u64
+    assert hits_at(s, "a.blood", 2u64) == 3u64
+
+    let vars: Vec<Variable> = [Variable.new("i", "7", "u64"), Variable.new("x", "42", "i32")]
+    let lg = record_hit_with_vars(mut s, "a.blood", 3u64, vars)
+    assert lg.found && lg.hits == 1u64 && !lg.should_stop && lg.should_log
+    assert lg.message == "step 7: x=42"
+
+    let dis = record_hit(mut s, "a.blood", 4u64)
+    assert dis.found && dis.hits == 1u64 && !dis.should_stop && !dis.should_log
+}
+
+test "logpoint template parser handles {expr}, escaping, unmatched braces, and UTF-8" {
+    let parts = parse_log_message("x={{ { x } }}, y={ y }")
+    assert parts.len() == 4u64
+    assert !parts[0].is_expr && parts[0].text == "x={ "
+    assert parts[1].is_expr && parts[1].text == "x"
+    assert !parts[2].is_expr && parts[2].text == " }, y="
+    assert parts[3].is_expr && parts[3].text == "y"
+
+    assert log_expressions("{a}{ b } {{c}} {{{d}}}") == ["a", "b", "d"]
+
+    let unclosed = parse_log_message("prefix {unclosed")
+    assert unclosed.len() == 1u64 && !unclosed[0].is_expr && unclosed[0].text == "prefix {unclosed"
+
+    let lone_close = parse_log_message("a } b")
+    assert lone_close.len() == 1u64 && !lone_close[0].is_expr && lone_close[0].text == "a } b"
+
+    let utf8_msg = format_log_message("café → {item} {{ok}}", [Variable.new("item", "espresso", "str")])
+    assert utf8_msg == "café → espresso {ok}"
+}
+
+test "logpoint formatting substitutes variables and preserves missing expressions" {
+    let vars: Vec<Variable> = [Variable.new("count", "3", "u64"), Variable.new("ok", "true", "bool")]
+    assert format_log_message("n={count}, ok={ok}, missing={other}", vars.clone()) == "n=3, ok=true, missing={other}"
+    assert format_log_message("{{{count}}}", vars) == "{3}"
+    assert format_log_message("", []) == ""
+}
+
+test "exception filters seed defaults, reject unknown names, and toggle conditions" {
+    let s = BreakpointProStore.new()
+    let defs = exception_filters(s)
+    assert defs.len() == 3u64
+    assert defs[0].name == "all" && !defs[0].enabled
+    assert defs[1].name == "uncaught" && !defs[1].enabled
+    assert defs[2].name == "userUnhandled" && !defs[2].enabled
+
+    assert is_known_exception_filter("all")
+    assert is_known_exception_filter("uncaught")
+    assert is_known_exception_filter("userUnhandled")
+    assert !is_known_exception_filter("customTypos")
+
+    assert !set_exception_filter(mut s, "unknown", true)
+    assert !set_exception_condition(mut s, "unknown", .Some("err != null"))
+    assert !exception_filter_enabled(s, "unknown")
+
+    assert set_exception_filter(mut s, "uncaught", true)
+    assert set_exception_condition(mut s, "uncaught", .Some("err.code == 500"))
+    assert exception_filter_enabled(s, "uncaught")
+    assert !exception_filter_enabled(s, "all")
+
+    assert set_exception_condition(mut s, "uncaught", .Some("  "))
+    let after = exception_filters(s)
+    assert after[1].enabled && after[1].condition is .None
+}
+
+test "DAP setBreakpoints JSON serializes 1-based lines, rich fields, and skips disabled" {
+    let s = BreakpointProStore.new()
+    let win_path = "C:\\work\\app\"test\".blood"
+    add_standard(mut s, win_path, 0u64)
+    add_conditional(mut s, win_path, 9u64, "name == \"ok\"")
+    add_hit_count(mut s, win_path, 14u64, ">= 4")
+    add_logpoint(mut s, win_path, 19u64, "x={x}")
+    add_standard(mut s, win_path, 24u64)
+    set_enabled(mut s, win_path, 24u64, false)
+
+    let raw = s.set_breakpoints_json(win_path)
+    let root = parse_json(raw)
+    assert root.get_view("command") is .Some(cmd) && cmd.as_str() is .Some(cs) && cs == "setBreakpoints"
+    let .Some(args_v) = root.get_view("arguments") else { assert false; return }
+    let .Some(src_v) = args_v.get_view("source") else { assert false; return }
+    assert src_v.get_view("path") is .Some(pv) && pv.as_str() is .Some(ps) && ps == win_path
+
+    let .Some(lines_v) = args_v.get_view("lines") else { assert false; return }
+    assert lines_v.len() == 4u64
+    assert lines_v.at_view(0u64) is .Some(l0) && l0.as_u64() is .Some(1u64)
+    assert lines_v.at_view(3u64) is .Some(l3) && l3.as_u64() is .Some(20u64)
+
+    let .Some(bps_v) = args_v.get_view("breakpoints") else { assert false; return }
+    assert bps_v.len() == 4u64
+    let .Some(bp0) = bps_v.at_view(0u64) else { assert false; return }
+    assert bp0.get_view("line") is .Some(b0l) && b0l.as_u64() is .Some(1u64)
+    assert bp0.get_view("condition") is .None
+    let .Some(bp1) = bps_v.at_view(1u64) else { assert false; return }
+    assert bp1.get_view("line") is .Some(b1l) && b1l.as_u64() is .Some(10u64)
+    assert bp1.get_view("condition") is .Some(b1c) && b1c.as_str() is .Some(c1) && c1 == "name == \"ok\""
+    let .Some(bp2) = bps_v.at_view(2u64) else { assert false; return }
+    assert bp2.get_view("hitCondition") is .Some(b2h) && b2h.as_str() is .Some(h2) && h2 == ">= 4"
+    let .Some(bp3) = bps_v.at_view(3u64) else { assert false; return }
+    assert bp3.get_view("logMessage") is .Some(b3m) && b3m.as_str() is .Some(m3) && m3 == "x={x}"
+}
+
+test "DAP setExceptionBreakpoints JSON emits enabled filters and filterOptions" {
+    let s = BreakpointProStore.new()
+    // Condition on a disabled filter must not be emitted
+    set_exception_condition(mut s, "all", .Some("ignored"))
+    set_exception_filter(mut s, "uncaught", true)
+    set_exception_filter(mut s, "userUnhandled", true)
+    set_exception_condition(mut s, "userUnhandled", .Some("kind == \"IO\""))
+
+    let raw = s.set_exception_breakpoints_json()
+    let root = parse_json(raw)
+    assert root.get_view("command") is .Some(cmd) && cmd.as_str() is .Some(cs) && cs == "setExceptionBreakpoints"
+    let .Some(args) = root.get_view("arguments") else { assert false; return }
+    let .Some(filters) = args.get_view("filters") else { assert false; return }
+    assert filters.len() == 2u64
+    assert filters.at_view(0u64) is .Some(f0) && f0.as_str() is .Some(s0) && s0 == "uncaught"
+    assert filters.at_view(1u64) is .Some(f1) && f1.as_str() is .Some(s1) && s1 == "userUnhandled"
+
+    let .Some(opts) = args.get_view("filterOptions") else { assert false; return }
+    assert opts.len() == 1u64
+    let .Some(opt0) = opts.at_view(0u64) else { assert false; return }
+    assert opt0.get_view("filterId") is .Some(idv) && idv.as_str() is .Some(ids) && ids == "userUnhandled"
+    assert opt0.get_view("condition") is .Some(cv) && cv.as_str() is .Some(cs2) && cs2 == "kind == \"IO\""
+}
+
+test "line_identifiers skips strings, escapes, line comments, and inline block comments" {
+    let ids = line_identifiers("let total = x + \"x \\\"y\\\"\" + 'z' /* hidden */ + y // end")
+    assert ids == ["let", "total", "x", "y"]
+
+    let open_blk = line_identifiers("alpha /* unclosed beta")
+    assert open_blk == ["alpha"]
+}
+
+test "inline_badges scans up to stopped_line, deduplicates, and carries block comments" {
+    let lines: Vec<str> = [
+        "let x = 10 /* start comment",
+        "let skip = x + count",
+        "end comment */ let count = x + count",
+        "let y = x + count",
+        "let after_stop = y",
+    ]
+    let vars: Vec<Variable> = [
+        Variable.new("x", "42", "i32"),
+        Variable.new("count", "3", "u64"),
+        Variable.new("y", "45", "i32"),
+        Variable.new("after_stop", "99", "i32"),
+    ]
+    let badges = inline_badges(lines.clone(), 3u64, vars.clone(), 80u64)
+    assert badges.len() == 3u64
+    assert badges[0].line == 0u64 && badges[0].text == "x = 42" && badges[0].names == ["x"]
+    assert badges[1].line == 2u64 && badges[1].text == "count = 3, x = 42"
+    assert badges[1].names == ["count", "x"]
+    assert badges[2].line == 3u64 && badges[2].text == "y = 45, x = 42, count = 3"
+
+    // Clamps stopped_line beyond buffer end
+    let all_badges = inline_badges(lines, 999u64, vars, 80u64)
+    assert all_badges.len() == 4u64 && all_badges[3].line == 4u64 && all_badges[3].text == "after_stop = 99, y = 45"
+}
+
+test "inline_badges truncates gracefully by pair, UTF-8 boundary, and disables at 0" {
+    let lines: Vec<str> = ["let sum = x + count"]
+    let vars: Vec<Variable> = [
+        Variable.new("sum", "10", "i32"),
+        Variable.new("x", "42", "i32"),
+        Variable.new("count", "3", "u64"),
+    ]
+    // "sum = 10, x = 42" is 16 bytes; ", count = 3" would push to 27
+    let capped = inline_badges(lines.clone(), 0u64, vars.clone(), 20u64)
+    assert capped.len() == 1u64
+    assert capped[0].text == "sum = 10, x = 42"
+    assert capped[0].names == ["sum", "x"]
+
+    // Single oversized pair with multi-byte UTF-8 value backs off to a UTF-8 boundary
+    let utf8_vars: Vec<Variable> = [Variable.new("s", "café", "str")] // "s = café" = 9 bytes (é is bytes 7..9)
+    let hard = inline_badges(["s"], 0u64, utf8_vars, 8u64)
+    assert hard.len() == 1u64 && hard[0].text == "s = caf" && hard[0].text.len() <= 8u64
+
+    assert inline_badges(lines, 0u64, vars, 0u64).is_empty()
+    assert inline_badges([], 0u64, vars, 40u64).is_empty()
+}
+
+test "parse_disassembly_json handles response, body, bare array, location.name, and errors" {
+    let full = "{\"seq\":1,\"type\":\"response\",\"body\":{\"instructions\":[{\"address\":\"0x1000\",\"instructionBytes\":\"55\",\"instruction\":\"push rbp\",\"symbol\":\"main\",\"location\":{\"path\":\"src/main.c\",\"line\":10,\"column\":1}},{\"address\":\"0x1001\",\"instruction\":\"mov rbp, rsp\",\"location\":{\"name\":\"main.c\",\"line\":10}}]}}"
+    let v1 = unwrap_view(parse_disassembly_json(full, "0x1001"))
+    assert v1.instructions.len() == 2u64
+    assert v1.instructions[0].symbol is .Some(sym) && sym == "main"
+    assert v1.instructions[1].location_path == "main.c"
+    assert v1.current_index is .Some(1u64)
+
+    let body_only = "{\"instructions\":[{\"address\":\"0x2000\",\"instruction\":\"ret\"}]}"
+    let v2 = unwrap_view(parse_disassembly_json(body_only, "0x2000"))
+    assert v2.instructions.len() == 1u64 && v2.current_index is .Some(0u64)
+
+    let bare = "[{\"address\":\"0x3000\",\"instruction\":\"nop\"}]"
+    let v3 = unwrap_view(parse_disassembly_json(bare, ""))
+    assert v3.instructions.len() == 1u64 && v3.current_index is .None
+
+    assert parse_disassembly_json("{bad json", "0x1000") is .None
+    assert parse_disassembly_json("{\"other\":1}", "0x1000") is .None
+    assert parse_disassembly_json("{\"instructions\":123}", "0x1000") is .None
+}
+
+test "disassembly view interleaves source headers, tracks PC, and slices viewport" {
+    let insns: Vec<DisassemblyInstruction> = [
+        DisassemblyInstruction {
+            address: "0x1000", instruction_bytes: "55", instruction: "push rbp",
+            symbol: .Some("main"), location_path: "main.c", line: 10u64, column: 1u64,
+        },
+        DisassemblyInstruction {
+            address: "0x1001", instruction_bytes: "48 89 e5", instruction: "mov rbp, rsp",
+            symbol: .Some("main"), location_path: "main.c", line: 10u64, column: 1u64,
+        },
+        DisassemblyInstruction {
+            address: "0x1004", instruction_bytes: "", instruction: "nop",
+            symbol: .None, location_path: "", line: 0u64, column: 0u64,
+        },
+        DisassemblyInstruction {
+            address: "0x1005", instruction_bytes: "c3", instruction: "ret",
+            symbol: .Some("main"), location_path: "main.c", line: 12u64, column: 1u64,
+        },
+    ]
+    let view = DisassemblyView.from_instructions(insns, "0x1005")
+    // Rows: [0] Header(main main.c:10), [1] 0x1000, [2] 0x1001, [3] 0x1004, [4] Header(main main.c:12), [5] 0x1005
+    assert row_len(view.clone()) == 6u64
+    assert view.rows[0].kind == .Header && view.rows[0].text == "main  main.c:10" && view.rows[0].line == 10u64
+    assert view.rows[1].kind == .Instruction && view.rows[1].text == "0x1000  55  push rbp" && !view.rows[1].is_current
+    assert view.rows[2].kind == .Instruction && !view.rows[2].is_current
+    assert view.rows[3].kind == .Instruction && view.rows[3].text == "0x1004  nop"
+    assert view.rows[4].kind == .Header && view.rows[4].text == "main  main.c:12"
+    assert view.rows[5].kind == .Instruction && view.rows[5].is_current && view.rows[5].address == "0x1005"
+    assert view.current_index is .Some(3u64)
+    assert view.current_row is .Some(5u64)
+
+    // Viewport slicing and clamping
+    let mid = viewport(view.clone(), 2u64, 2u64)
+    assert mid.len() == 2u64 && mid[0].address == "0x1001" && mid[1].address == "0x1004"
+    let tail = viewport(view.clone(), 4u64, u64.MAX)
+    assert tail.len() == 2u64 && tail[1].address == "0x1005"
+    assert viewport(view.clone(), 99u64, 5u64).is_empty()
+    assert viewport(view.clone(), 0u64, 0u64).is_empty()
+
+    // Scroll helper keeps current_row (5) visible
+    assert ensure_visible_top(view.clone(), 3u64) == 3u64
+    assert ensure_visible_top(view.clone(), 10u64) == 0u64
+    assert ensure_visible_top(view, 0u64) == 0u64
+}
+
+test "combined breakpoint attributes serialize together in setBreakpoints JSON" {
+    let s = BreakpointProStore.new()
+    assert add_conditional(mut s, "src/app.blood", 41u64, "i > 0")
+    assert set_hit_condition(mut s, "src/app.blood", 41u64, .Some("== 2"))
+    assert set_log_message(mut s, "src/app.blood", 41u64, .Some("iter={i}"))
+
+    let raw = s.set_breakpoints_json("src/app.blood")
+    let root = parse_json(raw)
+    let .Some(args) = root.get_view("arguments") else { assert false; return }
+    let .Some(bps) = args.get_view("breakpoints") else { assert false; return }
+    assert bps.len() == 1u64
+    let .Some(bp0) = bps.at_view(0u64) else { assert false; return }
+    assert bp0.get_view("line") is .Some(lv) && lv.as_u64() is .Some(42u64)
+    assert bp0.get_view("condition") is .Some(cv) && cv.as_str() is .Some(cs) && cs == "i > 0"
+    assert bp0.get_view("hitCondition") is .Some(hv) && hv.as_str() is .Some(hs) && hs == "== 2"
+    assert bp0.get_view("logMessage") is .Some(mv) && mv.as_str() is .Some(ms) && ms == "iter={i}"
+}
+
+test "set_breakpoints_json emits empty arrays for file with no enabled breakpoints" {
+    let s = BreakpointProStore.new()
+    add_standard(mut s, "empty.blood", 3u64)
+    set_enabled(mut s, "empty.blood", 3u64, false)
+
+    let root = parse_json(s.set_breakpoints_json("empty.blood"))
+    let .Some(args) = root.get_view("arguments") else { assert false; return }
+    let .Some(bps) = args.get_view("breakpoints") else { assert false; return }
+    let .Some(lines) = args.get_view("lines") else { assert false; return }
+    assert bps.len() == 0u64 && lines.len() == 0u64
+}
+
+test "format_log_parts and record_hit without vars preserve unresolved holes" {
+    let s = BreakpointProStore.new()
+    add_logpoint(mut s, "log.blood", 10u64, "value={missing}")
+    let out = record_hit(mut s, "log.blood", 10u64)
+    assert out.found && out.hits == 1u64 && !out.should_stop && out.should_log
+    assert out.message == "value={missing}"
+
+    let parts = parse_log_message("k={k}")
+    assert format_log_parts(parts, [Variable.new("k", "99", "u64")]) == "k=99"
+}
+
+test "disassembly headers cover symbol-only, path-only, and line-only fallbacks" {
+    let insns: Vec<DisassemblyInstruction> = [
+        DisassemblyInstruction {
+            address: "0x01", instruction_bytes: "", instruction: "nop",
+            symbol: .Some("helper"), location_path: "", line: 0u64, column: 0u64,
+        },
+        DisassemblyInstruction {
+            address: "0x02", instruction_bytes: "", instruction: "nop",
+            symbol: .None, location_path: "util.c", line: 0u64, column: 0u64,
+        },
+        DisassemblyInstruction {
+            address: "0x03", instruction_bytes: "", instruction: "ret",
+            symbol: .None, location_path: "", line: 77u64, column: 0u64,
+        },
+    ]
+    let view = DisassemblyView.from_instructions(insns, "0x99")
+    assert row_len(view.clone()) == 6u64
+    assert view.rows[0].kind == .Header && view.rows[0].text == "helper"
+    assert view.rows[2].kind == .Header && view.rows[2].text == "util.c"
+    assert view.rows[4].kind == .Header && view.rows[4].text == "line 77"
+    assert view.current_index is .None && view.current_row is .None
+}

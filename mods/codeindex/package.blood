@@ -1,0 +1,5 @@
+/// Fast incremental trigram posting index and multi-language workspace symbol index for
+/// instant `#` symbol search and candidate pre-filtering in workspace text search.
+Package {
+    name: "aorta.codeindex"
+}

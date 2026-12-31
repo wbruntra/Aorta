@@ -1340,6 +1340,7 @@ priv fn hit_row<M>(mut v: ui.View<M>, c: Completion, r: u64, w: f32, look: Look,
     }
     let over = v.style(ui.Style {
         radius: 5.0, color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear())
+        font: ui.Font.sized(0.0, 0u8)
         hover_bg: .Some(if selected { ui.Color.clear() } else { hover_row_bg(look) })
         pressed_bg: .Some(look.text.with_alpha(0.08))
         pad: ui.Insets.zero()

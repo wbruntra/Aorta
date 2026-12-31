@@ -35,7 +35,13 @@ priv fn App.apply_preferences_import(mut s: App, move imp: aorta.preferences.Imp
     let n_prob = imp.problems.len()
     let n_unk = imp.unknown.len()
     let first_prob = if clean { "" } else { aorta.preferences.Problem.format(imp.problems[0]) }
+    let font_changed = imp.prefs.font_size != s.prefs.font_size || imp.prefs.font_family != s.prefs.font_family
     s.prefs = move imp.prefs
+    if font_changed {
+        s.cell = 0.0
+        s.ux.font_cell_base = 0.0
+        s.wrap_ready = false
+    }
     // >>> editor-surface prefs
     s.surface_prefs_changed()
     // <<< editor-surface prefs
@@ -67,19 +73,21 @@ pub fn App.apply_vscode_theme(mut s: App, move th: aorta.vscode.Theme) needs { s
     // Keep the resolved theme JSON in User/themes so it is loaded again after a restart, then
     // parse it once into a full Theme + TextMate matcher cached for this session.
     let warnings = th.warnings.clone()
-    let for_full = th.clone()
     let saved = aorta.vscode.clone_theme(th)
     s.theme_persist_imported(saved)
+    let for_full = th.clone()
+    for_full.name = imported_theme_id(for_full.name)
     let full = aorta.themes.from_vscode_full(move for_full, fb)
-    let name = full.name.clone()
+    let id = full.name.clone()
+    let label = imported_theme_label(id.clone())
     let _ = s.theme_install_theme(move full)
-    s.theme_setting.theme = name.clone()
-    s.theme_save_choice(name.clone())
+    s.theme_setting.theme = id.clone()
+    s.theme_save_choice(id)
     s.theme_warnings = warnings
     if n_warn > 0 {
-        s.say("Color theme: ${name} (${n_warn} warning(s))", false)
+        s.say("Color theme: ${label} (${n_warn} warning(s))", false)
     } else {
-        s.say("Color theme: ${name}", false)
+        s.say("Color theme: ${label}", false)
     }
 }
 
@@ -194,4 +202,68 @@ test "palette commands expose and queue VS Code settings and theme import" {
         assert s.chores[0] is .ImportSettings
         assert s.chores[1] is .ImportTheme
     }
+}
+
+test "import_settings_jsonc invalidates cached cell metrics when font size or family changes" {
+    let s = App {}
+    s.cell = 9.0
+    s.ux.font_cell_base = 9.0
+    s.wrap_ready = true
+
+    // Non-font preference changes keep cached monospace metrics intact.
+    assert s.import_settings_jsonc("{ \"editor.tabSize\": 2 }")
+    assert s.cell == 9.0 && s.ux.font_cell_base == 9.0 && s.wrap_ready
+
+    // Changing editor.fontSize invalidates cell, base cell, and wrap cache.
+    assert s.import_settings_jsonc("{ \"editor.fontSize\": 18 }")
+    assert s.prefs.font_size == 18.0
+    assert s.cell == 0.0 && s.ux.font_cell_base == 0.0 && !s.wrap_ready
+
+    // Changing editor.fontFamily also invalidates cell, base cell, and wrap cache.
+    s.cell = 8.5
+    s.ux.font_cell_base = 8.5
+    s.wrap_ready = true
+    assert s.import_settings_jsonc("{ \"editor.fontSize\": 18, \"editor.fontFamily\": \"Cascadia Code\" }")
+    assert s.prefs.font_family == "Cascadia Code"
+    assert s.cell == 0.0 && s.ux.font_cell_base == 0.0 && !s.wrap_ready
+}
+
+priv fn draw_no_ellipsis_test(_s: u64, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1e1e1e, 1.0)) })
+    v.col("no-ell-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        let fg = ui.Color.from_rgb(0xd4d4d4, 1.0)
+        let _ = v.paint_text("left", ui.PaintText {
+            at: ui.Rect.new(0.0, 0.0, 80.0, 18.0), color: fg,
+            font: ui.Font.aligned(13.0, ui.FACE_MONO, .Left),
+        })
+        let _ = v.paint_text("center", ui.PaintText {
+            at: ui.Rect.new(0.0, 20.0, 80.0, 18.0), color: fg,
+            font: ui.Font.aligned(13.0, ui.FACE_MONO, .Center),
+        })
+        let _ = v.paint_text("right", ui.PaintText {
+            at: ui.Rect.new(0.0, 40.0, 80.0, 18.0), color: fg,
+            font: ui.Font.aligned(13.0, ui.FACE_MONO, .Right),
+        })
+        let _ = v.paint_text_no_ellipsis("long code line that must not ellipsize", ui.PaintText {
+            at: ui.Rect.new(0.0, 60.0, 80.0, 18.0), color: fg,
+            font: ui.Font.aligned(13.0, ui.FACE_MONO, .Right),
+            trim_cap: true,
+        })
+    }
+}
+
+test "paint_text_no_ellipsis sets RUN_NO_ELLIPSIS without altering paint_text" {
+    let w = ui.Scene.open<Msg>(64u64, 400.0, 200.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_no_ellipsis_test)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    assert fb.runs.len() == 4u64
+    assert (fb.runs[0].align & 3u8) == 0u8
+    assert (fb.runs[1].align & 3u8) == 1u8
+    assert (fb.runs[2].align & 3u8) == 2u8
+    assert (fb.runs[3].align & 3u8) == ui.engine.RUN_NO_ELLIPSIS
+    assert (fb.runs[3].align & ui.engine.RUN_TRIM_CAP) != 0u8
+    assert (fb.runs[3].align & ui.engine.RUN_ON_DARK) != 0u8
 }

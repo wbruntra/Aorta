@@ -1,0 +1,204 @@
+/// Refactor preview tree for the LSP WorkspaceEdit text changes used by Aorta's rename flow.
+namespace aorta.workspaceedit
+
+@derive(Copy, Eq, Show)
+pub enum FileCheck { All, Partial, None }
+
+/// Inline runs in display order. Line numbers refer to the original document and are one-based.
+/// The middle runs preserve exact text, including line endings in a multiline edit.
+@derive(Eq, Show)
+pub struct InlinePreview {
+    pub first_line: u64
+    pub last_line: u64
+    pub prefix: str
+    pub strikethrough: str
+    pub replacement: str
+    pub suffix: str
+}
+
+/// The file and edit indices remain stable as rows are collapsed or unchecked.
+@derive(Eq, Show)
+pub enum RefactorRow {
+    File { file: u64, path: str, check: FileCheck, collapsed: bool }
+    Edit { file: u64, edit: u64, checked: bool, inline: InlinePreview }
+}
+
+priv struct RefactorEdit {
+    range: Range
+    checked: bool
+    inline: InlinePreview
+}
+
+priv struct RefactorChange {
+    file: u64
+    rev: u64
+    edits: Vec<RefactorEdit>
+}
+
+priv struct RefactorChild {
+    change: u64
+    edit: u64
+    lo: u64
+    hi: u64
+}
+
+priv struct RefactorFile {
+    path: str
+    collapsed: bool
+    children: Vec<RefactorChild>
+}
+
+pub struct RefactorPreview {
+    priv files: Vec<RefactorFile>
+    // Keep the input order for the filtered WorkspaceEdit, even for interleaved files.
+    priv changes: Vec<RefactorChange>
+    pub skipped: Vec<Skipped>
+}
+
+/// Validate against the current documents before making selectable rows. Stale changes are
+/// reported in `skipped` and omitted from the tree. Files start expanded with all edits checked.
+pub fn refactor_preview(docs: [Document], changes: [FileChange]) -> Result<RefactorPreview, Problem> {
+    let ready = match preview(docs, changes) {
+        .Preview(r) => r
+        .Rejected(problem) => { return .Err(problem) }
+    }
+    let documents = Map.new<str, u64>()
+    for di in 0..docs.len() { documents.insert(docs[di].path.clone(), di) }
+
+    let panel = RefactorPreview { files: [], changes: [], skipped: ready.skipped.clone() }
+    let file_ids = Map.new<str, u64>()
+    let starts_by_file: Vec<Vec<u64>> = []
+    for file in ready.files {
+        if file.edits.is_empty() { continue }
+        let .Some(di) = documents.lookup(file.path) else { return .Err(.UnknownFile { path: file.path.clone() }) }
+        file_ids.insert(file.path.clone(), panel.files.len())
+        panel.files.push(RefactorFile { path: file.path.clone(), collapsed: false, children: [] })
+        starts_by_file.push(line_starts(docs[di].text))
+    }
+
+    for change in changes {
+        if change.edits.is_empty() { continue }
+        let .Some(file) = file_ids.lookup(change.path) else { continue }
+        let .Some(di) = documents.lookup(change.path) else { return .Err(.UnknownFile { path: change.path.clone() }) }
+        let doc = docs[di]
+        if change.rev is .Some(rev) && rev != doc.rev { continue }
+        let starts = starts_by_file[file]
+        let edits: Vec<RefactorEdit> = Vec.with_capacity<RefactorEdit>(change.edits.len())
+        for ei in 0..change.edits.len() {
+            let edit = change.edits[ei]
+            let range = edit.range
+            // The validator has already checked this range and can report its merged input index.
+            let .Some((lo, hi)) = range_to_bytes(doc.text, starts, range) else {
+                return .Err(.BadRange { path: change.path.clone(), edit: ei })
+            }
+            let begin = starts[range.start.line]
+            let end = line_end(doc.text, starts, range.end.line)
+            edits.push(RefactorEdit {
+                range: range
+                checked: true
+                inline: InlinePreview {
+                    first_line: range.start.line + 1
+                    last_line: range.end.line + 1
+                    prefix: doc.text[begin..lo].clone()
+                    strikethrough: doc.text[lo..hi].clone()
+                    replacement: edit.new_text.clone()
+                    suffix: doc.text[hi..end].clone()
+                }
+            })
+            panel.files[file].children.push(RefactorChild { change: panel.changes.len(), edit: ei, lo: lo, hi: hi })
+        }
+        panel.changes.push(RefactorChange { file: file, rev: doc.rev, edits: edits })
+    }
+
+    for fi in 0..panel.files.len() {
+        panel.files[fi].children.sort_by { a: RefactorChild, b: RefactorChild =>
+            if a.lo != b.lo { a.lo.cmp(b.lo) } else { a.hi.cmp(b.hi) }
+        }
+    }
+    .Ok(panel)
+}
+
+priv fn refactor_file_check(p: RefactorPreview, file: u64) -> FileCheck {
+    let children = p.files[file].children
+    let checked: u64 = 0
+    for child in children {
+        if p.changes[child.change].edits[child.edit].checked { checked += 1 }
+    }
+    if checked == 0 { .None } else if checked == children.len() { .All } else { .Partial }
+}
+
+/// File headers followed by the visible edits, in original source order within each file.
+pub fn RefactorPreview.rows(p: RefactorPreview) -> Vec<RefactorRow> {
+    let rows: Vec<RefactorRow> = []
+    for fi in 0..p.files.len() {
+        let file = p.files[fi]
+        rows.push(.File { file: fi, path: file.path.clone(), check: refactor_file_check(p, fi), collapsed: file.collapsed })
+        if file.collapsed { continue }
+        for ei in 0..file.children.len() {
+            let child = file.children[ei]
+            let edit = p.changes[child.change].edits[child.edit]
+            rows.push(.Edit { file: fi, edit: ei, checked: edit.checked, inline: edit.inline.clone() })
+        }
+    }
+    rows
+}
+
+pub fn RefactorPreview.toggle_edit(mut p: RefactorPreview, file: u64, edit: u64) {
+    if file >= p.files.len() || edit >= p.files[file].children.len() { return }
+    let child = p.files[file].children[edit]
+    let was_checked = p.changes[child.change].edits[child.edit].checked
+    p.changes[child.change].edits[child.edit].checked = !was_checked
+}
+
+/// Clicking a partial or unchecked file checks all its edits.
+pub fn RefactorPreview.toggle_file(mut p: RefactorPreview, file: u64) {
+    if file >= p.files.len() { return }
+    let checked = refactor_file_check(p, file) != .All
+    for child in p.files[file].children {
+        p.changes[child.change].edits[child.edit].checked = checked
+    }
+}
+
+pub fn RefactorPreview.toggle_collapsed(mut p: RefactorPreview, file: u64) {
+    if file >= p.files.len() { return }
+    p.files[file].collapsed = !p.files[file].collapsed
+}
+
+/// Select All or Deselect All, including edits under collapsed files.
+pub fn RefactorPreview.set_all(mut p: RefactorPreview, checked: bool) {
+    for ci in 0..p.changes.len() {
+        for ei in 0..p.changes[ci].edits.len() {
+            p.changes[ci].edits[ei].checked = checked
+        }
+    }
+}
+
+pub fn RefactorPreview.summary(p: RefactorPreview) -> str {
+    let checked: u64 = 0
+    let total: u64 = 0
+    for change in p.changes {
+        total += change.edits.len()
+        for edit in change.edits {
+            if edit.checked { checked += 1 }
+        }
+    }
+    let files = p.files.len()
+    "${checked} of ${total} changes across ${files} files"
+}
+
+/// A filtered WorkspaceEdit in the same format accepted by `preview` and the app's apply path.
+/// Pin even originally unversioned changes to the revision shown in this panel.
+pub fn RefactorPreview.selected_changes(p: RefactorPreview) -> Vec<FileChange> {
+    let selected: Vec<FileChange> = []
+    for change in p.changes {
+        let edits: Vec<TextEdit> = []
+        for edit in change.edits {
+            if edit.checked {
+                edits.push(TextEdit { range: edit.range, new_text: edit.inline.replacement.clone() })
+            }
+        }
+        if edits.is_empty() { continue }
+        selected.push(FileChange { path: p.files[change.file].path.clone(), rev: .Some(change.rev), edits: edits })
+    }
+    selected
+}

@@ -1,0 +1,1096 @@
+/// `aorta.termpro`: terminal sticky scroll (VS Code), cross-platform shell profile
+/// registry, and editor-area / panel terminal placement manager. Pure Blood state:
+/// every type is plain owned data (`std.Storable`), so all three managers can live
+/// inside the app `S` type of `ui.app.Runner.next`. No processes, windows, handles,
+/// filesystem or clocks are touched here; the app feeds OSC 133/633 marks and
+/// viewport geometry in and draws what these values describe.
+namespace aorta.termpro
+
+// ---------------------------------------------------------------------------------------------
+// 1. Terminal sticky scroll
+// ---------------------------------------------------------------------------------------------
+
+/// Default maximum number of pinned header rows (VS Code `terminal.stickyScroll.maxStickyLines`).
+pub const DEFAULT_MAX_STICKY_LINES: u64 = 5
+/// Default wrap/truncation width for a pinned command line, in bytes (ASCII columns).
+pub const DEFAULT_STICKY_WIDTH: u64 = 80
+/// A viewport shorter than this many rows never pins a header: at least one content
+/// row must remain visible below the pinned rows.
+pub const MIN_VIEWPORT_ROWS: u64 = 3
+
+/// One OSC 133/633 command span: the prompt row, the output rows it produced, the
+/// command text (from `633;E` / `133;E` when the shell provides it), its exit code
+/// (`.None` while running or when the shell reported none) and whether it is running.
+@derive(Eq)
+pub struct CommandSpan {
+    pub prompt_row: u64
+    pub output_start_row: u64
+    pub output_end_row: u64
+    pub command_text: str = ""
+    pub exit_code: Option<i32> = .None
+    pub running: bool = false
+}
+
+/// The pinned header for the command whose output is scrolled under the viewport top:
+/// up to `max_sticky_lines` wrapped display lines of the (truncated) command text plus
+/// a status pill (`OK`, `EXIT N` or `RUNNING`).
+pub struct StickyHeader {
+    pub index: u64
+    pub lines: Vec<str> = []
+    pub pill: str = ""
+    pub running: bool = false
+    pub exit_code: Option<i32> = .None
+}
+
+/// Tracked command spans, kept sorted ascending by `prompt_row` so the active span for
+/// a viewport top is found with a binary search (O(log n)).
+pub struct TerminalSticky {
+    spans: Vec<CommandSpan> = []
+    pub max_sticky_lines: u64 = DEFAULT_MAX_STICKY_LINES
+    current: Option<u64> = .None
+}
+
+/// A fresh tracker with the default sticky-line budget.
+pub fn TerminalSticky.new() -> TerminalSticky {
+    TerminalSticky { spans: [], max_sticky_lines: DEFAULT_MAX_STICKY_LINES, current: .None }
+}
+
+/// A tracker with an explicit sticky-line budget (0 disables pinning).
+pub fn TerminalSticky.with_max(max_sticky_lines: u64) -> TerminalSticky {
+    TerminalSticky { spans: [], max_sticky_lines, current: .None }
+}
+
+/// Number of tracked spans.
+pub fn count(s: TerminalSticky) -> u64 { s.spans.len() }
+
+/// True when no spans are tracked.
+pub fn is_empty(s: TerminalSticky) -> bool { s.spans.is_empty() }
+
+/// Drop every tracked span and the in-progress command.
+pub fn clear(mut s: TerminalSticky) {
+    s.spans.clear()
+    s.current = .None
+}
+
+/// The span at sorted position `index`, if any.
+pub fn span_at(s: TerminalSticky, index: u64) -> Option<CommandSpan> {
+    if index >= s.spans.len() { return .None }
+    let sp = s.spans[index]
+    .Some(CommandSpan {
+        prompt_row: sp.prompt_row,
+        output_start_row: sp.output_start_row,
+        output_end_row: sp.output_end_row,
+        command_text: sp.command_text.clone(),
+        exit_code: sp.exit_code,
+        running: sp.running,
+    })
+}
+
+priv fn clone_span(sp: CommandSpan) -> CommandSpan {
+    CommandSpan {
+        prompt_row: sp.prompt_row,
+        output_start_row: sp.output_start_row,
+        output_end_row: sp.output_end_row,
+        command_text: sp.command_text.clone(),
+        exit_code: sp.exit_code,
+        running: sp.running,
+    }
+}
+
+/// First index whose `prompt_row` is `>= row` (lower bound over the sorted spans).
+priv fn lower_bound(s: TerminalSticky, row: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.spans[mid].prompt_row < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Add a span, keeping the table sorted by `prompt_row`. Returns false (and stores
+/// nothing) for an inverted span (`output_end < output_start` or output before the
+/// prompt). A span whose prompt row already exists replaces the old one in place.
+/// Appending in prompt order is O(1) amortized; out-of-order inserts keep sorted order.
+pub fn add(mut s: TerminalSticky, span: CommandSpan) -> bool {
+    if span.output_end_row < span.output_start_row { return false }
+    if span.output_start_row < span.prompt_row { return false }
+    let n = s.spans.len()
+    if n == 0u64 {
+        s.spans.push(clone_span(span))
+        return true
+    }
+    let last_prompt = s.spans[n - 1u64].prompt_row
+    if span.prompt_row > last_prompt {
+        s.spans.push(clone_span(span))
+        return true
+    }
+    if span.prompt_row == last_prompt {
+        s.spans[n - 1u64] = clone_span(span)
+        return true
+    }
+    let at = lower_bound(s, span.prompt_row)
+    if at < n && s.spans[at].prompt_row == span.prompt_row {
+        s.spans[at] = clone_span(span)
+        return true
+    }
+    let next: Vec<CommandSpan> = []
+    let i: u64 = 0
+    while i < n {
+        if i == at { next.push(clone_span(span)) }
+        next.push(clone_span(s.spans[i]))
+        i += 1u64
+    }
+    if at == n { next.push(clone_span(span)) }
+    s.spans = move next
+    match s.current {
+        .Some(c) => if c >= at { s.current = .Some(c + 1u64) }
+        .None => {}
+    }
+    true
+}
+
+/// Status pill for a span: `RUNNING` while it runs, `OK` for exit code 0,
+/// `EXIT N` for any other reported code, empty when finished with no code.
+pub fn status_pill(span: CommandSpan) -> str {
+    if span.running { return "RUNNING" }
+    match span.exit_code {
+        .Some(0) => "OK"
+        .Some(n) => "EXIT ${n}"
+        .None => ""
+    }
+}
+
+/// The active scrolled-off command for a viewport whose first row is `top_row`:
+/// the last span whose prompt is strictly above `top_row` while `top_row` is still
+/// inside its output range. Binary search, O(log n) in the number of spans.
+/// `.None` when the prompt itself is visible, when the viewport sits in the gap
+/// after the span's output, or when nothing is tracked.
+pub fn active_index(s: TerminalSticky, top_row: u64) -> Option<u64> {
+    let past = lower_bound(s, top_row)
+    if past == 0u64 { return .None }
+    let idx = past - 1u64
+    if top_row > s.spans[idx].output_end_row { return .None }
+    .Some(idx)
+}
+
+priv fn is_continuation(b: u8) -> bool { b >= 128u8 && b <= 191u8 }
+
+/// Truncate `text` to at most `max_width` bytes, ending in `...` when it had to be
+/// cut. Never splits a UTF-8 sequence. `max_width` below 4 cuts without ellipsis.
+pub fn truncate_line(text: str, max_width: u64) -> str {
+    let n = text.len()
+    if max_width == 0u64 { return "" }
+    if n <= max_width { return text.clone() }
+    let cut = if max_width >= 4u64 { max_width - 3u64 } else { max_width }
+    let end = cut
+    while end > 0u64 && end < n && is_continuation(text.byte(end)) { end -= 1u64 }
+    if max_width >= 4u64 { "${text[0..end].clone()}..." } else { text[0..end].clone() }
+}
+
+/// Force an ellipsis onto an already-wrapped final line.
+priv fn force_ellipsis(line: str, max_width: u64) -> str {
+    if max_width >= 4u64 {
+        let keep = max_width - 3u64
+        let end = keep
+        if end > line.len() { end = line.len() }
+        while end > 0u64 && end < line.len() && is_continuation(line.byte(end)) { end -= 1u64 }
+        "${line[0..end].clone()}..."
+    } else {
+        truncate_line(line, max_width)
+    }
+}
+
+priv fn split_physical_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if text.byte(i) == 10u8 {
+            let end = i
+            if end > start && text.byte(end - 1u64) == 13u8 { end -= 1u64 }
+            out.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let end = n
+    if end > start && text.byte(end - 1u64) == 13u8 { end -= 1u64 }
+    out.push(text[start..end].clone())
+    out
+}
+
+priv fn wrap_line(line: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    if n == 0u64 {
+        out.push("")
+        return out
+    }
+    let start: u64 = 0
+    while start < n {
+        let end = start + width
+        if end > n { end = n }
+        while end > start && end < n && is_continuation(line.byte(end)) { end -= 1u64 }
+        if end == start { end = start + 1u64 }
+        out.push(line[start..end].clone())
+        start = end
+    }
+    out
+}
+
+/// Display lines for a command text: physical lines wrapped at `width`, capped at
+/// `max_lines` rows with the last kept row ellipsized when capped. Always at least
+/// one line (possibly empty) when `max_lines > 0`.
+pub fn display_lines(text: str, max_lines: u64, width: u64) -> Vec<str> {
+    if max_lines == 0u64 { return [] }
+    let w = if width == 0u64 { DEFAULT_STICKY_WIDTH } else { width }
+    let all: Vec<str> = []
+    let physical = split_physical_lines(text)
+    for line in physical {
+        for part in move wrap_line(line, w) {
+            all.push(part)
+        }
+    }
+    if all.len() <= max_lines { return all }
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < max_lines {
+        if i == max_lines - 1u64 {
+            kept.push(force_ellipsis(all[i].clone(), w))
+        } else {
+            kept.push(all[i].clone())
+        }
+        i += 1u64
+    }
+    kept
+}
+
+/// Pinned header for `top_row`, with an explicit line budget and wrap width. Hidden
+/// (`.None`) when the viewport has fewer than `MIN_VIEWPORT_ROWS` rows, when the
+/// budget is 0, when no command is scrolled off, or when the budget would leave no
+/// content row; the effective budget is also capped at `viewport_rows - 1`.
+pub fn header_with(s: TerminalSticky, top_row: u64, viewport_rows: u64, max_lines: u64, width: u64) -> Option<StickyHeader> {
+    if viewport_rows < MIN_VIEWPORT_ROWS { return .None }
+    if max_lines == 0u64 { return .None }
+    let at = active_index(s, top_row)
+    if at is .None { return .None }
+    let idx = match at {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let room = viewport_rows - 1u64
+    let budget = if max_lines < room { max_lines } else { room }
+    let sp = s.spans[idx]
+    let lines = display_lines(sp.command_text.clone(), budget, width)
+    .Some(StickyHeader {
+        index: idx,
+        lines,
+        pill: status_pill(clone_span(sp)),
+        running: sp.running,
+        exit_code: sp.exit_code,
+    })
+}
+
+/// Pinned header using the tracker's own `max_sticky_lines` budget.
+pub fn header(s: TerminalSticky, top_row: u64, viewport_rows: u64) -> Option<StickyHeader> {
+    header_with(s, top_row, viewport_rows, s.max_sticky_lines, DEFAULT_STICKY_WIDTH)
+}
+
+/// Just the pinned display lines for `top_row` (empty when hidden).
+pub fn sticky_lines(s: TerminalSticky, top_row: u64, viewport_rows: u64) -> Vec<str> {
+    match header(s, top_row, viewport_rows) {
+        .Some(h) => h.lines
+        .None => []
+    }
+}
+
+/// One-line rendering of a header: first display line with ` [PILL]` appended when
+/// the pill is non-empty.
+pub fn header_text(h: StickyHeader) -> str {
+    let first = if h.lines.is_empty() { "" } else { h.lines[0].clone() }
+    if h.pill.is_empty() { first } else { "${first} [${h.pill}]" }
+}
+
+/// Begin a running span at `prompt_row` with `text`; returns its sorted index.
+/// Output starts at the prompt row until `on_output` / OSC `C` advances it.
+pub fn begin_command(mut s: TerminalSticky, prompt_row: u64, text: str) -> u64 {
+    let span = CommandSpan {
+        prompt_row,
+        output_start_row: prompt_row,
+        output_end_row: prompt_row,
+        command_text: text.clone(),
+        exit_code: .None,
+        running: true,
+    }
+    let at = lower_bound(s, prompt_row)
+    add(mut s, span)
+    s.current = .Some(at)
+    at
+}
+
+/// Advance the running span at `index` so its output covers `row`.
+pub fn on_output(mut s: TerminalSticky, index: u64, row: u64) -> bool {
+    if index >= s.spans.len() { return false }
+    if row > s.spans[index].output_end_row { s.spans[index].output_end_row = row }
+    if s.spans[index].output_start_row < s.spans[index].prompt_row {
+        s.spans[index].output_start_row = s.spans[index].prompt_row
+    }
+    true
+}
+
+/// Finish the span at `index` at `row` with `exit_code`; clears `running`.
+pub fn finish_command(mut s: TerminalSticky, index: u64, row: u64, exit_code: Option<i32>) -> bool {
+    if index >= s.spans.len() { return false }
+    if row > s.spans[index].output_end_row { s.spans[index].output_end_row = row }
+    s.spans[index].exit_code = exit_code
+    s.spans[index].running = false
+    if s.current is .Some(c) && c == index { s.current = .None }
+    true
+}
+
+priv fn parse_exit_code(text: str) -> Option<i32> {
+    let n = text.len()
+    if n == 0u64 { return .None }
+    let neg = text.byte(0u64) == 45u8
+    let i: u64 = if text.byte(0u64) == 45u8 || text.byte(0u64) == 43u8 { 1u64 } else { 0u64 }
+    if i >= n { return .None }
+    let v: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        if v > 214_748_364u64 { return .None }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        if v > 2_147_483_648u64 { return .None }
+        i += 1u64
+    }
+    if neg {
+        if v == 2_147_483_648u64 { return .Some(-2_147_483_648i32) }
+        .Some((-v.to_i64()).to_i32())
+    } else {
+        if v > 2_147_483_647u64 { return .None }
+        .Some(v.to_i32())
+    }
+}
+
+/// Feed one OSC 133/633 payload (without the `ESC ]` introducer or terminator) at
+/// terminal row `row`: `B` starts a prompt span, `E;<text>` sets the command text,
+/// `C` marks output start, `D;<code>` finishes, `A` resets the in-progress command.
+/// Returns true when the payload was a recognized mark for a tracked span.
+pub fn on_osc(mut s: TerminalSticky, payload: str, row: u64) -> bool {
+    let n = payload.len()
+    if n < 5u64 { return false }
+    let num = payload[0..3].clone()
+    if num != "133" && num != "633" { return false }
+    if payload.byte(3u64) != 59u8 { return false }
+    let kind = payload.byte(4u64)
+    if kind == 65u8 {
+        s.current = .None
+        return true
+    }
+    if kind == 66u8 {
+        let _ = begin_command(mut s, row, "")
+        return true
+    }
+    let at = s.current
+    if at is .None { return false }
+    let idx = match at {
+        .Some(i) => i
+        .None => 0u64
+    }
+    if idx >= s.spans.len() { return false }
+    if kind == 69u8 {
+        if n >= 6u64 && payload.byte(5u64) == 59u8 {
+            s.spans[idx].command_text = if n > 6u64 { payload[6..n].clone() } else { "" }
+        }
+        return true
+    }
+    if kind == 67u8 {
+        s.spans[idx].output_start_row = row
+        if row > s.spans[idx].output_end_row { s.spans[idx].output_end_row = row }
+        s.spans[idx].running = true
+        return true
+    }
+    if kind == 68u8 {
+        let code: Option<i32> = if n > 6u64 && payload.byte(5u64) == 59u8 {
+            parse_exit_code(payload[6..n].clone())
+        } else {
+            .None
+        }
+        finish_command(mut s, idx, row, code)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Cross-platform terminal profiles
+// ---------------------------------------------------------------------------------------------
+
+/// Operating-system family a built-in profile set belongs to.
+@derive(Copy, Eq)
+pub enum OsKind {
+    Windows
+    MacOS
+    Linux
+}
+
+/// One environment variable override (`KEY=value`), applied over profile defaults.
+@derive(Eq)
+pub struct EnvVar {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+/// A shell profile: display name, program path, login/program args, default env,
+/// OS family, and tab badge (icon name + packed `0xRRGGBB` colour).
+pub struct ShellProfile {
+    pub name: str = ""
+    pub path: str = ""
+    pub args: Vec<str> = []
+    pub env: Vec<EnvVar> = []
+    pub os: OsKind = .Windows
+    pub icon: str = "terminal"
+    pub color: u32 = 0xCCCCCCu32
+}
+
+priv fn default_profile_env() -> Vec<EnvVar> {
+    let out: Vec<EnvVar> = []
+    out.push(EnvVar { key: "TERM_PROGRAM", value: "aorta-termpro" })
+    out
+}
+
+priv fn make_profile(name: str, path: str, args: Vec<str>, icon: str, color: u32, os: OsKind) -> ShellProfile {
+    let owned_args: Vec<str> = []
+    for a in args { owned_args.push(a.clone()) }
+    ShellProfile {
+        name: name.clone(),
+        path: path.clone(),
+        args: owned_args,
+        env: default_profile_env(),
+        os,
+        icon: icon.clone(),
+        color,
+    }
+}
+
+priv fn clone_profile(p: ShellProfile) -> ShellProfile {
+    let args: Vec<str> = []
+    for a in p.args { args.push(a.clone()) }
+    let env: Vec<EnvVar> = []
+    for e in p.env { env.push(EnvVar { key: e.key.clone(), value: e.value.clone() }) }
+    ShellProfile {
+        name: p.name.clone(),
+        path: p.path.clone(),
+        args,
+        env,
+        os: p.os,
+        icon: p.icon.clone(),
+        color: p.color,
+    }
+}
+
+priv fn default_name_for(os: OsKind) -> str {
+    match os {
+        .Windows => "PowerShell 7"
+        .MacOS => "zsh"
+        .Linux => "bash"
+    }
+}
+
+/// Built-in profile definitions for one OS family.
+pub fn builtin_profiles(os: OsKind) -> Vec<ShellProfile> {
+    let out: Vec<ShellProfile> = []
+    match os {
+        .Windows => {
+            out.push(make_profile("PowerShell 7", "pwsh", [], "powershell", 0x5391FEu32, os))
+            out.push(make_profile("Windows PowerShell", "powershell.exe", [], "powershell", 0x2C7CB0u32, os))
+            out.push(make_profile("Git Bash", "C:\\Program Files\\Git\\bin\\bash.exe", ["--login", "-i"], "git-branch", 0xF05033u32, os))
+            out.push(make_profile("Command Prompt", "cmd.exe", [], "terminal", 0xCCCCCCu32, os))
+            out.push(make_profile("WSL", "wsl.exe", [], "linux", 0xE95420u32, os))
+        }
+        .MacOS => {
+            out.push(make_profile("zsh", "/bin/zsh", [], "terminal", 0xFFFFFFu32, os))
+            out.push(make_profile("bash", "/bin/bash", ["--login"], "terminal", 0xE6C83Cu32, os))
+            out.push(make_profile("fish", "/usr/local/bin/fish", [], "fish", 0x4AAE9Bu32, os))
+        }
+        .Linux => {
+            out.push(make_profile("bash", "/bin/bash", ["--login"], "terminal", 0xE6C83Cu32, os))
+            out.push(make_profile("zsh", "/bin/zsh", [], "terminal", 0xFFFFFFu32, os))
+            out.push(make_profile("fish", "/usr/bin/fish", [], "fish", 0x4AAE9Bu32, os))
+            out.push(make_profile("sh", "/bin/sh", [], "terminal", 0x999999u32, os))
+        }
+    }
+    out
+}
+
+/// Registry of shell profiles (`std.Storable`): the built-ins for one OS plus any
+/// custom profiles the user registered, and the chosen default profile name.
+pub struct ProfileRegistry {
+    profiles: Vec<ShellProfile> = []
+    pub default_name: str = ""
+}
+
+/// An empty registry (no profiles, no default).
+pub fn ProfileRegistry.new() -> ProfileRegistry {
+    ProfileRegistry { profiles: [], default_name: "" }
+}
+
+/// A registry pre-loaded with the built-in profiles for `os`, defaulting to that
+/// OS's preferred shell (PowerShell 7 / zsh / bash).
+pub fn ProfileRegistry.for_os(os: OsKind) -> ProfileRegistry {
+    ProfileRegistry { profiles: builtin_profiles(os), default_name: default_name_for(os) }
+}
+
+/// Number of registered profiles.
+pub fn count_profiles(r: ProfileRegistry) -> u64 { r.profiles.len() }
+
+/// The profile registered under `name`, if any (exact, case-sensitive match).
+pub fn profile_named(r: ProfileRegistry, name: str) -> Option<ShellProfile> {
+    let i: u64 = 0
+    while i < r.profiles.len() {
+        if r.profiles[i].name == name { return .Some(clone_profile(r.profiles[i])) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Registered profile names, in registration order.
+pub fn profile_names(r: ProfileRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < r.profiles.len() {
+        out.push(r.profiles[i].name.clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Register a custom profile. Returns true when it is new; registering a profile
+/// whose name already exists replaces the old definition in place and returns false.
+pub fn register(mut r: ProfileRegistry, profile: ShellProfile) -> bool {
+    let i: u64 = 0
+    while i < r.profiles.len() {
+        if r.profiles[i].name == profile.name {
+            r.profiles[i] = clone_profile(profile)
+            return false
+        }
+        i += 1u64
+    }
+    r.profiles.push(clone_profile(profile))
+    true
+}
+
+/// Remove the profile named `name`. Returns true when one was removed; removing the
+/// default clears the default selection.
+pub fn unregister(mut r: ProfileRegistry, name: str) -> bool {
+    let next: Vec<ShellProfile> = []
+    let removed: bool = false
+    let i: u64 = 0
+    while i < r.profiles.len() {
+        if r.profiles[i].name == name {
+            removed = true
+        } else {
+            next.push(clone_profile(r.profiles[i]))
+        }
+        i += 1u64
+    }
+    if removed {
+        r.profiles = move next
+        if r.default_name == name { r.default_name = "" }
+    }
+    removed
+}
+
+/// Select the default profile by name. Returns false (leaving the current default
+/// untouched) when no such profile is registered.
+pub fn set_default(mut r: ProfileRegistry, name: str) -> bool {
+    if profile_named(r, name) is .Some(_) {
+        r.default_name = name.clone()
+        return true
+    }
+    false
+}
+
+/// The default profile, if one is selected and still registered.
+pub fn default_profile(r: ProfileRegistry) -> Option<ShellProfile> {
+    if r.default_name.is_empty() { return .None }
+    profile_named(r, r.default_name.clone())
+}
+
+/// Resolve `name` to a profile: the named profile when given and known, otherwise
+/// the default profile. `.None` only when neither resolves.
+pub fn resolve(r: ProfileRegistry, name: Option<str>) -> Option<ShellProfile> {
+    match name {
+        .Some(n) => {
+            match profile_named(r, n) {
+                .Some(p) => .Some(p)
+                .None => default_profile(r)
+            }
+        }
+        .None => default_profile(r)
+    }
+}
+
+/// Merge environment overrides over a profile's default env: an override whose key
+/// matches a profile entry replaces its value in place; new keys append in override
+/// order.
+pub fn merged_env(profile: ShellProfile, overrides: Vec<EnvVar>) -> Vec<EnvVar> {
+    let out: Vec<EnvVar> = []
+    for e in profile.env { out.push(EnvVar { key: e.key.clone(), value: e.value.clone() }) }
+    for o in overrides {
+        let key = o.key.clone()
+        let value = o.value.clone()
+        let found: bool = false
+        let i: u64 = 0
+        while i < out.len() {
+            if out[i].key == key {
+                out[i].value = value.clone()
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found { out.push(EnvVar { key, value }) }
+    }
+    out
+}
+
+/// Full argv for launching `profile`: program path, then the profile's own args,
+/// then any caller-supplied extra args.
+pub fn argv(profile: ShellProfile, extra_args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(profile.path.clone())
+    for a in profile.args { out.push(a.clone()) }
+    for a in extra_args { out.push(a.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Editor-area & split terminal placement
+// ---------------------------------------------------------------------------------------------
+
+/// Where a terminal lives: the bottom panel, or inside an editor group (`group_id`
+/// is the editor group it was moved into).
+@derive(Copy, Eq)
+pub enum TerminalLocation {
+    Panel
+    EditorArea(u64)
+}
+
+/// Orientation of a split terminal group shared by its members.
+@derive(Copy, Eq)
+pub enum SplitAxis {
+    None
+    Horizontal
+    Vertical
+}
+
+/// One managed terminal: identity, title/profile, placement, its split group, and
+/// the colour/icon badge shown on its tab.
+pub struct TerminalEntry {
+    pub id: u64
+    pub title: str = ""
+    pub profile_name: str = ""
+    pub location: TerminalLocation = .Panel
+    pub split_group: u64 = 0
+    pub axis: SplitAxis = .None
+    pub color: u32 = 0u32
+    pub icon: str = ""
+}
+
+/// Colour/icon/text badge for a terminal tab.
+pub struct TerminalBadge {
+    pub color: u32 = 0u32
+    pub icon: str = ""
+    pub label: str = ""
+}
+
+priv fn clone_entry(e: TerminalEntry) -> TerminalEntry {
+    TerminalEntry {
+        id: e.id,
+        title: e.title.clone(),
+        profile_name: e.profile_name.clone(),
+        location: e.location,
+        split_group: e.split_group,
+        axis: e.axis,
+        color: e.color,
+        icon: e.icon.clone(),
+    }
+}
+
+/// Terminal placement state (`std.Storable`): every terminal across the panel and
+/// editor areas, split-group membership, and the focused terminal id.
+pub struct TerminalHostManager {
+    terminals: Vec<TerminalEntry> = []
+    pub focused: Option<u64> = .None
+    next_id: u64 = 1
+    next_split_group: u64 = 1
+}
+
+/// An empty manager (no terminals, nothing focused).
+pub fn TerminalHostManager.new() -> TerminalHostManager {
+    TerminalHostManager { terminals: [], focused: .None, next_id: 1u64, next_split_group: 1u64 }
+}
+
+/// Number of managed terminals.
+pub fn terminal_count(m: TerminalHostManager) -> u64 { m.terminals.len() }
+
+priv fn index_of_terminal(m: TerminalHostManager, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < m.terminals.len() {
+        if m.terminals[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// The terminal with `id`, if managed.
+pub fn terminal(m: TerminalHostManager, id: u64) -> Option<TerminalEntry> {
+    let at = index_of_terminal(m, id)
+    match at {
+        .Some(i) => .Some(clone_entry(m.terminals[i]))
+        .None => .None
+    }
+}
+
+/// Display title for a terminal: its custom title when set, else its profile name,
+/// else `terminal <id>`.
+pub fn display_title(entry: TerminalEntry) -> str {
+    if !entry.title.is_empty() { return entry.title.clone() }
+    if !entry.profile_name.is_empty() { return entry.profile_name.clone() }
+    "terminal ${entry.id}"
+}
+
+/// Badge (colour, icon, display title) for the terminal with `id`.
+pub fn badge(m: TerminalHostManager, id: u64) -> Option<TerminalBadge> {
+    let at = index_of_terminal(m, id)
+    match at {
+        .Some(i) => .Some(TerminalBadge {
+            color: m.terminals[i].color,
+            icon: m.terminals[i].icon.clone(),
+            label: display_title(clone_entry(m.terminals[i])),
+        })
+        .None => .None
+    }
+}
+
+/// Add a terminal at `location` with `profile_name` and initial `title` (empty
+/// falls back to the profile name). The new terminal takes focus. Returns its id.
+pub fn add_terminal(mut m: TerminalHostManager, title: str, profile_name: str, location: TerminalLocation) -> u64 {
+    let id = m.next_id
+    m.next_id += 1u64
+    let group = m.next_split_group
+    m.next_split_group += 1u64
+    m.terminals.push(TerminalEntry {
+        id,
+        title: title.clone(),
+        profile_name: profile_name.clone(),
+        location,
+        split_group: group,
+        axis: .None,
+        color: 0u32,
+        icon: "",
+    })
+    m.focused = .Some(id)
+    id
+}
+
+/// Rename a terminal. Returns true when the terminal exists.
+pub fn rename(mut m: TerminalHostManager, id: u64, title: str) -> bool {
+    let at = index_of_terminal(m, id)
+    match at {
+        .Some(i) => {
+            m.terminals[i].title = title.clone()
+            true
+        }
+        .None => false
+    }
+}
+
+/// Set a terminal's tab colour badge. Returns true when it exists.
+pub fn set_color(mut m: TerminalHostManager, id: u64, color: u32) -> bool {
+    let at = index_of_terminal(m, id)
+    match at {
+        .Some(i) => {
+            m.terminals[i].color = color
+            true
+        }
+        .None => false
+    }
+}
+
+/// Set a terminal's tab icon badge. Returns true when it exists.
+pub fn set_icon(mut m: TerminalHostManager, id: u64, icon: str) -> bool {
+    let at = index_of_terminal(m, id)
+    match at {
+        .Some(i) => {
+            m.terminals[i].icon = icon.clone()
+            true
+        }
+        .None => false
+    }
+}
+
+/// Location of a terminal, if managed.
+pub fn location_of(m: TerminalHostManager, id: u64) -> Option<TerminalLocation> {
+    let at = index_of_terminal(m, id)
+    match at {
+        .Some(i) => .Some(m.terminals[i].location)
+        .None => .None
+    }
+}
+
+/// Ids of terminals at `location`, in insertion order.
+pub fn terminals_at(m: TerminalHostManager, location: TerminalLocation) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < m.terminals.len() {
+        if m.terminals[i].location == location { out.push(m.terminals[i].id) }
+        i += 1u64
+    }
+    out
+}
+
+/// Number of terminals at `location`.
+pub fn count_at(m: TerminalHostManager, location: TerminalLocation) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < m.terminals.len() {
+        if m.terminals[i].location == location { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+/// Move a terminal to `dest` (Panel <-> EditorArea or between editor groups).
+/// Returns true when the terminal exists and the location actually changed; focus
+/// and split-group membership are preserved.
+pub fn move_terminal(mut m: TerminalHostManager, id: u64, dest: TerminalLocation) -> bool {
+    let at = index_of_terminal(m, id)
+    match at {
+        .Some(i) => {
+            if m.terminals[i].location == dest { return false }
+            m.terminals[i].location = dest
+            true
+        }
+        .None => false
+    }
+}
+
+/// Move a terminal back into the bottom panel.
+pub fn move_to_panel(mut m: TerminalHostManager, id: u64) -> bool {
+    move_terminal(mut m, id, .Panel)
+}
+
+/// Move a terminal into editor group `editor_group`.
+pub fn move_to_editor(mut m: TerminalHostManager, id: u64, editor_group: u64) -> bool {
+    move_terminal(mut m, id, .EditorArea(editor_group))
+}
+
+/// Split group id of a terminal, if managed.
+pub fn split_group_of(m: TerminalHostManager, id: u64) -> Option<u64> {
+    let at = index_of_terminal(m, id)
+    match at {
+        .Some(i) => .Some(m.terminals[i].split_group)
+        .None => .None
+    }
+}
+
+priv fn count_in_group(m: TerminalHostManager, group: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < m.terminals.len() {
+        if m.terminals[i].split_group == group { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+/// Ids sharing a split group with `id` (including `id` itself), insertion ordered.
+pub fn group_members(m: TerminalHostManager, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let group = split_group_of(m, id)
+    if group is .None { return out }
+    let g = match group {
+        .Some(v) => v
+        .None => 0u64
+    }
+    let i: u64 = 0
+    while i < m.terminals.len() {
+        if m.terminals[i].split_group == g { out.push(m.terminals[i].id) }
+        i += 1u64
+    }
+    out
+}
+
+/// True when the terminal shares its split group with at least one other terminal.
+pub fn is_split(m: TerminalHostManager, id: u64) -> bool {
+    group_members(m, id).len() > 1u64
+}
+
+/// Split the terminal `id` along `axis` (`.Horizontal` or `.Vertical`): creates a
+/// sibling terminal with the same profile and location in the same split group,
+/// takes focus, and returns the new id. The whole group's axis is set to `axis`.
+/// `.None` when `id` is unknown or `axis` is `.None`.
+pub fn split_terminal(mut m: TerminalHostManager, id: u64, axis: SplitAxis) -> Option<u64> {
+    if axis is .None { return .None }
+    let at = index_of_terminal(m, id)
+    if at is .None { return .None }
+    let src = match at {
+        .Some(i) => clone_entry(m.terminals[i])
+        .None => TerminalEntry { id: 0u64 }
+    }
+    // Point every existing member of the group at the new axis.
+    let i: u64 = 0
+    while i < m.terminals.len() {
+        if m.terminals[i].split_group == src.split_group { m.terminals[i].axis = axis }
+        i += 1u64
+    }
+    let new_id = m.next_id
+    m.next_id += 1u64
+    m.terminals.push(TerminalEntry {
+        id: new_id,
+        title: "",
+        profile_name: src.profile_name.clone(),
+        location: src.location,
+        split_group: src.split_group,
+        axis,
+        color: src.color,
+        icon: src.icon.clone(),
+    })
+    m.focused = .Some(new_id)
+    .Some(new_id)
+}
+
+/// Take a terminal out of its split group into a fresh solo group. Returns true
+/// when it was split; a remaining sole member of the old group becomes unsplit too.
+pub fn unsplit_terminal(mut m: TerminalHostManager, id: u64) -> bool {
+    let at = index_of_terminal(m, id)
+    if at is .None { return false }
+    let idx = match at {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let old_group = m.terminals[idx].split_group
+    if count_in_group(m, old_group) < 2u64 { return false }
+    let fresh = m.next_split_group
+    m.next_split_group += 1u64
+    m.terminals[idx].split_group = fresh
+    m.terminals[idx].axis = .None
+    if count_in_group(m, old_group) == 1u64 {
+        let i: u64 = 0
+        while i < m.terminals.len() {
+            if m.terminals[i].split_group == old_group { m.terminals[i].axis = .None }
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// Axis of a terminal's split group (`.None` when solo or unknown).
+pub fn axis_of(m: TerminalHostManager, id: u64) -> SplitAxis {
+    let at = index_of_terminal(m, id)
+    match at {
+        .Some(i) => m.terminals[i].axis
+        .None => .None
+    }
+}
+
+/// Focus the terminal `id`. Returns true when it exists.
+pub fn focus(mut m: TerminalHostManager, id: u64) -> bool {
+    if index_of_terminal(m, id) is .Some(_) {
+        m.focused = .Some(id)
+        return true
+    }
+    false
+}
+
+/// Focused terminal id, if any.
+pub fn focused_id(m: TerminalHostManager) -> Option<u64> { m.focused }
+
+/// Cycle focus to the next terminal in insertion order, wrapping at the end.
+/// With nothing focused (or when focus is stale) the first terminal is focused.
+pub fn focus_next(mut m: TerminalHostManager) -> Option<u64> {
+    if m.terminals.is_empty() {
+        m.focused = .None
+        return .None
+    }
+    let at = index_of_terminal(m, match m.focused {
+        .Some(v) => v
+        .None => 0u64
+    })
+    let next = match at {
+        .Some(i) => {
+            if i + 1u64 >= m.terminals.len() { 0u64 } else { i + 1u64 }
+        }
+        .None => 0u64
+    }
+    let id = m.terminals[next].id
+    m.focused = .Some(id)
+    .Some(id)
+}
+
+/// Cycle focus to the previous terminal in insertion order, wrapping at the start.
+/// With nothing focused (or when focus is stale) the last terminal is focused.
+pub fn focus_prev(mut m: TerminalHostManager) -> Option<u64> {
+    if m.terminals.is_empty() {
+        m.focused = .None
+        return .None
+    }
+    let at = index_of_terminal(m, match m.focused {
+        .Some(v) => v
+        .None => 0u64
+    })
+    let prev = match at {
+        .Some(i) => {
+            if i == 0u64 { m.terminals.len() - 1u64 } else { i - 1u64 }
+        }
+        .None => m.terminals.len() - 1u64
+    }
+    let id = m.terminals[prev].id
+    m.focused = .Some(id)
+    .Some(id)
+}
+
+/// Remove (kill) a terminal. Returns true when it existed. If it held focus, focus
+/// moves to the next terminal, else the previous, else nothing. A split group left
+/// with a single member becomes unsplit (axis `.None`).
+pub fn kill_terminal(mut m: TerminalHostManager, id: u64) -> bool {
+    let at = index_of_terminal(m, id)
+    if at is .None { return false }
+    let idx = match at {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let was_focused = match m.focused {
+        .Some(f) => f == id
+        .None => false
+    }
+    let old_group = m.terminals[idx].split_group
+    let next: Vec<TerminalEntry> = []
+    let i: u64 = 0
+    while i < m.terminals.len() {
+        if i != idx { next.push(clone_entry(m.terminals[i])) }
+        i += 1u64
+    }
+    m.terminals = move next
+    if count_in_group(m, old_group) == 1u64 {
+        let j: u64 = 0
+        while j < m.terminals.len() {
+            if m.terminals[j].split_group == old_group { m.terminals[j].axis = .None }
+            j += 1u64
+        }
+    }
+    if was_focused {
+        if m.terminals.is_empty() {
+            m.focused = .None
+        } else if idx < m.terminals.len() {
+            m.focused = .Some(m.terminals[idx].id)
+        } else {
+            m.focused = .Some(m.terminals[m.terminals.len() - 1u64].id)
+        }
+    }
+    true
+}

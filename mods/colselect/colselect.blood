@@ -1,0 +1,1073 @@
+/// Rectangular column/box selection and multi-cursor text transform engine for Aorta.
+///
+/// Features:
+/// - Single-pass rectangular column/box selection with accurate tab-stop visual column expansion,
+///   UTF-8 / extended-grapheme safety, CRLF/LF/CR safety, and optional virtual-space padding.
+/// - Incremental Shift+Alt+Up/Down/Left/Right box expansion & contraction.
+/// - Conversion of rectangular selections into sorted multi-cursor spans.
+/// - Multi-cursor transforms: numbered sequence insertion (`insert_sequence`), minimal cursor
+///   column alignment (`align_cursors`), single-pass line sorting & deduplication preserving
+///   CRLF/LF/CR endings (`sort_lines_unique`), line reversal (`reverse_lines`), and multi-selection
+///   transpose/rotation (`transpose_selections`).
+///
+/// Every exported type contains only scalar types, `str`, and `Vec`, so all of them satisfy
+/// `std.Storable`.
+namespace aorta.colselect
+
+/// Default number of visual columns between tab stops.
+pub const DEFAULT_TAB_SIZE: u64 = 4
+
+/// Configuration for column/box selection calculations.
+/// `tab_size` of `0` is normalised to `1` by every function in this module.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub tab_size: u64 = DEFAULT_TAB_SIZE
+    pub virtual_space: bool = true
+}
+
+/// Constructs a normalised `Config` where `tab_size` is guaranteed to be at least `1`.
+pub fn Config.new(tab_size: u64, virtual_space: bool) -> Config {
+    Config {
+        tab_size: if tab_size == 0 { 1 } else { tab_size }
+        virtual_space: virtual_space
+    }
+}
+
+priv fn effective_tab_size(tab_size: u64) -> u64 {
+    if tab_size == 0 { 1 } else { tab_size }
+}
+
+/// Direction for incremental Shift+Alt+Arrow box expansion or contraction.
+@derive(Copy, Eq, Show)
+pub enum BoxDirection {
+    Up
+    Down
+    Left
+    Right
+}
+
+/// Rectangular selection defined by fixed anchor and moving active visual coordinates.
+/// Rows are 0-based; columns are 0-based visual display columns (after tab expansion).
+@derive(Copy, Eq, Show)
+pub struct BoxSelection {
+    pub anchor_line: u64
+    pub anchor_col: u64
+    pub active_line: u64
+    pub active_col: u64
+}
+
+/// Construct a new rectangular selection.
+pub fn BoxSelection.new(anchor_line: u64, anchor_col: u64, active_line: u64, active_col: u64) -> BoxSelection {
+    BoxSelection {
+        anchor_line: anchor_line
+        anchor_col: anchor_col
+        active_line: active_line
+        active_col: active_col
+    }
+}
+
+/// Construct a zero-width box selection (a single caret) at `(line, col)`.
+pub fn BoxSelection.collapsed(line: u64, col: u64) -> BoxSelection {
+    BoxSelection {
+        anchor_line: line
+        anchor_col: col
+        active_line: line
+        active_col: col
+    }
+}
+
+/// Topmost (smallest) 0-based line index of the rectangle.
+pub fn BoxSelection.top(s: BoxSelection) -> u64 {
+    if s.anchor_line < s.active_line { s.anchor_line } else { s.active_line }
+}
+
+/// Bottommost (largest) 0-based line index of the rectangle.
+pub fn BoxSelection.bottom(s: BoxSelection) -> u64 {
+    if s.anchor_line > s.active_line { s.anchor_line } else { s.active_line }
+}
+
+/// Leftmost (smallest) visual column of the rectangle (inclusive).
+pub fn BoxSelection.left(s: BoxSelection) -> u64 {
+    if s.anchor_col < s.active_col { s.anchor_col } else { s.active_col }
+}
+
+/// Rightmost (largest) visual column of the rectangle (exclusive).
+pub fn BoxSelection.right(s: BoxSelection) -> u64 {
+    if s.anchor_col > s.active_col { s.anchor_col } else { s.active_col }
+}
+
+/// Number of lines spanned by the rectangle (inclusive of both endpoints).
+pub fn BoxSelection.line_count(s: BoxSelection) -> u64 {
+    s.bottom() - s.top() + 1
+}
+
+/// Visual column width of the rectangle.
+pub fn BoxSelection.width(s: BoxSelection) -> u64 {
+    s.right() - s.left()
+}
+
+/// True when the rectangle has zero width (a vertical column of carets).
+pub fn BoxSelection.is_empty(s: BoxSelection) -> bool {
+    s.width() == 0
+}
+
+/// Per-line byte range computed from a rectangular column/box selection.
+///
+/// `start_byte` and `end_byte` are UTF-8 byte offsets into the source document on extended
+/// grapheme boundaries (never splitting a multi-byte scalar, combining sequence, or CRLF pair).
+/// When `virtual_space` is enabled and the box right edge (or caret column) lies past the line's
+/// visual width, `pad_spaces` gives the number of trailing spaces required past end-of-line to
+/// reach that visual column.
+@derive(Copy, Eq, Show)
+pub struct LineSelection {
+    pub line: u64
+    pub start_byte: u64
+    pub end_byte: u64
+    pub pad_spaces: u64
+    pub line_width: u64
+    pub is_virtual: bool
+}
+
+/// Directed multi-cursor span converted from a `LineSelection`.
+@derive(Copy, Eq, Show)
+pub struct CursorSpan {
+    pub line: u64
+    pub start_byte: u64
+    pub end_byte: u64
+    pub pad_spaces: u64
+    pub anchor_byte: u64
+    pub active_byte: u64
+}
+
+/// A minimal space-padding edit to align a cursor to `target_col`.
+@derive(Copy, Eq, Show)
+pub struct AlignEdit {
+    pub line: u64
+    pub col: u64
+    pub target_col: u64
+    pub insert_spaces: u64
+}
+
+/// Result of `align_cursors`: the target visual column and minimal padding edits.
+@derive(Eq)
+pub struct AlignResult {
+    pub target_col: u64
+    pub edits: Vec<AlignEdit>
+}
+
+@derive(Copy, Eq, Show)
+priv enum LineTerm {
+    Lf
+    CrLf
+    Cr
+    None
+}
+
+@derive(Copy)
+priv struct LineSlice {
+    lo: u64
+    hi: u64
+    term: LineTerm
+}
+
+/// Visual width in columns of the grapheme cluster `cluster` starting at visual column `col`.
+priv fn cluster_width(cluster: str, col: u64, tab_size: u64) -> u64 {
+    let first = cluster.byte(0)
+    if first == 9u8 { return tab_size - (col % tab_size) }
+    if first < 128u8 { return 1 }
+    let w = cluster.str_width()
+    if w == 0 { 1 } else { w }
+}
+
+/// Advance one grapheme cluster from `i` inside `text[..end]` using an ASCII fast path.
+/// Returns `(next_byte_offset, visual_cols)`.
+priv fn step_cluster(text: str, i: u64, end: u64, col: u64, tab_size: u64) -> (u64, u64) {
+    let b = text.byte(i)
+    if b < 128u8 {
+        if i + 1 >= end || text.byte(i + 1) < 128u8 {
+            let w: u64 = if b == 9u8 { tab_size - (col % tab_size) } else { 1 }
+            return (i + 1, w)
+        }
+    }
+    let next = std.text.next_grapheme(text, i)
+    let stop = if next <= end { next } else { end }
+    let w = cluster_width(text[i..stop], col, tab_size)
+    (stop, w)
+}
+
+/// Visual column width of a single line (stops at the first `\r` or `\n`).
+pub fn visual_width(line_text: str, tab_size: u64) -> u64 {
+    let tab = effective_tab_size(tab_size)
+    let n = line_text.len()
+    let end = n
+    let k: u64 = 0
+    while k < n {
+        let b = line_text.byte(k)
+        if b == 10u8 || b == 13u8 {
+            end = k
+            break
+        }
+        k += 1
+    }
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < end {
+        let (next, w) = step_cluster(line_text, i, end, col, tab)
+        col += w
+        i = next
+    }
+    col
+}
+
+/// Visual column of `byte_offset` within `line_text` (clamped to the line body and snapped left
+/// to a UTF-8 grapheme boundary).
+pub fn visual_col_of_byte(line_text: str, byte_offset: u64, tab_size: u64) -> u64 {
+    let tab = effective_tab_size(tab_size)
+    let n = line_text.len()
+    let end = n
+    let k: u64 = 0
+    while k < n {
+        let b = line_text.byte(k)
+        if b == 10u8 || b == 13u8 {
+            end = k
+            break
+        }
+        k += 1
+    }
+    let limit = if byte_offset < end { byte_offset } else { end }
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < limit {
+        let (next, w) = step_cluster(line_text, i, end, col, tab)
+        if next > limit { break }
+        col += w
+        i = next
+    }
+    col
+}
+
+/// Byte offset inside `line_text` (before any line break) corresponding to visual column
+/// `target_col`. For a tab or wide grapheme straddling `target_col`, picks the nearer boundary
+/// (ties go right). Columns past the line end return the line body length.
+pub fn byte_offset_for_col(line_text: str, target_col: u64, tab_size: u64) -> u64 {
+    let tab = effective_tab_size(tab_size)
+    let n = line_text.len()
+    let end = n
+    let k: u64 = 0
+    while k < n {
+        let b = line_text.byte(k)
+        if b == 10u8 || b == 13u8 {
+            end = k
+            break
+        }
+        k += 1
+    }
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < end {
+        let (next, w) = step_cluster(line_text, i, end, col, tab)
+        if col + w > target_col {
+            return if w > 1 && target_col - col >= (w + 1) / 2 { next } else { i }
+        }
+        col += w
+        i = next
+    }
+    end
+}
+
+/// Number of addressable lines in `text` for box selection.
+/// Consistent with editor line indexing: LF, CRLF, and lone CR end a line, and a trailing
+/// terminator leaves an empty final line. `""` has 1 empty line (line 0).
+pub fn line_count(text: str) -> u64 {
+    let count: u64 = 1
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 10u8 {
+            count += 1
+            i += 1
+        } else if b == 13u8 {
+            count += 1
+            if i + 1 < n && text.byte(i + 1) == 10u8 { i += 2 } else { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+/// Compute one line's `LineSelection` directly within `text[start..end)`.
+priv fn compute_line_selection(
+    text: str,
+    line: u64,
+    start: u64,
+    end: u64,
+    left: u64,
+    right: u64,
+    tab: u64,
+    virtual_space: bool
+) -> LineSelection {
+    let lo: u64 = end
+    let hi: u64 = end
+    let have_lo = false
+    let have_hi = false
+    let zero_width = left == right
+    let i = start
+    let col: u64 = 0
+
+    while i < end {
+        if !zero_width && !have_hi && col >= right {
+            hi = i
+            have_hi = true
+        }
+        let (next, w) = step_cluster(text, i, end, col, tab)
+        if zero_width {
+            if !have_lo && col + w > left {
+                lo = if w > 1 && left - col >= (w + 1) / 2 { next } else { i }
+                hi = lo
+                have_lo = true
+            }
+        } else if !have_lo && col + w > left {
+            lo = i
+            have_lo = true
+        }
+        col += w
+        i = next
+    }
+
+    let line_w = col
+    let is_virt = virtual_space && right > line_w
+    let pad: u64 = if is_virt { right - line_w } else { 0 }
+    LineSelection {
+        line: line
+        start_byte: lo
+        end_byte: hi
+        pad_spaces: pad
+        line_width: line_w
+        is_virtual: is_virt
+    }
+}
+
+/// Compute per-line byte ranges `(line, start_byte, end_byte, pad_spaces, line_width, is_virtual)`
+/// for a rectangular column/box selection in a single linear pass over `text`.
+///
+/// - Zero intermediate line-index allocation.
+/// - Pre-sizes the output vector to `bottom - top + 1` (clamped to the document's last line).
+/// - Stops scanning immediately after line `bottom`.
+/// - Safe on UTF-8 multi-byte characters, combining sequences, tabs, LF, CRLF, and lone CR.
+pub fn compute_box_selection(text: str, sel: BoxSelection, cfg: Config) -> Vec<LineSelection> {
+    let tab = effective_tab_size(cfg.tab_size)
+    let top = sel.top()
+    let bottom = sel.bottom()
+    let left = sel.left()
+    let right = sel.right()
+    let expected = bottom - top + 1
+    let out: Vec<LineSelection> = Vec.with_capacity<LineSelection>(expected)
+
+    let n = text.len()
+    let i: u64 = 0
+    let line_start: u64 = 0
+    let line_idx: u64 = 0
+
+    while i < n {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            if line_idx >= top {
+                out.push(compute_line_selection(
+                    text, line_idx, line_start, i, left, right, tab, cfg.virtual_space
+                ))
+                if line_idx == bottom {
+                    return out
+                }
+            }
+            if b == 13u8 && i + 1 < n && text.byte(i + 1) == 10u8 {
+                i += 2
+            } else {
+                i += 1
+            }
+            line_start = i
+            line_idx += 1
+        } else {
+            i += 1
+        }
+    }
+
+    // Final line (either non-empty without terminator, or empty trailing line after terminator).
+    if line_idx >= top && line_idx <= bottom {
+        out.push(compute_line_selection(
+            text, line_idx, line_start, n, left, right, tab, cfg.virtual_space
+        ))
+    }
+
+    // If selection started past the last line, clamp to the final line like standard editors.
+    if out.len() == 0 {
+        out.push(compute_line_selection(
+            text, line_idx, line_start, n, left, right, tab, cfg.virtual_space
+        ))
+    }
+    out
+}
+
+/// Convenience wrapper computing a rectangular selection from raw coordinates.
+pub fn compute_box_selection_coords(
+    text: str,
+    anchor_line: u64,
+    anchor_col: u64,
+    active_line: u64,
+    active_col: u64,
+    tab_size: u64,
+    virtual_space: bool
+) -> Vec<LineSelection> {
+    let sel = BoxSelection.new(anchor_line, anchor_col, active_line, active_col)
+    let cfg = Config.new(tab_size, virtual_space)
+    compute_box_selection(text, sel, cfg)
+}
+
+/// Incrementally expand or contract `sel` by `step` lines/columns in `dir`
+/// (Shift+Alt+Up/Down/Left/Right), keeping `anchor` fixed and clamping `active_line` to
+/// `[0, max_line]` and `active_col` to `[0, u64::MAX]`.
+pub fn extend_box_selection(sel: BoxSelection, dir: BoxDirection, step: u64, max_line: u64) -> BoxSelection {
+    let line = if sel.active_line <= max_line { sel.active_line } else { max_line }
+    let col = sel.active_col
+    let max_u64: u64 = 0xffff_ffff_ffff_ffffu64
+    let new_line = line
+    let new_col = col
+    match dir {
+        .Up => {
+            new_line = if step >= line { 0 } else { line - step }
+        }
+        .Down => {
+            new_line = if step > max_line - line { max_line } else { line + step }
+        }
+        .Left => {
+            new_col = if step >= col { 0 } else { col - step }
+        }
+        .Right => {
+            new_col = if step > max_u64 - col { max_u64 } else { col + step }
+        }
+    }
+    BoxSelection {
+        anchor_line: sel.anchor_line
+        anchor_col: sel.anchor_col
+        active_line: new_line
+        active_col: new_col
+    }
+}
+
+/// Single-cell incremental step (Shift+Alt+Arrow by 1 line or 1 visual column).
+pub fn step_box_selection(sel: BoxSelection, dir: BoxDirection, max_line: u64) -> BoxSelection {
+    extend_box_selection(sel, dir, 1, max_line)
+}
+
+/// Shift+Alt+Arrow step clamped to the actual line count of `text`.
+pub fn extend_box_selection_in_text(text: str, sel: BoxSelection, dir: BoxDirection, step: u64) -> BoxSelection {
+    let count = line_count(text)
+    let max_line = if count > 0 { count - 1 } else { 0 }
+    extend_box_selection(sel, dir, step, max_line)
+}
+
+/// Convert `LineSelection` entries into sorted multi-cursor spans, preserving selection direction
+/// (`anchor_col <= active_col` vs reversed).
+pub fn to_cursor_spans(sel: BoxSelection, selections: Vec<LineSelection>) -> Vec<CursorSpan> {
+    let n = selections.len()
+    let forward = sel.anchor_col <= sel.active_col
+    let spans: Vec<CursorSpan> = Vec.with_capacity<CursorSpan>(n)
+    let i: u64 = 0
+    while i < n {
+        let s = selections[i]
+        let anchor_b = if forward { s.start_byte } else { s.end_byte }
+        let active_b = if forward { s.end_byte } else { s.start_byte }
+        spans.push(CursorSpan {
+            line: s.line
+            start_byte: s.start_byte
+            end_byte: s.end_byte
+            pad_spaces: s.pad_spaces
+            anchor_byte: anchor_b
+            active_byte: active_b
+        })
+        i += 1
+    }
+    // `compute_box_selection` produces rows already sorted ascending by line/offset;
+    // sort defensively with stable bottom-up merge sort only if out of order.
+    let sorted = true
+    let k: u64 = 1
+    while k < n {
+        let prev = spans[k - 1]
+        let cur = spans[k]
+        if prev.start_byte > cur.start_byte || (prev.start_byte == cur.start_byte && prev.line > cur.line) {
+            sorted = false
+            break
+        }
+        k += 1
+    }
+    if sorted { return spans }
+
+    let buf: Vec<CursorSpan> = Vec.with_capacity<CursorSpan>(n)
+    let j: u64 = 0
+    while j < n { buf.push(spans[j]); j += 1 }
+    let width: u64 = 1
+    while width < n {
+        let base: u64 = 0
+        while base < n {
+            let mid = if base + width < n { base + width } else { n }
+            let hi = if base + 2 * width < n { base + 2 * width } else { n }
+            let l = base
+            let r = mid
+            let w = base
+            while l < mid && r < hi {
+                let sl = spans[l]
+                let sr = spans[r]
+                let take_right = sr.start_byte < sl.start_byte ||
+                    (sr.start_byte == sl.start_byte && sr.line < sl.line)
+                if take_right {
+                    buf[w] = sr
+                    r += 1
+                } else {
+                    buf[w] = sl
+                    l += 1
+                }
+                w += 1
+            }
+            while l < mid { buf[w] = spans[l]; l += 1; w += 1 }
+            while r < hi { buf[w] = spans[r]; r += 1; w += 1 }
+            base += 2 * width
+        }
+        let c: u64 = 0
+        while c < n { spans[c] = buf[c]; c += 1 }
+        width *= 2
+    }
+    spans
+}
+
+/// Compute a rectangular selection and convert it directly into sorted multi-cursor spans.
+pub fn box_to_cursor_spans(text: str, sel: BoxSelection, cfg: Config) -> Vec<CursorSpan> {
+    let rows = compute_box_selection(text, sel, cfg)
+    to_cursor_spans(sel, rows)
+}
+
+priv fn push_spaces(mut b: std.text.Builder, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        b.push_byte(32u8)
+        i += 1
+    }
+}
+
+/// Extract each row's selected text, padded on the right with `pad_spaces` spaces.
+pub fn extract_box_lines(text: str, selections: Vec<LineSelection>) -> Vec<str> {
+    let n = selections.len()
+    let out: Vec<str> = Vec.with_capacity<str>(n)
+    let i: u64 = 0
+    while i < n {
+        let s = selections[i]
+        let slice_len = if s.end_byte > s.start_byte { s.end_byte - s.start_byte } else { 0 }
+        let b: std.text.Builder = std.text.Builder.with_capacity(slice_len + s.pad_spaces)
+        if slice_len > 0 { b.push_str(text[s.start_byte..s.end_byte]) }
+        if s.pad_spaces > 0 { push_spaces(mut b, s.pad_spaces) }
+        out.push(b.finish())
+        i += 1
+    }
+    out
+}
+
+/// Extract the rectangular selection as a single `\n`-joined string, with virtual space padding.
+pub fn extract_box_text(text: str, selections: Vec<LineSelection>) -> str {
+    let n = selections.len()
+    if n == 0 { return "" }
+    let cap: u64 = n - 1
+    let i: u64 = 0
+    while i < n {
+        let s = selections[i]
+        if s.end_byte > s.start_byte { cap += s.end_byte - s.start_byte }
+        cap += s.pad_spaces
+        i += 1
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(cap)
+    i = 0
+    while i < n {
+        if i > 0 { b.push_byte(10u8) }
+        let s = selections[i]
+        if s.end_byte > s.start_byte { b.push_str(text[s.start_byte..s.end_byte]) }
+        if s.pad_spaces > 0 { push_spaces(mut b, s.pad_spaces) }
+        i += 1
+    }
+    b.finish()
+}
+
+// ============================================================================
+// Multi-Cursor Text Transforms
+// ============================================================================
+
+/// Format signed `value` as decimal with zero-padding to at least `pad_width` total characters.
+/// For negative numbers, the `-` sign precedes the zero-padded magnitude (e.g. `-1` with
+/// `pad_width = 3` becomes `"-01"`).
+priv fn format_padded_i64(value: i64, pad_width: u64) -> str {
+    let negative = value < 0i64
+    let mag: u64 = if negative {
+        (0i64 - (value + 1i64)).to_u64() + 1u64
+    } else {
+        value.to_u64()
+    }
+    // Extract digits in reverse order into a small pre-sized buffer.
+    let rev: Vec<u8> = Vec.with_capacity<u8>(20)
+    if mag == 0 {
+        rev.push(48u8)
+    } else {
+        let x = mag
+        while x > 0 {
+            rev.push((48u64 + (x % 10u64)).to_u8())
+            x = x / 10u64
+        }
+    }
+    let digit_count = rev.len()
+    let sign_len: u64 = if negative { 1 } else { 0 }
+    let min_digits = if pad_width > sign_len { pad_width - sign_len } else { 0 }
+    let zeros = if min_digits > digit_count { min_digits - digit_count } else { 0 }
+    let b: std.text.Builder = std.text.Builder.with_capacity(sign_len + zeros + digit_count)
+    if negative { b.push_byte(45u8) }
+    let z: u64 = 0
+    while z < zeros {
+        b.push_byte(48u8)
+        z += 1
+    }
+    let d = digit_count
+    while d > 0 {
+        d -= 1
+        b.push_byte(rev[d])
+    }
+    b.finish()
+}
+
+/// Generate a numbered sequence across `count` cursors: `start, start + step, ...`
+/// zero-padded to `pad_width` characters (e.g. `insert_sequence(3, 1, 1, 2)` -> `["01", "02", "03"]`,
+/// `insert_sequence(3, 10, 10, 0)` -> `["10", "20", "30"]`).
+@overflow(wrap)
+pub fn insert_sequence(count: u64, start: i64, step: i64, pad_width: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    let cur = start
+    let i: u64 = 0
+    while i < count {
+        out.push(format_padded_i64(cur, pad_width))
+        cur = cur + step
+        i += 1
+    }
+    out
+}
+
+/// Compute minimal space-padding edits to align all cursors `(lines[i], cols[i])` to the
+/// maximum visual column across all cursors.
+///
+/// Only non-zero padding edits are emitted, ordered by `(line, col)`. Multiple cursors on the
+/// same line account for the cumulative spaces inserted earlier on that line so later cursors
+/// are never over-padded.
+pub fn align_cursors(lines: Vec<u64>, cols: Vec<u64>) -> AlignResult {
+    let n = if lines.len() < cols.len() { lines.len() } else { cols.len() }
+    if n == 0 {
+        return AlignResult { target_col: 0, edits: Vec.with_capacity<AlignEdit>(0) }
+    }
+    let max_col: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if cols[i] > max_col { max_col = cols[i] }
+        i += 1
+    }
+
+    // Build sorted index order by (line, col) with O(n log n) stable bottom-up merge sort.
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    i = 0
+    while i < n { idx.push(i); i += 1 }
+    let sorted = true
+    let k: u64 = 1
+    while k < n {
+        if lines[k - 1] > lines[k] || (lines[k - 1] == lines[k] && cols[k - 1] > cols[k]) {
+            sorted = false
+            break
+        }
+        k += 1
+    }
+    if !sorted {
+        let buf: Vec<u64> = Vec.with_capacity<u64>(n)
+        i = 0
+        while i < n { buf.push(0); i += 1 }
+        let width: u64 = 1
+        while width < n {
+            let base: u64 = 0
+            while base < n {
+                let mid = if base + width < n { base + width } else { n }
+                let hi = if base + 2 * width < n { base + 2 * width } else { n }
+                let l = base
+                let r = mid
+                let w = base
+                while l < mid && r < hi {
+                    let il = idx[l]
+                    let ir = idx[r]
+                    let take_right = lines[ir] < lines[il] ||
+                        (lines[ir] == lines[il] && cols[ir] < cols[il])
+                    if take_right {
+                        buf[w] = ir
+                        r += 1
+                    } else {
+                        buf[w] = il
+                        l += 1
+                    }
+                    w += 1
+                }
+                while l < mid { buf[w] = idx[l]; l += 1; w += 1 }
+                while r < hi { buf[w] = idx[r]; r += 1; w += 1 }
+                base += 2 * width
+            }
+            i = 0
+            while i < n { idx[i] = buf[i]; i += 1 }
+            width *= 2
+        }
+    }
+
+    let edits: Vec<AlignEdit> = Vec.with_capacity<AlignEdit>(n)
+    let cur_line: u64 = 0
+    let line_shift: u64 = 0
+    let have_line = false
+    i = 0
+    while i < n {
+        let pos = idx[i]
+        let ln = lines[pos]
+        let cl = cols[pos]
+        if !have_line || ln != cur_line {
+            cur_line = ln
+            line_shift = 0
+            have_line = true
+        }
+        let eff_col = cl + line_shift
+        if eff_col < max_col {
+            let spaces = max_col - eff_col
+            edits.push(AlignEdit {
+                line: ln
+                col: cl
+                target_col: max_col
+                insert_spaces: spaces
+            })
+            line_shift += spaces
+        }
+        i += 1
+    }
+    AlignResult { target_col: max_col, edits: edits }
+}
+
+/// Build a string of `n` ASCII spaces.
+pub fn spaces(n: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(n)
+    push_spaces(mut b, n)
+    b.finish()
+}
+
+// ============================================================================
+// Single-Pass Line Parsing, Sorting, Deduplication & Reversal
+// ============================================================================
+
+priv fn estimate_lines(text: str) -> u64 {
+    let n = text.len()
+    if n == 0 { return 0 }
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 13u8 {
+            if i + 1 < n && text.byte(i + 1) == 10u8 { i += 2 } else { i += 1 }
+            count += 1
+        } else if b == 10u8 {
+            i += 1
+            count += 1
+        } else {
+            i += 1
+        }
+    }
+    let last = text.byte(n - 1)
+    if last != 10u8 && last != 13u8 { count += 1 }
+    count
+}
+
+priv fn parse_lines(text: str) -> Vec<LineSlice> {
+    let n = text.len()
+    if n == 0 { return Vec.with_capacity<LineSlice>(0) }
+    let est = estimate_lines(text)
+    let out: Vec<LineSlice> = Vec.with_capacity<LineSlice>(est)
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 10u8 {
+            out.push(LineSlice { lo: start, hi: i, term: .Lf })
+            i += 1
+            start = i
+        } else if b == 13u8 {
+            if i + 1 < n && text.byte(i + 1) == 10u8 {
+                out.push(LineSlice { lo: start, hi: i, term: .CrLf })
+                i += 2
+                start = i
+            } else {
+                out.push(LineSlice { lo: start, hi: i, term: .Cr })
+                i += 1
+                start = i
+            }
+        } else {
+            i += 1
+        }
+    }
+    if start < n {
+        out.push(LineSlice { lo: start, hi: n, term: .None })
+    }
+    out
+}
+
+priv fn term_byte_len(t: LineTerm) -> u64 {
+    match t {
+        .Lf => 1u64
+        .CrLf => 2u64
+        .Cr => 1u64
+        .None => 0u64
+    }
+}
+
+priv fn push_term(mut b: std.text.Builder, t: LineTerm) {
+    match t {
+        .Lf => b.push_byte(10u8)
+        .CrLf => { b.push_byte(13u8); b.push_byte(10u8) }
+        .Cr => b.push_byte(13u8)
+        .None => {}
+    }
+}
+
+priv fn fold_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Compare two line byte slices. ASCII-folds under `case_insensitive`, preserving non-ASCII
+/// UTF-8 byte order; equal keys compare `.Equal` so the stable merge sort preserves original
+/// input order for ties in both ascending and descending modes.
+priv fn cmp_line_slices(text: str, a: LineSlice, b: LineSlice, case_insensitive: bool) -> Ordering {
+    let alen = a.hi - a.lo
+    let blen = b.hi - b.lo
+    let limit = if alen < blen { alen } else { blen }
+    let i: u64 = 0
+    while i < limit {
+        let ba = text.byte(a.lo + i)
+        let bb = text.byte(b.lo + i)
+        let ca = if case_insensitive { fold_ascii(ba) } else { ba }
+        let cb = if case_insensitive { fold_ascii(bb) } else { bb }
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+        i += 1
+    }
+    if alen < blen { .Less } else if alen > blen { .Greater } else { .Equal }
+}
+
+priv fn comes_before(text: str, a: LineSlice, b: LineSlice, ascending: bool, case_insensitive: bool) -> bool {
+    let c = cmp_line_slices(text, a, b, case_insensitive)
+    if ascending { c is .Less } else { c is .Greater }
+}
+
+priv fn equal_lines(text: str, a: LineSlice, b: LineSlice, case_insensitive: bool) -> bool {
+    let alen = a.hi - a.lo
+    let blen = b.hi - b.lo
+    if alen != blen { return false }
+    let i: u64 = 0
+    while i < alen {
+        let ba = text.byte(a.lo + i)
+        let bb = text.byte(b.lo + i)
+        if case_insensitive {
+            if fold_ascii(ba) != fold_ascii(bb) { return false }
+        } else {
+            if ba != bb { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn merge_pass(
+    src: Vec<u64>,
+    mut dst: Vec<u64>,
+    text: str,
+    lines: Vec<LineSlice>,
+    n: u64,
+    width: u64,
+    ascending: bool,
+    case_insensitive: bool
+) {
+    let base: u64 = 0
+    while base < n {
+        let mid = if base + width < n { base + width } else { n }
+        let hi = if base + 2 * width < n { base + 2 * width } else { n }
+        let l = base
+        let r = mid
+        let w = base
+        while l < mid && r < hi {
+            let sl = lines[src[l]]
+            let sr = lines[src[r]]
+            if comes_before(text, sr, sl, ascending, case_insensitive) {
+                dst[w] = src[r]
+                r += 1
+            } else {
+                dst[w] = src[l]
+                l += 1
+            }
+            w += 1
+        }
+        while l < mid { dst[w] = src[l]; l += 1; w += 1 }
+        while r < hi { dst[w] = src[r]; r += 1; w += 1 }
+        base += 2 * width
+    }
+}
+
+/// Stable iterative bottom-up merge sort over line indices (zero recursion, zero string clones).
+priv fn sort_indices(mut idx: Vec<u64>, text: str, lines: Vec<LineSlice>, ascending: bool, case_insensitive: bool) {
+    let n = idx.len()
+    if n < 2 { return }
+    let dst: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    while i < n { dst.push(0); i += 1 }
+    let width: u64 = 1
+    let use_idx = true
+    while width < n {
+        if use_idx {
+            merge_pass(idx, mut dst, text, lines, n, width, ascending, case_insensitive)
+        } else {
+            merge_pass(dst, mut idx, text, lines, n, width, ascending, case_insensitive)
+        }
+        use_idx = !use_idx
+        width *= 2
+    }
+    if !use_idx {
+        i = 0
+        while i < n { idx[i] = dst[i]; i += 1 }
+    }
+}
+
+/// Assemble reordered lines back into a single pre-sized `std.text.Builder`, preserving slot line
+/// endings (CRLF/LF/CR) and the original trailing-newline presence.
+priv fn emit_reordered(text: str, lines: Vec<LineSlice>, kept: Vec<u64>) -> str {
+    let m = kept.len()
+    if m == 0 { return "" }
+    let orig_last_term = lines[lines.len() - 1].term
+
+    let total_bytes: u64 = 0
+    let prev_cr = false
+    let i: u64 = 0
+    while i < m {
+        let s = lines[kept[i]]
+        let len = s.hi - s.lo
+        total_bytes += len
+        if len > 0 { prev_cr = text.byte(s.hi - 1) == 13u8 }
+        let term = if i + 1 == m { orig_last_term } else { lines[i].term }
+        if term is .Lf && prev_cr { total_bytes += 1 }
+        total_bytes += term_byte_len(term)
+        if term is .Cr { prev_cr = true } else if term is .Lf || term is .CrLf { prev_cr = false }
+        i += 1
+    }
+
+    let out: std.text.Builder = std.text.Builder.with_capacity(total_bytes)
+    i = 0
+    while i < m {
+        let s = lines[kept[i]]
+        if s.hi > s.lo { out.push_str(text[s.lo..s.hi]) }
+        let term = if i + 1 == m { orig_last_term } else { lines[i].term }
+        // Prevent a lone CR body byte immediately before an LF terminator from fusing into CRLF.
+        if term is .Lf && out.len() > 0 && out.byte(out.len() - 1) == 13u8 {
+            out.push_byte(13u8)
+        }
+        push_term(mut out, term)
+        i += 1
+    }
+    out.finish()
+}
+
+/// Fast single-pass line sorting and optional deduplication preserving CRLF/LF/CR endings.
+///
+/// Pipeline:
+/// 1. Parse line slices (`lo`, `hi`, `term`) in one linear pass (zero per-line allocations).
+/// 2. Stable bottom-up merge sort over line indices (O(n log n), zero string clones).
+/// 3. Optional O(n) single-pass deduplication of adjacent equal lines.
+/// 4. Emit into a single exact-capacity `std.text.Builder`.
+pub fn sort_lines_unique(text: str, ascending: bool, case_insensitive: bool, dedupe: bool) -> str {
+    if text.len() == 0 { return "" }
+    let lines = parse_lines(text)
+    let n = lines.len()
+    if n == 0 { return "" }
+    if n == 1 { return text.clone() }
+
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    while i < n { idx.push(i); i += 1 }
+    sort_indices(mut idx, text, lines, ascending, case_insensitive)
+
+    let kept: Vec<u64> = if dedupe {
+        let u: Vec<u64> = Vec.with_capacity<u64>(n)
+        u.push(idx[0])
+        let k: u64 = 1
+        while k < n {
+            let prev = lines[u[u.len() - 1]]
+            let cur = lines[idx[k]]
+            if !equal_lines(text, prev, cur, case_insensitive) {
+                u.push(idx[k])
+            }
+            k += 1
+        }
+        u
+    } else {
+        idx
+    }
+    emit_reordered(text, lines, kept)
+}
+
+/// Reverse the order of lines in `text` while preserving CRLF/LF/CR endings and trailing newline.
+pub fn reverse_lines(text: str) -> str {
+    if text.len() == 0 { return "" }
+    let lines = parse_lines(text)
+    let n = lines.len()
+    if n <= 1 { return text.clone() }
+    let rev: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        rev.push(i)
+    }
+    emit_reordered(text, lines, rev)
+}
+
+/// Rotate/swap texts across multiple selections cleanly (right rotation by 1: the last selection
+/// moves to index 0, and every other selection shifts to the next index).
+/// For 2 selections, this swaps `[a, b]` -> `[b, a]`.
+pub fn transpose_selections(texts: Vec<str>) -> Vec<str> {
+    let n = texts.len()
+    let out: Vec<str> = Vec.with_capacity<str>(n)
+    if n == 0 { return out }
+    if n == 1 {
+        out.push(texts[0].clone())
+        return out
+    }
+    out.push(texts[n - 1].clone())
+    let i: u64 = 0
+    while i + 1 < n {
+        out.push(texts[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Left-rotate texts across multiple selections by 1 (`[a, b, c]` -> `[b, c, a]`).
+pub fn transpose_selections_left(texts: Vec<str>) -> Vec<str> {
+    let n = texts.len()
+    let out: Vec<str> = Vec.with_capacity<str>(n)
+    if n == 0 { return out }
+    if n == 1 {
+        out.push(texts[0].clone())
+        return out
+    }
+    let i: u64 = 1
+    while i < n {
+        out.push(texts[i].clone())
+        i += 1
+    }
+    out.push(texts[0].clone())
+    out
+}

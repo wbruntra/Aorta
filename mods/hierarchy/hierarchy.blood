@@ -1,0 +1,1489 @@
+/// VS Code / RSCode Call Hierarchy & Type Hierarchy Engine (`aorta.hierarchy`).
+///
+/// Provides:
+/// 1. Plain owned tree state (`HierarchyTree`, `std.Storable`) for Call Hierarchy
+///    (`.IncomingCalls`, `.OutgoingCalls`) and Type Hierarchy (`.Supertypes`, `.Subtypes`)
+///    with lazy expansion, `MAX_DEPTH = 32` cap, ancestor cycle detection (`is_cycle: true`),
+///    direction toggling, keyboard navigation, and virtualized flat `VisibleRow` projection.
+/// 2. LSP 3.17 JSON-RPC request builders and defensive response parsers for
+///    `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`,
+///    `callHierarchy/outgoingCalls`, `textDocument/prepareTypeHierarchy`,
+///    `typeHierarchy/supertypes`, and `typeHierarchy/subtypes`.
+namespace aorta.hierarchy
+
+/// Maximum tree depth allowed before further expansion is refused (root depth is 0).
+pub const MAX_DEPTH: u64 = 32
+
+/// LSP SymbolTag value indicating a deprecated symbol.
+pub const SYMBOL_TAG_DEPRECATED: u64 = 1
+
+// =============================================================================================
+// Core protocol data model
+
+/// Which hierarchy direction is active in a `HierarchyTree`.
+@derive(Copy, Eq, Show)
+pub enum HierarchyKind {
+    IncomingCalls
+    OutgoingCalls
+    Supertypes
+    Subtypes
+}
+
+/// True for call hierarchy modes (`.IncomingCalls` or `.OutgoingCalls`).
+pub fn HierarchyKind.is_call(k: HierarchyKind) -> bool {
+    match k {
+        .IncomingCalls | .OutgoingCalls => true
+        .Supertypes | .Subtypes => false
+    }
+}
+
+/// True for type hierarchy modes (`.Supertypes` or `.Subtypes`).
+pub fn HierarchyKind.is_type(k: HierarchyKind) -> bool {
+    !k.is_call()
+}
+
+/// Opposite direction within the same hierarchy family.
+pub fn HierarchyKind.opposite(k: HierarchyKind) -> HierarchyKind {
+    match k {
+        .IncomingCalls => .OutgoingCalls
+        .OutgoingCalls => .IncomingCalls
+        .Supertypes => .Subtypes
+        .Subtypes => .Supertypes
+    }
+}
+
+/// LSP request method name for resolving children in this direction.
+pub fn HierarchyKind.method(k: HierarchyKind) -> str {
+    match k {
+        .IncomingCalls => "callHierarchy/incomingCalls"
+        .OutgoingCalls => "callHierarchy/outgoingCalls"
+        .Supertypes => "typeHierarchy/supertypes"
+        .Subtypes => "typeHierarchy/subtypes"
+    }
+}
+
+/// LSP prepare method name for this hierarchy family.
+pub fn HierarchyKind.prepare_method(k: HierarchyKind) -> str {
+    if k.is_call() {
+        "textDocument/prepareCallHierarchy"
+    } else {
+        "textDocument/prepareTypeHierarchy"
+    }
+}
+
+/// Human-readable direction label for headers and toggles.
+pub fn HierarchyKind.label(k: HierarchyKind) -> str {
+    match k {
+        .IncomingCalls => "Incoming Calls"
+        .OutgoingCalls => "Outgoing Calls"
+        .Supertypes => "Supertypes"
+        .Subtypes => "Subtypes"
+    }
+}
+
+/// Stable storage string matching VS Code / RSCode defaultDirection values.
+pub fn HierarchyKind.storage_value(k: HierarchyKind) -> str {
+    match k {
+        .IncomingCalls => "incomingCalls"
+        .OutgoingCalls => "outgoingCalls"
+        .Supertypes => "supertypes"
+        .Subtypes => "subtypes"
+    }
+}
+
+/// Zero-based LSP position (`line`, `character`).
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub line: u64 = 0
+    pub character: u64 = 0
+}
+
+pub fn Position.new(line: u64, character: u64) -> Position {
+    Position { line, character }
+}
+
+/// Zero-based LSP half-open range (`start`..`end`).
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start: Position = Position { line: 0, character: 0 }
+    pub end: Position = Position { line: 0, character: 0 }
+}
+
+pub fn Range.new(start: Position, end: Position) -> Range {
+    Range { start, end }
+}
+
+pub fn Range.span(start_line: u64, start_char: u64, end_line: u64, end_char: u64) -> Range {
+    Range {
+        start: Position { line: start_line, character: start_char }
+        end: Position { line: end_line, character: end_char }
+    }
+}
+
+/// `CallHierarchyItem` / `TypeHierarchyItem`.
+@derive(Eq, Show)
+pub struct HierarchyItem {
+    pub name: str = ""
+    pub detail: str = ""
+    /// LSP `SymbolKind` integer (1..=26; 0 if unspecified).
+    pub kind: u64 = 0
+    pub uri: str = ""
+    pub range: Range = Range {}
+    pub selection_range: Range = Range {}
+    /// Optional LSP `SymbolTag` values (e.g. `1` for Deprecated).
+    pub tags: Vec<u64> = []
+    /// Optional serialized JSON for LSP `data?: LSPAny` preserved across round-trips.
+    pub data_json: Option<str> = .None
+}
+
+/// True when `tags` includes `SYMBOL_TAG_DEPRECATED` (1).
+pub fn HierarchyItem.is_deprecated(item: HierarchyItem) -> bool {
+    item.tags.contains(SYMBOL_TAG_DEPRECATED)
+}
+
+/// Call sites within a caller where a call occurs (`fromRanges` in LSP).
+@derive(Eq, Show)
+pub struct CallSite {
+    pub from_ranges: Vec<Range> = []
+}
+
+pub fn CallSite.new(from_ranges: Vec<Range>) -> CallSite {
+    CallSite { from_ranges: from_ranges.clone() }
+}
+
+pub fn CallSite.empty() -> CallSite {
+    CallSite { from_ranges: [] }
+}
+
+pub fn CallSite.count(cs: CallSite) -> u64 {
+    cs.from_ranges.len()
+}
+
+pub fn CallSite.primary(cs: CallSite) -> Option<Range> {
+    if cs.from_ranges.is_empty() { .None } else { .Some(cs.from_ranges[0]) }
+}
+
+/// Decoded `CallHierarchyIncomingCall` entry.
+@derive(Eq, Show)
+pub struct IncomingCall {
+    pub from: HierarchyItem
+    pub call_site: CallSite = CallSite {}
+}
+
+/// Decoded `CallHierarchyOutgoingCall` entry.
+@derive(Eq, Show)
+pub struct OutgoingCall {
+    pub to: HierarchyItem
+    pub call_site: CallSite = CallSite {}
+}
+
+/// Unified child entry fed into `HierarchyTree.set_children`.
+@derive(Eq, Show)
+pub struct HierarchyChild {
+    pub item: HierarchyItem
+    pub call_site: CallSite = CallSite {}
+}
+
+// =============================================================================================
+// Tree state, lazy expansion, cycle detection, and direction toggle
+
+/// Fetch state of a node's children.
+@derive(Copy, Eq, Show)
+pub enum LoadState {
+    Unloaded
+    Loading
+    Loaded
+}
+
+/// One node in a `HierarchyTree` arena.
+@derive(Eq, Show)
+pub struct HierarchyNode {
+    pub id: u64 = 0
+    pub item: HierarchyItem
+    pub call_site: CallSite = CallSite {}
+    pub parent: Option<u64> = .None
+    pub depth: u64 = 0
+    pub children: Vec<u64> = []
+    pub expanded: bool = false
+    pub load_state: LoadState = .Unloaded
+    pub is_cycle: bool = false
+}
+
+/// Result of calling `expand` or `toggle` on a node.
+@derive(Copy, Eq, Show)
+pub enum ExpandOutcome {
+    /// Children were already loaded and the node is now expanded.
+    Expanded
+    /// Node was collapsed.
+    Collapsed
+    /// Node transitioned to `.Loading` and needs an LSP child request.
+    NeedsFetch
+    /// An LSP request for this node is already in flight.
+    AlreadyLoading
+    /// Node was loaded and has zero children.
+    Leaf
+    /// Node cannot expand because it is a recursive cycle or at `MAX_DEPTH`.
+    Blocked
+    /// Node id was out of range.
+    Invalid
+}
+
+/// Jump target corresponding to the currently selected node.
+@derive(Eq, Show)
+pub struct JumpTarget {
+    pub uri: str
+    pub range: Range
+    pub selection_range: Range
+    pub call_site: CallSite
+}
+
+/// Lazy expandable Call Hierarchy / Type Hierarchy tree.
+/// Plain owned data (`std.Storable`), safe to embed in app state `S`.
+@derive(Eq, Show)
+pub struct HierarchyTree {
+    pub kind: HierarchyKind = .IncomingCalls
+    pub nodes: Vec<HierarchyNode> = []
+    pub roots: Vec<u64> = []
+    pub selected: Option<u64> = .None
+    pub scroll_top: u64 = 0
+}
+
+/// Construct an empty tree for `kind`.
+pub fn HierarchyTree.empty(kind: HierarchyKind) -> HierarchyTree {
+    HierarchyTree { kind }
+}
+
+/// Construct a tree initialized with prepared root items (depth 0, unloaded).
+pub fn HierarchyTree.new(kind: HierarchyKind, roots: Vec<HierarchyItem>) -> HierarchyTree {
+    let nodes: Vec<HierarchyNode> = Vec.with_capacity(roots.len())
+    let root_ids: Vec<u64> = Vec.with_capacity(roots.len())
+    let i: u64 = 0
+    while i < roots.len() {
+        nodes.push(HierarchyNode {
+            id: i
+            item: roots[i].clone()
+            call_site: CallSite.empty()
+            parent: .None
+            depth: 0
+            children: []
+            expanded: false
+            load_state: .Unloaded
+            is_cycle: false
+        })
+        root_ids.push(i)
+        i += 1
+    }
+    let selected: Option<u64> = if root_ids.is_empty() { .None } else { .Some(0) }
+    HierarchyTree {
+        kind: kind
+        nodes: nodes
+        roots: root_ids
+        selected: selected
+        scroll_top: 0
+    }
+}
+
+/// Convenience constructor for a single prepared root item.
+pub fn HierarchyTree.from_single(kind: HierarchyKind, root: HierarchyItem) -> HierarchyTree {
+    HierarchyTree.new(kind, [root.clone()])
+}
+
+/// Total number of nodes stored in the arena.
+pub fn HierarchyTree.len(t: HierarchyTree) -> u64 {
+    t.nodes.len()
+}
+
+pub fn HierarchyTree.is_empty(t: HierarchyTree) -> bool {
+    t.roots.is_empty()
+}
+
+/// Borrow/copy a node by id, if valid.
+pub fn HierarchyTree.node(t: HierarchyTree, id: u64) -> Option<HierarchyNode> {
+    if id < t.nodes.len() { .Some(t.nodes[id].clone()) } else { .None }
+}
+
+priv fn lower_ascii(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn same_ascii_slice(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if lower_ascii(a.byte(i)) != lower_ascii(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Compare two LSP URIs, normalizing Windows drive letter ASCII case (`file:///C:/...` == `file:///c:/...`).
+priv fn same_uri(a: str, b: str) -> bool {
+    if a == b { return true }
+    // Handle `file:///X:/...` drive letter case difference.
+    if a.len() >= 10 && b.len() == a.len()
+        && a.starts_with("file:///") && b.starts_with("file:///")
+        && a.byte(9) == 58u8 && b.byte(9) == 58u8
+    {
+        if lower_ascii(a.byte(8)) != lower_ascii(b.byte(8)) { return false }
+        return a[10..a.len()] == b[10..b.len()]
+    }
+    false
+}
+
+/// Whether two `HierarchyItem` values refer to the same symbol definition.
+pub fn same_symbol(a: HierarchyItem, b: HierarchyItem) -> bool {
+    a.name == b.name
+        && a.kind == b.kind
+        && a.selection_range == b.selection_range
+        && same_uri(a.uri, b.uri)
+}
+
+/// True if `candidate` matches `start_id` or any of its ancestors up to the root.
+priv fn has_ancestor_match(t: HierarchyTree, start_id: u64, candidate: HierarchyItem) -> bool {
+    let cur: Option<u64> = .Some(start_id)
+    let guard: u64 = 0
+    while guard <= MAX_DEPTH + 1 {
+        let .Some(id) = cur else { break }
+        if id >= t.nodes.len() { break }
+        if same_symbol(t.nodes[id].item, candidate) {
+            return true
+        }
+        cur = t.nodes[id].parent
+        guard += 1
+    }
+    false
+}
+
+/// True if `anc_id` is an ancestor of `node_id` (or equal to `node_id`).
+priv fn is_ancestor(t: HierarchyTree, anc_id: u64, node_id: u64) -> bool {
+    let cur: Option<u64> = .Some(node_id)
+    let guard: u64 = 0
+    while guard <= MAX_DEPTH + 1 {
+        let .Some(id) = cur else { return false }
+        if id == anc_id { return true }
+        if id >= t.nodes.len() { return false }
+        cur = t.nodes[id].parent
+        guard += 1
+    }
+    false
+}
+
+/// True if `id` is allowed to expand (not a cycle, below `MAX_DEPTH`, and not a loaded empty leaf).
+pub fn HierarchyTree.can_expand(t: HierarchyTree, id: u64) -> bool {
+    if id >= t.nodes.len() { return false }
+    let nd = t.nodes[id]
+    if nd.is_cycle || nd.depth >= MAX_DEPTH { return false }
+    if nd.load_state is .Loaded && nd.children.is_empty() { return false }
+    true
+}
+
+/// Lazily expand `id`. Returns `.NeedsFetch` when children are `.Unloaded` so the caller can
+/// issue the appropriate LSP request.
+pub fn HierarchyTree.expand(mut t: HierarchyTree, id: u64) -> ExpandOutcome {
+    if id >= t.nodes.len() { return .Invalid }
+    if t.nodes[id].is_cycle || t.nodes[id].depth >= MAX_DEPTH {
+        t.nodes[id].expanded = false
+        return .Blocked
+    }
+    match t.nodes[id].load_state {
+        .Unloaded => {
+            t.nodes[id].load_state = .Loading
+            t.nodes[id].expanded = true
+            .NeedsFetch
+        }
+        .Loading => {
+            t.nodes[id].expanded = true
+            .AlreadyLoading
+        }
+        .Loaded => {
+            if t.nodes[id].children.is_empty() {
+                t.nodes[id].expanded = false
+                .Leaf
+            } else {
+                t.nodes[id].expanded = true
+                .Expanded
+            }
+        }
+    }
+}
+
+/// Collapse `id`. If selection was inside a hidden descendant, moves selection up to `id`.
+pub fn HierarchyTree.collapse(mut t: HierarchyTree, id: u64) -> bool {
+    if id >= t.nodes.len() { return false }
+    if !t.nodes[id].expanded { return false }
+    t.nodes[id].expanded = false
+    if t.selected is .Some(sel) {
+        if sel != id && is_ancestor(t, id, sel) {
+            t.selected = .Some(id)
+        }
+    }
+    true
+}
+
+/// Collapse every expanded node in the tree and lift selection to a visible root if needed.
+pub fn HierarchyTree.collapse_all(mut t: HierarchyTree) -> bool {
+    let any = false
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        if t.nodes[i].expanded {
+            t.nodes[i].expanded = false
+            any = true
+        }
+        i += 1
+    }
+    if any {
+        if t.selected is .Some(sel) {
+            let cur = sel
+            let guard: u64 = 0
+            while cur < t.nodes.len() && guard <= MAX_DEPTH + 1 {
+                let .Some(p) = t.nodes[cur].parent else { break }
+                cur = p
+                guard += 1
+            }
+            t.selected = .Some(cur)
+        }
+        t.scroll_top = 0
+    }
+    any
+}
+
+/// Toggle expand/collapse state for `id`.
+pub fn HierarchyTree.toggle(mut t: HierarchyTree, id: u64) -> ExpandOutcome {
+    if id >= t.nodes.len() { return .Invalid }
+    if t.nodes[id].expanded {
+        let _ = t.collapse(id)
+        .Collapsed
+    } else {
+        t.expand(id)
+    }
+}
+
+/// Populate children of `parent_id` from an LSP response.
+/// Detects ancestor cycles (`is_cycle = true`) and enforces `MAX_DEPTH`.
+/// Returns `false` if `parent_id` is invalid, a cycle, or already at `MAX_DEPTH`.
+pub fn HierarchyTree.set_children(mut t: HierarchyTree, parent_id: u64, items: Vec<HierarchyChild>) -> bool {
+    if parent_id >= t.nodes.len() { return false }
+    if t.nodes[parent_id].is_cycle || t.nodes[parent_id].depth >= MAX_DEPTH {
+        t.nodes[parent_id].expanded = false
+        t.nodes[parent_id].load_state = .Loaded
+        return false
+    }
+    let child_depth = t.nodes[parent_id].depth + 1
+    let child_ids: Vec<u64> = Vec.with_capacity(items.len())
+    let i: u64 = 0
+    while i < items.len() {
+        let entry = items[i]
+        let cycle = has_ancestor_match(t, parent_id, entry.item)
+        let new_id = t.nodes.len()
+        t.nodes.push(HierarchyNode {
+            id: new_id
+            item: entry.item.clone()
+            call_site: entry.call_site.clone()
+            parent: .Some(parent_id)
+            depth: child_depth
+            children: []
+            expanded: false
+            load_state: if cycle || child_depth >= MAX_DEPTH { .Loaded } else { .Unloaded }
+            is_cycle: cycle
+        })
+        child_ids.push(new_id)
+        i += 1
+    }
+    t.nodes[parent_id].children = child_ids
+    t.nodes[parent_id].load_state = .Loaded
+    if t.nodes[parent_id].children.is_empty() {
+        t.nodes[parent_id].expanded = false
+    }
+    true
+}
+
+/// Convenience: populate children from `IncomingCall` list.
+pub fn HierarchyTree.set_incoming_calls(mut t: HierarchyTree, parent_id: u64, calls: Vec<IncomingCall>) -> bool {
+    let children: Vec<HierarchyChild> = Vec.with_capacity(calls.len())
+    let i: u64 = 0
+    while i < calls.len() {
+        children.push(HierarchyChild {
+            item: calls[i].from.clone()
+            call_site: calls[i].call_site.clone()
+        })
+        i += 1
+    }
+    t.set_children(parent_id, children)
+}
+
+/// Convenience: populate children from `OutgoingCall` list.
+pub fn HierarchyTree.set_outgoing_calls(mut t: HierarchyTree, parent_id: u64, calls: Vec<OutgoingCall>) -> bool {
+    let children: Vec<HierarchyChild> = Vec.with_capacity(calls.len())
+    let i: u64 = 0
+    while i < calls.len() {
+        children.push(HierarchyChild {
+            item: calls[i].to.clone()
+            call_site: calls[i].call_site.clone()
+        })
+        i += 1
+    }
+    t.set_children(parent_id, children)
+}
+
+/// Convenience: populate children from `TypeHierarchyItem` list (supertypes/subtypes).
+pub fn HierarchyTree.set_type_children(mut t: HierarchyTree, parent_id: u64, items: Vec<HierarchyItem>) -> bool {
+    let children: Vec<HierarchyChild> = Vec.with_capacity(items.len())
+    let i: u64 = 0
+    while i < items.len() {
+        children.push(HierarchyChild {
+            item: items[i].clone()
+            call_site: CallSite.empty()
+        })
+        i += 1
+    }
+    t.set_children(parent_id, children)
+}
+
+/// Reset a `.Loading` node back to `.Unloaded` if the LSP request failed or was cancelled.
+pub fn HierarchyTree.fail_load(mut t: HierarchyTree, parent_id: u64) -> bool {
+    if parent_id >= t.nodes.len() { return false }
+    if !(t.nodes[parent_id].load_state is .Loading) { return false }
+    t.nodes[parent_id].load_state = .Unloaded
+    t.nodes[parent_id].expanded = false
+    true
+}
+
+/// Switch to a new `HierarchyKind`, preserving root items and clearing loaded child branches.
+pub fn HierarchyTree.set_kind(mut t: HierarchyTree, kind: HierarchyKind) -> bool {
+    if t.kind == kind { return false }
+    let root_items: Vec<HierarchyItem> = Vec.with_capacity(t.roots.len())
+    let i: u64 = 0
+    while i < t.roots.len() {
+        let rid = t.roots[i]
+        if rid < t.nodes.len() {
+            root_items.push(t.nodes[rid].item.clone())
+        }
+        i += 1
+    }
+    t = HierarchyTree.new(kind, root_items)
+    true
+}
+
+/// Toggle direction (`IncomingCalls <-> OutgoingCalls`, `Supertypes <-> Subtypes`).
+/// Preserves the root items, discards loaded child branches, and returns the new `HierarchyKind`.
+pub fn HierarchyTree.toggle_direction(mut t: HierarchyTree) -> HierarchyKind {
+    let next = t.kind.opposite()
+    let _ = t.set_kind(next)
+    next
+}
+
+/// Re-root the tree on node `id` (keeping the current `HierarchyKind`).
+pub fn HierarchyTree.focus_node(mut t: HierarchyTree, id: u64) -> bool {
+    if id >= t.nodes.len() { return false }
+    let item = t.nodes[id].item.clone()
+    t = HierarchyTree.from_single(t.kind, item)
+    true
+}
+
+// =============================================================================================
+// Virtualized flat VisibleRow projection
+
+/// Chevron indicator state for a visible tree row.
+@derive(Copy, Eq, Show)
+pub enum ChevronState {
+    /// Leaf, recursive cycle, or at `MAX_DEPTH` (cannot expand).
+    None
+    /// Collapsed (either unloaded or loaded with children).
+    Collapsed
+    /// Expanded and showing children.
+    Expanded
+    /// Waiting for an in-flight LSP child response.
+    Loading
+}
+
+/// One projected row ready for virtualized list rendering.
+@derive(Eq, Show)
+pub struct VisibleRow {
+    pub node_id: u64
+    pub depth: u64
+    pub chevron: ChevronState
+    pub name: str
+    pub detail: str
+    pub kind: u64
+    pub kind_badge: str
+    pub call_site_count: u64
+    pub call_site_badge: str
+    pub subtitle: str
+    pub is_cycle: bool
+    pub selected: bool
+}
+
+/// A virtualized slice of visible rows for a viewport window.
+@derive(Eq, Show)
+pub struct VisibleWindow {
+    pub total_rows: u64
+    pub offset: u64
+    pub rows: Vec<VisibleRow>
+}
+
+/// Short human-readable badge for an LSP `SymbolKind` number (1..=26).
+pub fn symbol_kind_badge(kind: u64) -> str {
+    match kind {
+        1 => "file"
+        2 => "mod"
+        3 => "ns"
+        4 => "pkg"
+        5 => "class"
+        6 => "method"
+        7 => "prop"
+        8 => "field"
+        9 => "ctor"
+        10 => "enum"
+        11 => "iface"
+        12 => "fn"
+        13 => "var"
+        14 => "const"
+        15 => "str"
+        16 => "num"
+        17 => "bool"
+        18 => "arr"
+        19 => "obj"
+        20 => "key"
+        21 => "null"
+        22 => "member"
+        23 => "struct"
+        24 => "event"
+        25 => "op"
+        26 => "type"
+        _ => "sym"
+    }
+}
+
+priv fn unhex(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+priv fn percent_decode_lossy(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 37u8 && i + 2 < s.len() {
+            if unhex(s.byte(i + 1)) is .Some(a) && unhex(s.byte(i + 2)) is .Some(b) {
+                let decoded = a * 16u8 + b
+                if decoded != 0u8 {
+                    out.push_byte(decoded)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Extract the short file name from a URI or path, stripping `?query` and `#fragment`.
+pub fn uri_basename(uri: str) -> str {
+    let end = uri.len()
+    let i: u64 = 0
+    while i < uri.len() {
+        let b = uri.byte(i)
+        if b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+        i += 1
+    }
+    let clean = uri[0..end]
+    let start: u64 = 0
+    let k: u64 = 0
+    while k < clean.len() {
+        let b = clean.byte(k)
+        if b == 47u8 || b == 92u8 {
+            start = k + 1
+        }
+        k += 1
+    }
+    if start >= clean.len() { return "" }
+    percent_decode_lossy(clean[start..clean.len()].clone())
+}
+
+/// Format file/line subtitle (e.g. `"main.blood:12"` using 1-based line number).
+pub fn format_subtitle(item: HierarchyItem) -> str {
+    let base = uri_basename(item.uri)
+    let line_num = item.selection_range.start.line + 1
+    if base.is_empty() {
+        ":$line_num"
+    } else {
+        "$base:$line_num"
+    }
+}
+
+/// Format call-site count badge (`""` when 0, `"N"` when >= 1).
+pub fn format_call_site_badge(count: u64) -> str {
+    if count == 0 { "" } else { "$count" }
+}
+
+priv fn node_chevron(nd: HierarchyNode) -> ChevronState {
+    if nd.is_cycle || nd.depth >= MAX_DEPTH { return .None }
+    match nd.load_state {
+        .Loading => .Loading
+        .Loaded => {
+            if nd.children.is_empty() { .None }
+            else if nd.expanded { .Expanded }
+            else { .Collapsed }
+        }
+        .Unloaded => if nd.expanded { .Expanded } else { .Collapsed }
+    }
+}
+
+priv fn make_visible_row(t: HierarchyTree, id: u64) -> VisibleRow {
+    let nd = t.nodes[id]
+    let count = nd.call_site.from_ranges.len()
+    let is_sel = match t.selected {
+        .Some(s) => s == id
+        .None => false
+    }
+    VisibleRow {
+        node_id: id
+        depth: nd.depth
+        chevron: node_chevron(nd)
+        name: nd.item.name.clone()
+        detail: nd.item.detail.clone()
+        kind: nd.item.kind
+        kind_badge: symbol_kind_badge(nd.item.kind)
+        call_site_count: count
+        call_site_badge: format_call_site_badge(count)
+        subtitle: format_subtitle(nd.item)
+        is_cycle: nd.is_cycle
+        selected: is_sel
+    }
+}
+
+/// Flat list of visible node ids in pre-order DFS without allocating row strings.
+pub fn visible_node_ids(t: HierarchyTree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if t.roots.is_empty() { return out }
+    let stack: Vec<u64> = Vec.with_capacity(t.roots.len() + 8)
+    let r = t.roots.len()
+    while r > 0 {
+        r -= 1
+        stack.push(t.roots[r])
+    }
+    while !stack.is_empty() {
+        let id = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if id >= t.nodes.len() { continue }
+        out.push(id)
+        let nd = t.nodes[id]
+        if nd.expanded && !nd.is_cycle && nd.depth < MAX_DEPTH && !nd.children.is_empty() {
+            let c = nd.children.len()
+            while c > 0 {
+                c -= 1
+                stack.push(nd.children[c])
+            }
+        }
+    }
+    out
+}
+
+/// Total number of currently visible rows.
+pub fn HierarchyTree.visible_count(t: HierarchyTree) -> u64 {
+    visible_node_ids(t).len()
+}
+
+/// Project all currently visible rows.
+pub fn HierarchyTree.visible_rows(t: HierarchyTree) -> Vec<VisibleRow> {
+    let ids = visible_node_ids(t)
+    let rows: Vec<VisibleRow> = Vec.with_capacity(ids.len())
+    let i: u64 = 0
+    while i < ids.len() {
+        rows.push(make_visible_row(t, ids[i]))
+        i += 1
+    }
+    rows
+}
+
+/// Virtualized projection: only materializes rows in `[offset .. offset + limit)`.
+pub fn HierarchyTree.visible_slice(t: HierarchyTree, offset: u64, limit: u64) -> VisibleWindow {
+    let ids = visible_node_ids(t)
+    let total = ids.len()
+    if offset >= total || limit == 0 {
+        return VisibleWindow { total_rows: total, offset: offset, rows: [] }
+    }
+    let end = std.num.min(total, std.u64.saturating_add(offset, limit))
+    let rows: Vec<VisibleRow> = Vec.with_capacity(end - offset)
+    let i = offset
+    while i < end {
+        rows.push(make_visible_row(t, ids[i]))
+        i += 1
+    }
+    VisibleWindow { total_rows: total, offset: offset, rows: rows }
+}
+
+/// Virtualized projection using the tree's `scroll_top` and `viewport_height`.
+pub fn HierarchyTree.visible_window(t: HierarchyTree, viewport_height: u64) -> VisibleWindow {
+    t.visible_slice(t.scroll_top, viewport_height)
+}
+
+// =============================================================================================
+// Keyboard navigation and selection
+
+/// Keyboard navigation actions for a hierarchy tree panel.
+@derive(Copy, Eq, Show)
+pub enum NavAction {
+    Up
+    Down
+    Left
+    Right
+    Home
+    End
+    PageUp(u64)
+    PageDown(u64)
+    Toggle
+    CollapseAll
+    ToggleDirection
+}
+
+/// Outcome of handling one `NavAction`.
+@derive(Copy, Eq, Show)
+pub struct NavOutcome {
+    pub handled: bool = true
+    pub changed: bool = false
+    pub fetch_node: Option<u64> = .None
+    pub direction_toggled: bool = false
+}
+
+priv fn find_visible_index(ids: Vec<u64>, target: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Select a node by `node_id` (only if valid).
+pub fn HierarchyTree.select_node(mut t: HierarchyTree, node_id: u64) -> bool {
+    if node_id >= t.nodes.len() { return false }
+    let changed = match t.selected {
+        .Some(prev) => prev != node_id
+        .None => true
+    }
+    t.selected = .Some(node_id)
+    changed
+}
+
+/// Select the row at flat visible index `row_idx`.
+pub fn HierarchyTree.select_row(mut t: HierarchyTree, row_idx: u64) -> bool {
+    let ids = visible_node_ids(t)
+    if row_idx >= ids.len() { return false }
+    t.select_node(ids[row_idx])
+}
+
+/// Return the currently selected `HierarchyItem`, if any.
+pub fn HierarchyTree.selected_item(t: HierarchyTree) -> Option<HierarchyItem> {
+    let .Some(id) = t.selected else { return .None }
+    if id >= t.nodes.len() { return .None }
+    .Some(t.nodes[id].item.clone())
+}
+
+/// Return the jump target (file URI, ranges, and call sites) for the selected node.
+pub fn HierarchyTree.selected_jump(t: HierarchyTree) -> Option<JumpTarget> {
+    let .Some(id) = t.selected else { return .None }
+    if id >= t.nodes.len() { return .None }
+    let nd = t.nodes[id]
+    .Some(JumpTarget {
+        uri: nd.item.uri.clone()
+        range: nd.item.range
+        selection_range: nd.item.selection_range
+        call_site: nd.call_site.clone()
+    })
+}
+
+/// Keep `scroll_top` clamped and keep the selected row inside `[scroll_top .. scroll_top + viewport_height)`.
+pub fn HierarchyTree.scroll_into_view(mut t: HierarchyTree, viewport_height: u64) {
+    let ids = visible_node_ids(t)
+    let n = ids.len()
+    if n == 0 {
+        t.scroll_top = 0
+        return
+    }
+    if t.scroll_top >= n { t.scroll_top = n - 1 }
+    if viewport_height > 0 {
+        if t.selected is .Some(sel) {
+            if find_visible_index(ids, sel) is .Some(pos) {
+                if pos < t.scroll_top {
+                    t.scroll_top = pos
+                } else if pos >= t.scroll_top + viewport_height {
+                    t.scroll_top = pos - viewport_height + 1
+                }
+            }
+        }
+        if n > viewport_height && t.scroll_top + viewport_height > n {
+            t.scroll_top = n - viewport_height
+        } else if n <= viewport_height {
+            t.scroll_top = 0
+        }
+    }
+}
+
+/// Handle one keyboard navigation action.
+pub fn HierarchyTree.on_nav(mut t: HierarchyTree, act: NavAction) -> NavOutcome {
+    match act {
+        .ToggleDirection => {
+            let _ = t.toggle_direction()
+            NavOutcome { handled: true, changed: true, fetch_node: .None, direction_toggled: true }
+        }
+        .CollapseAll => {
+            let changed = t.collapse_all()
+            NavOutcome { handled: true, changed: changed, fetch_node: .None, direction_toggled: false }
+        }
+        .Up | .Down | .Home | .End | .PageUp(_) | .PageDown(_) => {
+            let ids = visible_node_ids(t)
+            if ids.is_empty() {
+                t.selected = .None
+                return NavOutcome { handled: true, changed: false, fetch_node: .None, direction_toggled: false }
+            }
+            let last = ids.len() - 1
+            let pos: u64 = 0
+            let found = false
+            if t.selected is .Some(sel) {
+                if find_visible_index(ids, sel) is .Some(idx) {
+                    pos = idx
+                    found = true
+                }
+            }
+            let next_pos: u64 = match act {
+                .Up => if !found { last } else if pos > 0 { pos - 1 } else { 0 }
+                .Down => if !found { 0 } else if pos < last { pos + 1 } else { last }
+                .Home => 0
+                .End => last
+                .PageUp(step) => {
+                    let s = if step == 0 { 1 } else { step }
+                    if !found { 0 } else if pos > s { pos - s } else { 0 }
+                }
+                .PageDown(step) => {
+                    let s = if step == 0 { 1 } else { step }
+                    if !found { 0 } else { std.num.min(last, std.u64.saturating_add(pos, s)) }
+                }
+                _ => pos
+            }
+            let next_id = ids[next_pos]
+            let changed = match t.selected {
+                .Some(prev) => prev != next_id
+                .None => true
+            }
+            t.selected = .Some(next_id)
+            NavOutcome { handled: true, changed: changed, fetch_node: .None, direction_toggled: false }
+        }
+        .Toggle => {
+            let ids = visible_node_ids(t)
+            if ids.is_empty() {
+                return NavOutcome { handled: true, changed: false, fetch_node: .None, direction_toggled: false }
+            }
+            let sel = t.selected ?? ids[0]
+            if sel >= t.nodes.len() {
+                t.selected = .Some(ids[0])
+                return NavOutcome { handled: true, changed: true, fetch_node: .None, direction_toggled: false }
+            }
+            match t.toggle(sel) {
+                .NeedsFetch => NavOutcome { handled: true, changed: true, fetch_node: .Some(sel), direction_toggled: false }
+                .Expanded | .Collapsed => NavOutcome { handled: true, changed: true, fetch_node: .None, direction_toggled: false }
+                _ => NavOutcome { handled: true, changed: false, fetch_node: .None, direction_toggled: false }
+            }
+        }
+        .Right => {
+            let ids = visible_node_ids(t)
+            if ids.is_empty() {
+                return NavOutcome { handled: true, changed: false, fetch_node: .None, direction_toggled: false }
+            }
+            let .Some(sel) = t.selected else {
+                t.selected = .Some(ids[0])
+                return NavOutcome { handled: true, changed: true, fetch_node: .None, direction_toggled: false }
+            }
+            if sel >= t.nodes.len() {
+                t.selected = .Some(ids[0])
+                return NavOutcome { handled: true, changed: true, fetch_node: .None, direction_toggled: false }
+            }
+            let nd = t.nodes[sel]
+            if nd.expanded {
+                if !nd.children.is_empty() {
+                    t.selected = .Some(nd.children[0])
+                    return NavOutcome { handled: true, changed: true, fetch_node: .None, direction_toggled: false }
+                }
+                return NavOutcome { handled: true, changed: false, fetch_node: .None, direction_toggled: false }
+            }
+            match t.expand(sel) {
+                .NeedsFetch => NavOutcome { handled: true, changed: true, fetch_node: .Some(sel), direction_toggled: false }
+                .Expanded => NavOutcome { handled: true, changed: true, fetch_node: .None, direction_toggled: false }
+                _ => NavOutcome { handled: true, changed: false, fetch_node: .None, direction_toggled: false }
+            }
+        }
+        .Left => {
+            let ids = visible_node_ids(t)
+            if ids.is_empty() {
+                return NavOutcome { handled: true, changed: false, fetch_node: .None, direction_toggled: false }
+            }
+            let .Some(sel) = t.selected else {
+                t.selected = .Some(ids[0])
+                return NavOutcome { handled: true, changed: true, fetch_node: .None, direction_toggled: false }
+            }
+            if sel >= t.nodes.len() {
+                t.selected = .Some(ids[0])
+                return NavOutcome { handled: true, changed: true, fetch_node: .None, direction_toggled: false }
+            }
+            if t.nodes[sel].expanded {
+                let changed = t.collapse(sel)
+                return NavOutcome { handled: true, changed: changed, fetch_node: .None, direction_toggled: false }
+            }
+            if t.nodes[sel].parent is .Some(p) && p < t.nodes.len() {
+                t.selected = .Some(p)
+                return NavOutcome { handled: true, changed: true, fetch_node: .None, direction_toggled: false }
+            }
+            NavOutcome { handled: true, changed: false, fetch_node: .None, direction_toggled: false }
+        }
+    }
+}
+
+// =============================================================================================
+// LSP JSON-RPC codec helpers
+
+/// Status of decoding an LSP hierarchy JSON-RPC response (or bare result payload).
+@derive(Eq, Show)
+pub enum ResponseStatus {
+    Ok
+    NullResult
+    RpcError { code: i64, message: str }
+    Malformed
+}
+
+/// Decoded item list response (`prepareCallHierarchy`, `prepareTypeHierarchy`, `supertypes`, `subtypes`).
+@derive(Eq, Show)
+pub struct ItemsResponse {
+    pub status: ResponseStatus
+    pub items: Vec<HierarchyItem>
+}
+
+/// Decoded `callHierarchy/incomingCalls` response.
+@derive(Eq, Show)
+pub struct IncomingCallsResponse {
+    pub status: ResponseStatus
+    pub calls: Vec<IncomingCall>
+}
+
+/// Decoded `callHierarchy/outgoingCalls` response.
+@derive(Eq, Show)
+pub struct OutgoingCallsResponse {
+    pub status: ResponseStatus
+    pub calls: Vec<OutgoingCall>
+}
+
+/// Unified decoded children response ready to pass into `HierarchyTree.set_children`.
+@derive(Eq, Show)
+pub struct ChildrenResponse {
+    pub status: ResponseStatus
+    pub children: Vec<HierarchyChild>
+}
+
+pub fn IncomingCallsResponse.to_children(r: IncomingCallsResponse) -> Vec<HierarchyChild> {
+    let out: Vec<HierarchyChild> = Vec.with_capacity(r.calls.len())
+    let i: u64 = 0
+    while i < r.calls.len() {
+        out.push(HierarchyChild {
+            item: r.calls[i].from.clone()
+            call_site: r.calls[i].call_site.clone()
+        })
+        i += 1
+    }
+    out
+}
+
+pub fn OutgoingCallsResponse.to_children(r: OutgoingCallsResponse) -> Vec<HierarchyChild> {
+    let out: Vec<HierarchyChild> = Vec.with_capacity(r.calls.len())
+    let i: u64 = 0
+    while i < r.calls.len() {
+        out.push(HierarchyChild {
+            item: r.calls[i].to.clone()
+            call_site: r.calls[i].call_site.clone()
+        })
+        i += 1
+    }
+    out
+}
+
+// ---- Request encoding -----------------------------------------------------------------------
+
+/// Encode an LSP `Position` as `{"line":...,"character":...}`.
+pub fn encode_position(pos: Position) -> str {
+    let b = std.text.Builder.with_capacity(32)
+    b.push_str("{\"line\":")
+    b.push_u64(pos.line)
+    b.push_str(",\"character\":")
+    b.push_u64(pos.character)
+    b.push_str("}")
+    b.finish()
+}
+
+/// Encode an LSP `Range` as `{"start":...,"end":...}`.
+pub fn encode_range(r: Range) -> str {
+    let b = std.text.Builder.with_capacity(72)
+    b.push_str("{\"start\":")
+    b.push_str(encode_position(r.start))
+    b.push_str(",\"end\":")
+    b.push_str(encode_position(r.end))
+    b.push_str("}")
+    b.finish()
+}
+
+/// Encode a `HierarchyItem` (`CallHierarchyItem` / `TypeHierarchyItem`) as JSON.
+pub fn encode_hierarchy_item(item: HierarchyItem) -> str {
+    let b = std.text.Builder.with_capacity(256)
+    b.push_str("{\"name\":")
+    b.push_str(std.json.encode(item.name))
+    b.push_str(",\"kind\":")
+    b.push_u64(item.kind)
+    if !item.tags.is_empty() {
+        b.push_str(",\"tags\":[")
+        let i: u64 = 0
+        while i < item.tags.len() {
+            if i > 0 { b.push_str(",") }
+            b.push_u64(item.tags[i])
+            i += 1
+        }
+        b.push_str("]")
+    }
+    if !item.detail.is_empty() {
+        b.push_str(",\"detail\":")
+        b.push_str(std.json.encode(item.detail))
+    }
+    b.push_str(",\"uri\":")
+    b.push_str(std.json.encode(item.uri))
+    b.push_str(",\"range\":")
+    b.push_str(encode_range(item.range))
+    b.push_str(",\"selectionRange\":")
+    b.push_str(encode_range(item.selection_range))
+    if item.data_json is .Some(raw) {
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(raw)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed is .Some(dv) {
+            b.push_str(",\"data\":")
+            b.push_str(dv.encode())
+        }
+    }
+    b.push_str("}")
+    b.finish()
+}
+
+priv fn build_rpc_request(id: u64, method: str, params_json: str) -> str {
+    let b = std.text.Builder.with_capacity(params_json.len() + 64)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_u64(id)
+    b.push_str(",\"method\":")
+    b.push_str(std.json.encode(method))
+    b.push_str(",\"params\":")
+    b.push_str(params_json)
+    b.push_str("}")
+    b.finish()
+}
+
+/// Encode `TextDocumentPositionParams` (`{"textDocument":{"uri":...},"position":...}`).
+pub fn encode_prepare_params(uri: str, pos: Position) -> str {
+    let b = std.text.Builder.with_capacity(uri.len() + 64)
+    b.push_str("{\"textDocument\":{\"uri\":")
+    b.push_str(std.json.encode(uri))
+    b.push_str("},\"position\":")
+    b.push_str(encode_position(pos))
+    b.push_str("}")
+    b.finish()
+}
+
+/// Encode `{"item": <HierarchyItem>}` params used by incomingCalls, outgoingCalls, supertypes, subtypes.
+pub fn encode_item_params(item: HierarchyItem) -> str {
+    let item_json = encode_hierarchy_item(item)
+    let b = std.text.Builder.with_capacity(item_json.len() + 16)
+    b.push_str("{\"item\":")
+    b.push_str(item_json)
+    b.push_str("}")
+    b.finish()
+}
+
+/// Build JSON-RPC 2.0 request for `textDocument/prepareCallHierarchy`.
+pub fn build_prepare_call_hierarchy_request(id: u64, uri: str, pos: Position) -> str {
+    build_rpc_request(id, "textDocument/prepareCallHierarchy", encode_prepare_params(uri, pos))
+}
+
+/// Build JSON-RPC 2.0 request for `callHierarchy/incomingCalls`.
+pub fn build_incoming_calls_request(id: u64, item: HierarchyItem) -> str {
+    build_rpc_request(id, "callHierarchy/incomingCalls", encode_item_params(item))
+}
+
+/// Build JSON-RPC 2.0 request for `callHierarchy/outgoingCalls`.
+pub fn build_outgoing_calls_request(id: u64, item: HierarchyItem) -> str {
+    build_rpc_request(id, "callHierarchy/outgoingCalls", encode_item_params(item))
+}
+
+/// Build JSON-RPC 2.0 request for `textDocument/prepareTypeHierarchy`.
+pub fn build_prepare_type_hierarchy_request(id: u64, uri: str, pos: Position) -> str {
+    build_rpc_request(id, "textDocument/prepareTypeHierarchy", encode_prepare_params(uri, pos))
+}
+
+/// Build JSON-RPC 2.0 request for `typeHierarchy/supertypes`.
+pub fn build_supertypes_request(id: u64, item: HierarchyItem) -> str {
+    build_rpc_request(id, "typeHierarchy/supertypes", encode_item_params(item))
+}
+
+/// Build JSON-RPC 2.0 request for `typeHierarchy/subtypes`.
+pub fn build_subtypes_request(id: u64, item: HierarchyItem) -> str {
+    build_rpc_request(id, "typeHierarchy/subtypes", encode_item_params(item))
+}
+
+/// Build JSON-RPC 2.0 child-resolution request for any `HierarchyKind`.
+pub fn build_hierarchy_request(id: u64, kind: HierarchyKind, item: HierarchyItem) -> str {
+    build_rpc_request(id, kind.method(), encode_item_params(item))
+}
+
+// ---- Response decoding ----------------------------------------------------------------------
+
+priv fn view_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+priv fn view_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+priv fn view_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_i64()
+}
+
+priv fn decode_position_view(v: view std.json.Value) -> Option<Position> {
+    if !v.is_object() { return .None }
+    let .Some(line) = view_u64(v, "line") else { return .None }
+    let .Some(character) = view_u64(v, "character") else { return .None }
+    .Some(Position { line, character })
+}
+
+priv fn decode_range_view(v: view std.json.Value) -> Option<Range> {
+    if !v.is_object() { return .None }
+    let .Some(sv) = v.get_view("start") else { return .None }
+    let .Some(ev) = v.get_view("end") else { return .None }
+    let .Some(start) = decode_position_view(sv) else { return .None }
+    let .Some(end) = decode_position_view(ev) else { return .None }
+    .Some(Range { start, end })
+}
+
+priv fn decode_range_field(v: view std.json.Value, key: str) -> Option<Range> {
+    let .Some(rv) = v.get_view(key) else { return .None }
+    decode_range_view(rv)
+}
+
+/// Decode one `CallHierarchyItem` / `TypeHierarchyItem` JSON object.
+/// Returns `.None` when required fields (`name`, `uri`, `range`, `selectionRange`) are missing or mistyped.
+pub fn decode_hierarchy_item(v: view std.json.Value) -> Option<HierarchyItem> {
+    if !v.is_object() { return .None }
+    let .Some(name) = view_str(v, "name") else { return .None }
+    let .Some(uri) = view_str(v, "uri") else { return .None }
+    let .Some(range) = decode_range_field(v, "range") else { return .None }
+    let .Some(selection_range) = decode_range_field(v, "selectionRange") else { return .None }
+    let detail = view_str(v, "detail") ?? ""
+    let kind = view_u64(v, "kind") ?? 0
+    let tags: Vec<u64> = []
+    if v.get_view("tags") is .Some(tv) && tv.is_array() {
+        let i: u64 = 0
+        while i < tv.len() {
+            if tv.at_view(i) is .Some(elem) {
+                if elem.as_u64() is .Some(tag) {
+                    tags.push(tag)
+                }
+            }
+            i += 1
+        }
+    }
+    let data_json: Option<str> = .None
+    if v.get_view("data") is .Some(dv) && !dv.is_null() {
+        data_json = .Some(dv.encode())
+    }
+    .Some(HierarchyItem {
+        name: name
+        detail: detail
+        kind: kind
+        uri: uri
+        range: range
+        selection_range: selection_range
+        tags: tags
+        data_json: data_json
+    })
+}
+
+priv fn decode_from_ranges(v: view std.json.Value) -> CallSite {
+    let ranges: Vec<Range> = []
+    if v.get_view("fromRanges") is .Some(arr) && arr.is_array() {
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr.at_view(i) is .Some(elem) {
+                if decode_range_view(elem) is .Some(r) {
+                    ranges.push(r)
+                }
+            }
+            i += 1
+        }
+    }
+    CallSite { from_ranges: ranges }
+}
+
+priv enum EnvelopeResult {
+    Array { val: std.json.Value }
+    NullResult
+    RpcError { code: i64, message: str }
+    Malformed
+}
+
+priv fn unwrap_payload(payload: str) -> EnvelopeResult {
+    if payload.trim().is_empty() { return .Malformed }
+    let v: std.json.Value = try {
+        std.json.Value.parse(payload)?
+    } catch {
+        std.json.Bad { .. } => return .Malformed,
+    }
+    if v.is_null() { return .NullResult }
+    if v.is_array() { return .Array { val: move v } }
+    if !v.is_object() { return .Malformed }
+    if v.get_view("error") is .Some(err) && !err.is_null() {
+        if err.is_object() {
+            let code = view_i64(err, "code") ?? 0
+            let message = view_str(err, "message") ?? ""
+            return .RpcError { code, message }
+        }
+        return .RpcError { code: 0, message: "" }
+    }
+    let .Some(res) = v.get_view("result") else { return .Malformed }
+    if res.is_null() { return .NullResult }
+    if res.is_array() {
+        let owned = v.get("result") ?? .Null
+        return .Array { val: move owned }
+    }
+    .Malformed
+}
+
+priv fn parse_items_payload(payload: str) -> ItemsResponse {
+    match unwrap_payload(payload) {
+        .NullResult => ItemsResponse { status: .NullResult, items: [] }
+        .RpcError { code, message } => ItemsResponse { status: .RpcError { code, message }, items: [] }
+        .Malformed => ItemsResponse { status: .Malformed, items: [] }
+        .Array { val } => {
+            let items: Vec<HierarchyItem> = Vec.with_capacity(val.len())
+            let i: u64 = 0
+            while i < val.len() {
+                if val.at_view(i) is .Some(elem) {
+                    if decode_hierarchy_item(elem) is .Some(item) {
+                        items.push(move item)
+                    }
+                }
+                i += 1
+            }
+            ItemsResponse { status: .Ok, items: items }
+        }
+    }
+}
+
+/// Parse `textDocument/prepareCallHierarchy` JSON-RPC response (or bare result array/null).
+pub fn parse_prepare_call_hierarchy(payload: str) -> ItemsResponse {
+    parse_items_payload(payload)
+}
+
+/// Parse `textDocument/prepareTypeHierarchy` JSON-RPC response (or bare result array/null).
+pub fn parse_prepare_type_hierarchy(payload: str) -> ItemsResponse {
+    parse_items_payload(payload)
+}
+
+/// Parse `typeHierarchy/supertypes` JSON-RPC response (or bare result array/null).
+pub fn parse_supertypes(payload: str) -> ItemsResponse {
+    parse_items_payload(payload)
+}
+
+/// Parse `typeHierarchy/subtypes` JSON-RPC response (or bare result array/null).
+pub fn parse_subtypes(payload: str) -> ItemsResponse {
+    parse_items_payload(payload)
+}
+
+/// Parse `callHierarchy/incomingCalls` JSON-RPC response (or bare result array/null).
+pub fn parse_incoming_calls(payload: str) -> IncomingCallsResponse {
+    match unwrap_payload(payload) {
+        .NullResult => IncomingCallsResponse { status: .NullResult, calls: [] }
+        .RpcError { code, message } => IncomingCallsResponse { status: .RpcError { code, message }, calls: [] }
+        .Malformed => IncomingCallsResponse { status: .Malformed, calls: [] }
+        .Array { val } => {
+            let calls: Vec<IncomingCall> = Vec.with_capacity(val.len())
+            let i: u64 = 0
+            while i < val.len() {
+                if val.at_view(i) is .Some(elem) && elem.is_object() {
+                    if elem.get_view("from") is .Some(fv) {
+                        if decode_hierarchy_item(fv) is .Some(from_item) {
+                            let call_site = decode_from_ranges(elem)
+                            calls.push(IncomingCall { from: move from_item, call_site: move call_site })
+                        }
+                    }
+                }
+                i += 1
+            }
+            IncomingCallsResponse { status: .Ok, calls: calls }
+        }
+    }
+}
+
+/// Parse `callHierarchy/outgoingCalls` JSON-RPC response (or bare result array/null).
+pub fn parse_outgoing_calls(payload: str) -> OutgoingCallsResponse {
+    match unwrap_payload(payload) {
+        .NullResult => OutgoingCallsResponse { status: .NullResult, calls: [] }
+        .RpcError { code, message } => OutgoingCallsResponse { status: .RpcError { code, message }, calls: [] }
+        .Malformed => OutgoingCallsResponse { status: .Malformed, calls: [] }
+        .Array { val } => {
+            let calls: Vec<OutgoingCall> = Vec.with_capacity(val.len())
+            let i: u64 = 0
+            while i < val.len() {
+                if val.at_view(i) is .Some(elem) && elem.is_object() {
+                    if elem.get_view("to") is .Some(tv) {
+                        if decode_hierarchy_item(tv) is .Some(to_item) {
+                            let call_site = decode_from_ranges(elem)
+                            calls.push(OutgoingCall { to: move to_item, call_site: move call_site })
+                        }
+                    }
+                }
+                i += 1
+            }
+            OutgoingCallsResponse { status: .Ok, calls: calls }
+        }
+    }
+}
+
+/// Parse a child-resolution response for any `HierarchyKind` into `HierarchyChild` entries.
+pub fn parse_hierarchy_children(kind: HierarchyKind, payload: str) -> ChildrenResponse {
+    match kind {
+        .IncomingCalls => {
+            let r = parse_incoming_calls(payload)
+            let children = r.to_children()
+            ChildrenResponse { status: r.status, children: children }
+        }
+        .OutgoingCalls => {
+            let r = parse_outgoing_calls(payload)
+            let children = r.to_children()
+            ChildrenResponse { status: r.status, children: children }
+        }
+        .Supertypes | .Subtypes => {
+            let r = parse_items_payload(payload)
+            let children: Vec<HierarchyChild> = Vec.with_capacity(r.items.len())
+            let i: u64 = 0
+            while i < r.items.len() {
+                children.push(HierarchyChild { item: r.items[i].clone(), call_site: CallSite.empty() })
+                i += 1
+            }
+            ChildrenResponse { status: r.status, children: children }
+        }
+    }
+}

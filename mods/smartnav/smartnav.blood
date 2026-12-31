@@ -1,0 +1,1999 @@
+/// Smart navigation primitives for Aorta:
+/// 1. Linked Tag Editing (`linked_tag_ranges`, `linked_tag_sync_edit`, `LinkedTagSession`,
+///    and LSP `textDocument/linkedEditingRange` JSON codec).
+/// 2. Smart Expand / Shrink Selection (`SelectionChain`, `expand_selection`, `shrink_selection`,
+///    and LSP `textDocument/selectionRange` chain parser/encoder).
+/// 3. Document & Terminal Link Detector (`detect_links`, `link_at`) in a single linear pass.
+///
+/// All offsets are UTF-8 byte offsets into the source text. All public structs are plain owned
+/// values (`std.Storable`) with no linear handles or hidden runtime state.
+namespace aorta.smartnav
+
+// =============================================================================================
+// Common spans and LSP position / range conversion
+// =============================================================================================
+
+/// Half-open UTF-8 byte span `[lo, hi)`.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+pub fn ByteSpan.new(lo: u64, hi: u64) -> ByteSpan {
+    if lo <= hi { ByteSpan { lo, hi } } else { ByteSpan { lo: hi, hi: lo } }
+}
+
+pub fn ByteSpan.empty(at: u64) -> ByteSpan {
+    ByteSpan { lo: at, hi: at }
+}
+
+pub fn ByteSpan.len(s: ByteSpan) -> u64 {
+    if s.hi > s.lo { s.hi - s.lo } else { 0u64 }
+}
+
+pub fn ByteSpan.is_empty(s: ByteSpan) -> bool {
+    s.hi <= s.lo
+}
+
+pub fn ByteSpan.contains(s: ByteSpan, pos: u64) -> bool {
+    pos >= s.lo && pos < s.hi
+}
+
+pub fn ByteSpan.touches(s: ByteSpan, pos: u64) -> bool {
+    pos >= s.lo && pos <= s.hi
+}
+
+pub fn ByteSpan.slice(s: ByteSpan, text: str) -> view str {
+    let n = text.len()
+    let a = if s.lo > n { n } else { text.floor_char_boundary(s.lo) }
+    let b = if s.hi > n { n } else { text.floor_char_boundary(s.hi) }
+    if a <= b { text[a..b] } else { text[b..b] }
+}
+
+/// Column unit negotiated with an LSP server.
+@derive(Copy, Eq, Show)
+pub enum LspEncoding {
+    Utf8,
+    Utf16,
+    Utf32,
+}
+
+/// Zero-based LSP position.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LspPosition {
+    pub line: u64,
+    pub character: u64,
+}
+
+/// Zero-based LSP range.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LspRange {
+    pub start: LspPosition,
+    pub end: LspPosition,
+}
+
+/// LSP `TextDocumentIdentifier`.
+@derive(Eq, Show, std.Json)
+pub struct LspTextDocumentIdentifier {
+    pub uri: str,
+}
+
+/// Computes byte offsets where each line starts (`\n`, `\r\n`, or lone `\r`).
+pub fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0u64]
+    let b: [u8] = text
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let br = std.bytes.find_byte2(b, i, n, 13u8, 10u8)
+        if br >= n { break }
+        i = br + 1u64
+        if b[br] == 13u8 && i < n && b[i] == 10u8 { i += 1u64 }
+        out.push(i)
+    }
+    out
+}
+
+priv fn line_end_byte(text: str, starts: Vec<u64>, line: u64) -> u64 {
+    let n = text.len()
+    if line + 1u64 >= starts.len() { return n }
+    let hi = starts[line + 1u64]
+    if hi == 0u64 || hi > n { return n }
+    let prev = hi - 1u64
+    if text.byte(prev) == 10u8 && prev > starts[line] && text.byte(prev - 1u64) == 13u8 {
+        prev - 1u64
+    } else if text.byte(prev) == 10u8 || text.byte(prev) == 13u8 {
+        prev
+    } else {
+        hi
+    }
+}
+
+@inline
+priv fn lsp_char_units(lead: u8, enc: LspEncoding) -> u64 {
+    match enc {
+        .Utf8 => if lead < 128u8 { 1u64 } else if lead < 224u8 { 2u64 } else if lead < 240u8 { 3u64 } else { 4u64 },
+        .Utf16 => if lead >= 0xF0u8 { 2u64 } else if lead >= 0xC0u8 || lead < 0x80u8 { 1u64 } else { 0u64 },
+        .Utf32 => if lead >= 0xC0u8 || lead < 0x80u8 { 1u64 } else { 0u64 },
+    }
+}
+
+/// Converts a UTF-8 byte offset into a zero-based LSP position.
+pub fn byte_to_lsp_position(text: str, starts: Vec<u64>, at: u64, enc: LspEncoding) -> LspPosition {
+    if starts.is_empty() { return LspPosition { line: 0u64, character: 0u64 } }
+    let lo: u64 = 0u64
+    let hi = starts.len()
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        if starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    let stop = line_end_byte(text, starts, lo)
+    if at < stop { stop = at }
+    stop = text.floor_char_boundary(stop)
+    let start = starts[lo]
+    if enc is .Utf8 || std.bytes.is_ascii(text[start..stop]) {
+        return LspPosition { line: lo, character: stop - start }
+    }
+    let col: u64 = 0u64
+    let i = start
+    while i < stop {
+        let lead = text.byte(i)
+        col += lsp_char_units(lead, enc)
+        i += std.text.scalar_len(lead)
+    }
+    LspPosition { line: lo, character: col }
+}
+
+/// Converts a zero-based LSP position into a clamped UTF-8 byte offset.
+pub fn lsp_position_to_byte(text: str, starts: Vec<u64>, pos: LspPosition, enc: LspEncoding) -> u64 {
+    if pos.line >= starts.len() { return text.len() }
+    let start = starts[pos.line]
+    let stop = line_end_byte(text, starts, pos.line)
+    if enc is .Utf8 {
+        let cand = start + std.num.min<u64>(pos.character, stop - start)
+        return text.floor_char_boundary(cand)
+    }
+    let b: [u8] = text
+    let cand = start + std.num.min<u64>(pos.character, stop - start)
+    if std.bytes.is_ascii(b[start..cand]) {
+        return cand
+    }
+    let i = start
+    let col: u64 = 0u64
+    while i < stop && col < pos.character {
+        let lead = b[i]
+        let step = lsp_char_units(lead, enc)
+        if col + step > pos.character { break }
+        col += step
+        i += std.text.scalar_len(lead)
+    }
+    i
+}
+
+pub fn span_to_lsp_range(text: str, starts: Vec<u64>, span: ByteSpan, enc: LspEncoding) -> LspRange {
+    LspRange {
+        start: byte_to_lsp_position(text, starts, span.lo, enc),
+        end: byte_to_lsp_position(text, starts, span.hi, enc),
+    }
+}
+
+pub fn lsp_range_to_span(text: str, starts: Vec<u64>, range: LspRange, enc: LspEncoding) -> ByteSpan {
+    let a = lsp_position_to_byte(text, starts, range.start, enc)
+    let b = lsp_position_to_byte(text, starts, range.end, enc)
+    ByteSpan.new(a, b)
+}
+
+// =============================================================================================
+// Shared byte classification helpers
+// =============================================================================================
+
+@inline
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline
+priv fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+@inline
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline
+priv fn is_ident_byte(b: u8) -> bool {
+    is_alnum(b) || b == 95u8 || b == 36u8 || b >= 128u8
+}
+
+@inline
+priv fn ceil_char_boundary(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at >= n { return n }
+    let i = at
+    while i < n && !text.is_char_boundary(i) {
+        i += 1u64
+    }
+    i
+}
+
+// =============================================================================================
+// 1. Linked Tag Editing (`linked_tag_ranges`) & LSP `textDocument/linkedEditingRange`
+// =============================================================================================
+
+/// Markup dialect controlling tag matching and self-closing rules.
+@derive(Copy, Eq, Show)
+pub enum TagMode {
+    /// Case-insensitive ASCII matching, HTML void elements (`img`, `br`, ...), bare `<` tolerated.
+    Html,
+    /// Case-sensitive matching, JSX `{...}` attribute expressions, `{/* ... */}` comments, `<>...</>`.
+    Jsx,
+    /// Case-sensitive exact matching, only `/>` self-closes.
+    Xml,
+}
+
+/// Synchronized tag-name and full-tag byte ranges for a tag under the cursor.
+@derive(Copy, Eq, Show)
+pub struct LinkedTagPair {
+    pub open_name: ByteSpan,
+    pub close_name: ByteSpan,
+    pub open_tag: ByteSpan,
+    pub close_tag: ByteSpan,
+    pub paired: bool,
+    pub is_self_closing: bool,
+    pub is_void: bool,
+    pub is_fragment: bool,
+}
+
+@derive(Copy, Eq)
+priv enum TagKind {
+    Open,
+    Close,
+    SelfClose,
+    Void,
+}
+
+@derive(Copy, Eq)
+priv struct TagTok {
+    kind: TagKind,
+    tag_lo: u64,
+    tag_hi: u64,
+    name_lo: u64,
+    name_hi: u64,
+    is_fragment: bool,
+}
+
+@inline
+priv fn is_tag_name_start(b: u8) -> bool {
+    is_alpha(b) || b == 95u8 || b == 58u8 || b == 36u8 || b >= 128u8
+}
+
+@inline
+priv fn is_tag_name_char(b: u8) -> bool {
+    is_tag_name_start(b) || is_digit(b) || b == 45u8 || b == 46u8
+}
+
+priv fn eq_ascii_ci(b: [u8], lo: u64, hi: u64, lit: str) -> bool {
+    let len = hi - lo
+    if len != lit.len() { return false }
+    let i: u64 = 0u64
+    while i < len {
+        if ascii_lower(b[lo + i]) != lit.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_html_void_name(b: [u8], lo: u64, hi: u64) -> bool {
+    let len = hi - lo
+    if len == 2u64 {
+        return eq_ascii_ci(b, lo, hi, "br") || eq_ascii_ci(b, lo, hi, "hr")
+    }
+    if len == 3u64 {
+        return eq_ascii_ci(b, lo, hi, "col") || eq_ascii_ci(b, lo, hi, "img") || eq_ascii_ci(b, lo, hi, "wbr")
+    }
+    if len == 4u64 {
+        return eq_ascii_ci(b, lo, hi, "area")
+            || eq_ascii_ci(b, lo, hi, "base")
+            || eq_ascii_ci(b, lo, hi, "link")
+            || eq_ascii_ci(b, lo, hi, "meta")
+    }
+    if len == 5u64 {
+        return eq_ascii_ci(b, lo, hi, "embed")
+            || eq_ascii_ci(b, lo, hi, "input")
+            || eq_ascii_ci(b, lo, hi, "param")
+            || eq_ascii_ci(b, lo, hi, "track")
+    }
+    if len == 6u64 {
+        return eq_ascii_ci(b, lo, hi, "source")
+    }
+    false
+}
+
+priv fn is_html_text_element(b: [u8], lo: u64, hi: u64) -> bool {
+    eq_ascii_ci(b, lo, hi, "script") || eq_ascii_ci(b, lo, hi, "style")
+        || eq_ascii_ci(b, lo, hi, "title") || eq_ascii_ci(b, lo, hi, "textarea")
+        || eq_ascii_ci(b, lo, hi, "iframe") || eq_ascii_ci(b, lo, hi, "xmp")
+        || eq_ascii_ci(b, lo, hi, "noembed") || eq_ascii_ci(b, lo, hi, "noframes")
+}
+
+priv fn tag_names_match(b: [u8], a: TagTok, c: TagTok, mode: TagMode) -> bool {
+    if a.is_fragment != c.is_fragment { return false }
+    if a.is_fragment { return true }
+    let alen = a.name_hi - a.name_lo
+    let clen = c.name_hi - c.name_lo
+    if alen != clen { return false }
+    if mode is .Html {
+        let i: u64 = 0u64
+        while i < alen {
+            if ascii_lower(b[a.name_lo + i]) != ascii_lower(b[c.name_lo + i]) { return false }
+            i += 1u64
+        }
+        return true
+    }
+    let i: u64 = 0u64
+    while i < alen {
+        if b[a.name_lo + i] != b[c.name_lo + i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn find_sub_bytes(b: [u8], from: u64, pat: str) -> Option<u64> {
+    let n = b.len()
+    let plen = pat.len()
+    if plen == 0u64 || from + plen > n { return .None }
+    let first = pat.byte(0)
+    let i = from
+    while i + plen <= n {
+        let hit = std.bytes.find_byte(b, i, n - plen + 1u64, first)
+        if hit >= n - plen + 1u64 { return .None }
+        let ok = true
+        let k: u64 = 1u64
+        while k < plen {
+            if b[hit + k] != pat.byte(k) {
+                ok = false
+                break
+            }
+            k += 1u64
+        }
+        if ok { return .Some(hit) }
+        i = hit + 1u64
+    }
+    .None
+}
+
+/// Skips a quoted string (`"` / `'` / `` ` ``) starting at `start` (where `b[start] == quote`).
+/// Returns the index immediately after the closing quote, or `n` if unterminated.
+priv fn skip_quoted_in_expr(b: [u8], start: u64, n: u64, allow_escape: bool) -> u64 {
+    let quote = b[start]
+    let j = start + 1u64
+    while j < n {
+        let c = b[j]
+        if allow_escape && c == 92u8 {
+            j += if j + 1u64 < n { 2u64 } else { 1u64 }
+        } else if c == quote {
+            return j + 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    n
+}
+
+/// Skips a `{ ... }` JSX expression attribute value starting at `open_brace` (`b[open_brace] == '{'`).
+/// Respects nested braces, strings (`"`, `'`, `` ` ``), and `//` / `/* */` comments.
+priv fn skip_jsx_brace_expr(b: [u8], open_brace: u64, n: u64) -> u64 {
+    let depth: u64 = 1u64
+    let j = open_brace + 1u64
+    while j < n && depth > 0u64 {
+        let c = b[j]
+        if c == 123u8 {
+            depth += 1u64
+            j += 1u64
+        } else if c == 125u8 {
+            depth -= 1u64
+            j += 1u64
+        } else if c == 34u8 || c == 39u8 || c == 96u8 {
+            j = skip_quoted_in_expr(b, j, n, true)
+        } else if c == 47u8 && j + 1u64 < n && b[j + 1u64] == 47u8 {
+            let nl = std.bytes.find_byte2(b, j + 2u64, n, 10u8, 13u8)
+            j = nl
+        } else if c == 47u8 && j + 1u64 < n && b[j + 1u64] == 42u8 {
+            if find_sub_bytes(b, j + 2u64, "*/") is .Some(end_c) {
+                j = end_c + 2u64
+            } else {
+                return n
+            }
+        } else {
+            j += 1u64
+        }
+    }
+    j
+}
+
+priv fn scan_tags(text: str, mode: TagMode) -> Vec<TagTok> {
+    let b: [u8] = text
+    let n = b.len()
+    let tags: Vec<TagTok> = []
+    let text_element: Option<TagTok> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let next = if mode is .Jsx {
+            std.bytes.find_byte2(b, i, n, 60u8, 123u8)
+        } else {
+            std.bytes.find_byte(b, i, n, 60u8)
+        }
+        if next >= n { break }
+        if b[next] == 123u8 {
+            // Skip leading string literals and comments in JSX children while leaving nested
+            // JSX markup (for example, `{show && <Child/>}`) visible to the tag scanner.
+            let expr = next + 1u64
+            while expr < n && is_ws(b[expr]) { expr += 1u64 }
+            if expr >= n { break }
+            let lead = b[expr]
+            if lead == 34u8 || lead == 39u8 || lead == 96u8 {
+                i = skip_quoted_in_expr(b, expr, n, true)
+                continue
+            }
+            if lead == 47u8 && expr + 1u64 < n {
+                if b[expr + 1u64] == 42u8 {
+                    let .Some(ec) = find_sub_bytes(b, expr + 2u64, "*/") else { break }
+                    i = ec + 2u64
+                    continue
+                }
+                if b[expr + 1u64] == 47u8 {
+                    i = std.bytes.find_byte2(b, expr + 2u64, n, 10u8, 13u8)
+                    continue
+                }
+            }
+            i = expr
+            continue
+        }
+        // b[next] == '<'
+        if next + 1u64 >= n { break }
+        let c1 = b[next + 1u64]
+        if text_element.is_some() && c1 != 47u8 {
+            i = next + 1u64
+            continue
+        }
+        if c1 == 33u8 {
+            // Comment `<!-- -->`, CDATA `<![CDATA[ ]]>`, or declaration `<!...>`.
+            if next + 3u64 < n && b[next + 2u64] == 45u8 && b[next + 3u64] == 45u8 {
+                if find_sub_bytes(b, next + 4u64, "-->") is .Some(ec) {
+                    i = ec + 3u64
+                    continue
+                }
+                break
+            }
+            if next + 8u64 < n && std.text.matches_at(text, next, "<![CDATA[") {
+                if find_sub_bytes(b, next + 9u64, "]]>") is .Some(ec) {
+                    i = ec + 3u64
+                    continue
+                }
+                break
+            }
+            let gt = std.bytes.find_byte(b, next + 2u64, n, 62u8)
+            if gt >= n { break }
+            i = gt + 1u64
+            continue
+        }
+        if c1 == 63u8 {
+            // Processing instruction `<? ... ?>`.
+            if find_sub_bytes(b, next + 2u64, "?>") is .Some(ep) {
+                i = ep + 2u64
+                continue
+            }
+            break
+        }
+        if c1 == 47u8 {
+            // Closing tag `</name>` or JSX fragment close `</>`.
+            let p = next + 2u64
+            if p < n && b[p] == 62u8 && (mode is .Jsx) {
+                tags.push(TagTok {
+                    kind: .Close,
+                    tag_lo: next,
+                    tag_hi: p + 1u64,
+                    name_lo: p,
+                    name_hi: p,
+                    is_fragment: true,
+                })
+                i = p + 1u64
+                continue
+            }
+            if p < n && is_tag_name_start(b[p]) {
+                let name_lo = p
+                p += 1u64
+                while p < n && is_tag_name_char(b[p]) { p += 1u64 }
+                let name_hi = p
+                while p < n && is_ws(b[p]) { p += 1u64 }
+                if p < n && b[p] == 62u8 {
+                    let close = TagTok {
+                        kind: .Close,
+                        tag_lo: next,
+                        tag_hi: p + 1u64,
+                        name_lo,
+                        name_hi,
+                        is_fragment: false,
+                    }
+                    if text_element is .Some(open) {
+                        if !tag_names_match(b, open, close, mode) {
+                            i = p + 1u64
+                            continue
+                        }
+                        text_element = .None
+                    }
+                    tags.push(close)
+                    i = p + 1u64
+                    continue
+                }
+            }
+            i = next + 1u64
+            continue
+        }
+        if c1 == 62u8 && (mode is .Jsx) {
+            // JSX fragment open `<>`.
+            tags.push(TagTok {
+                kind: .Open,
+                tag_lo: next,
+                tag_hi: next + 2u64,
+                name_lo: next + 1u64,
+                name_hi: next + 1u64,
+                is_fragment: true,
+            })
+            i = next + 2u64
+            continue
+        }
+        if is_tag_name_start(c1) {
+            let name_lo = next + 1u64
+            let p = name_lo + 1u64
+            while p < n && is_tag_name_char(b[p]) { p += 1u64 }
+            let name_hi = p
+            if p < n && (is_ws(b[p]) || b[p] == 62u8 || (b[p] == 47u8 && p + 1u64 < n && b[p + 1u64] == 62u8)) {
+                let self_close = false
+                let closed = false
+                while p < n {
+                    let c = b[p]
+                    if c == 34u8 || c == 39u8 {
+                        p = skip_quoted_in_expr(b, p, n, mode is .Jsx)
+                    } else if c == 123u8 && (mode is .Jsx) {
+                        p = skip_jsx_brace_expr(b, p, n)
+                    } else if c == 47u8 && p + 1u64 < n && b[p + 1u64] == 62u8 {
+                        self_close = true
+                        closed = true
+                        p += 2u64
+                        break
+                    } else if c == 62u8 {
+                        closed = true
+                        p += 1u64
+                        break
+                    } else if c == 60u8 {
+                        // Unclosed tag interrupted by `<`.
+                        break
+                    } else {
+                        p += 1u64
+                    }
+                }
+                if closed {
+                    let kind = if self_close {
+                        TagKind.SelfClose
+                    } else if (mode is .Html) && is_html_void_name(b, name_lo, name_hi) {
+                        TagKind.Void
+                    } else {
+                        TagKind.Open
+                    }
+                    let tag = TagTok {
+                        kind,
+                        tag_lo: next,
+                        tag_hi: p,
+                        name_lo,
+                        name_hi,
+                        is_fragment: false,
+                    }
+                    tags.push(tag)
+                    if mode is .Html && kind is .Open && is_html_text_element(b, name_lo, name_hi) {
+                        text_element = .Some(tag)
+                    }
+                    i = p
+                    continue
+                }
+            }
+        }
+        i = next + 1u64
+    }
+    tags
+}
+
+/// Locates the matching open/close tag-name spans when `cursor_byte` lies on or touches a tag name
+/// (`name_lo <= cursor_byte <= name_hi`).
+///
+/// - For paired HTML/JSX/XML tags (including nested same-name tags and JSX fragments `<>...</>`),
+///   returns `.Some` with `paired: true` and both `open_name` and `close_name` byte spans.
+/// - For self-closing tags (`<img />`, `<Comp />`) or HTML void elements (`<br>`, `<img src="x">`),
+///   returns `.Some` with `paired: false` and `is_self_closing` or `is_void` set.
+/// - For unmatched tags or cursor positions outside any tag name, returns `.None`.
+pub fn linked_tag_ranges(text: str, cursor_byte: u64, mode: TagMode) -> Option<LinkedTagPair> {
+    if cursor_byte > text.len() { return .None }
+    let tags = scan_tags(text, mode)
+    let hit: Option<u64> = .None
+    for idx in 0u64..tags.len() {
+        let t = tags[idx]
+        if cursor_byte >= t.name_lo && cursor_byte <= t.name_hi {
+            hit = .Some(idx)
+            break
+        }
+        if t.tag_lo > cursor_byte { break }
+    }
+    let .Some(idx) = hit else { return .None }
+    let tok = tags[idx]
+    let b: [u8] = text
+    match tok.kind {
+        .SelfClose => .Some(LinkedTagPair {
+            open_name: ByteSpan { lo: tok.name_lo, hi: tok.name_hi },
+            close_name: ByteSpan.empty(0u64),
+            open_tag: ByteSpan { lo: tok.tag_lo, hi: tok.tag_hi },
+            close_tag: ByteSpan.empty(0u64),
+            paired: false,
+            is_self_closing: true,
+            is_void: false,
+            is_fragment: false,
+        }),
+        .Void => .Some(LinkedTagPair {
+            open_name: ByteSpan { lo: tok.name_lo, hi: tok.name_hi },
+            close_name: ByteSpan.empty(0u64),
+            open_tag: ByteSpan { lo: tok.tag_lo, hi: tok.tag_hi },
+            close_tag: ByteSpan.empty(0u64),
+            paired: false,
+            is_self_closing: false,
+            is_void: true,
+            is_fragment: false,
+        }),
+        .Open => {
+            let depth: u64 = 1u64
+            let k = idx + 1u64
+            while k < tags.len() {
+                let cand = tags[k]
+                if tag_names_match(b, tok, cand, mode) {
+                    match cand.kind {
+                        .Open => depth += 1u64,
+                        .Close => {
+                            depth -= 1u64
+                            if depth == 0u64 {
+                                return .Some(LinkedTagPair {
+                                    open_name: ByteSpan { lo: tok.name_lo, hi: tok.name_hi },
+                                    close_name: ByteSpan { lo: cand.name_lo, hi: cand.name_hi },
+                                    open_tag: ByteSpan { lo: tok.tag_lo, hi: tok.tag_hi },
+                                    close_tag: ByteSpan { lo: cand.tag_lo, hi: cand.tag_hi },
+                                    paired: true,
+                                    is_self_closing: false,
+                                    is_void: false,
+                                    is_fragment: tok.is_fragment,
+                                })
+                            }
+                        },
+                        .SelfClose | .Void => {},
+                    }
+                }
+                k += 1u64
+            }
+            .None
+        },
+        .Close => {
+            let depth: u64 = 1u64
+            let k = idx
+            while k > 0u64 {
+                k -= 1u64
+                let cand = tags[k]
+                if tag_names_match(b, tok, cand, mode) {
+                    match cand.kind {
+                        .Close => depth += 1u64,
+                        .Open => {
+                            depth -= 1u64
+                            if depth == 0u64 {
+                                return .Some(LinkedTagPair {
+                                    open_name: ByteSpan { lo: cand.name_lo, hi: cand.name_hi },
+                                    close_name: ByteSpan { lo: tok.name_lo, hi: tok.name_hi },
+                                    open_tag: ByteSpan { lo: cand.tag_lo, hi: cand.tag_hi },
+                                    close_tag: ByteSpan { lo: tok.tag_lo, hi: tok.tag_hi },
+                                    paired: true,
+                                    is_self_closing: false,
+                                    is_void: false,
+                                    is_fragment: tok.is_fragment,
+                                })
+                            }
+                        },
+                        .SelfClose | .Void => {},
+                    }
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// Validates a replacement tag name for `linked_tag_sync_edit`. Empty is allowed for JSX
+/// fragment transitions (`<div></div>` <-> `<></>`).
+pub fn is_valid_linked_tag_name(name: str) -> bool {
+    if name.is_empty() { return true }
+    let b: [u8] = name
+    if !is_tag_name_start(b[0]) { return false }
+    for i in 1u64..b.len() {
+        if !is_tag_name_char(b[i]) { return false }
+    }
+    true
+}
+
+priv fn tag_span_contains_name(text: str, tag: ByteSpan, name: ByteSpan) -> bool {
+    tag.lo < name.lo && name.lo <= name.hi && name.hi < tag.hi && tag.hi <= text.len()
+        && text.is_char_boundary(name.lo) && text.is_char_boundary(name.hi)
+        && text.byte(tag.lo) == 60u8 && text.byte(tag.hi - 1u64) == 62u8
+}
+
+/// Applies a simultaneous edit to both tag names in `pair`, returning the updated text and a
+/// re-anchored `LinkedTagPair` whose spans track the new tag name length.
+pub fn linked_tag_sync_edit(text: str, pair: LinkedTagPair, new_name: str) -> Option<(str, LinkedTagPair)> {
+    if !is_valid_linked_tag_name(new_name) { return .None }
+    let n = text.len()
+    if !tag_span_contains_name(text, pair.open_tag, pair.open_name) { return .None }
+    let old_open_len = pair.open_name.len()
+    let new_len = new_name.len()
+
+    if !pair.paired {
+        if new_name.is_empty() { return .None }
+        let out = std.bytes.Bytes.with_capacity(n - old_open_len + new_len)
+        out.push_bytes(text[0u64..pair.open_name.lo])
+        out.push_str(new_name)
+        out.push_bytes(text[pair.open_name.hi..n])
+        let updated_text = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+        let updated_pair = LinkedTagPair {
+            open_name: ByteSpan { lo: pair.open_name.lo, hi: pair.open_name.lo + new_len },
+            close_name: ByteSpan.empty(0u64),
+            open_tag: ByteSpan {
+                lo: pair.open_tag.lo,
+                hi: pair.open_tag.hi - old_open_len + new_len,
+            },
+            close_tag: ByteSpan.empty(0u64),
+            paired: false,
+            is_self_closing: pair.is_self_closing,
+            is_void: pair.is_void,
+            is_fragment: new_len == 0u64,
+        }
+        return .Some((updated_text, updated_pair))
+    }
+
+    if pair.open_tag.hi > pair.close_tag.lo || !tag_span_contains_name(text, pair.close_tag, pair.close_name) {
+        return .None
+    }
+    if new_name.is_empty() && (pair.open_name.hi + 1u64 != pair.open_tag.hi
+        || pair.close_name.hi + 1u64 != pair.close_tag.hi) {
+        return .None
+    }
+    let old_close_len = pair.close_name.len()
+    let out = std.bytes.Bytes.with_capacity(n - old_open_len - old_close_len + new_len * 2u64)
+    out.push_bytes(text[0u64..pair.open_name.lo])
+    out.push_str(new_name)
+    out.push_bytes(text[pair.open_name.hi..pair.close_name.lo])
+    out.push_str(new_name)
+    out.push_bytes(text[pair.close_name.hi..n])
+    let updated_text = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    let open_end = pair.open_name.lo + new_len
+    let close_lo = pair.close_name.lo - old_open_len + new_len
+    let close_hi = close_lo + new_len
+    let updated_pair = LinkedTagPair {
+        open_name: ByteSpan { lo: pair.open_name.lo, hi: open_end },
+        close_name: ByteSpan { lo: close_lo, hi: close_hi },
+        open_tag: ByteSpan {
+            lo: pair.open_tag.lo,
+            hi: pair.open_tag.hi - old_open_len + new_len,
+        },
+        close_tag: ByteSpan {
+            lo: pair.close_tag.lo - old_open_len + new_len,
+            hi: pair.close_tag.hi - old_open_len - old_close_len + new_len * 2u64,
+        },
+        paired: true,
+        is_self_closing: false,
+        is_void: false,
+        is_fragment: new_len == 0u64,
+    }
+    .Some((updated_text, updated_pair))
+}
+
+/// Stateful synchronized linked-tag editing session (`std.Storable`).
+@derive(Copy, Eq, Show)
+pub struct LinkedTagSession {
+    pub active: bool,
+    pub mode: TagMode,
+    pub pair: LinkedTagPair,
+}
+
+pub fn LinkedTagSession.idle() -> LinkedTagSession {
+    let empty = ByteSpan.empty(0u64)
+    LinkedTagSession {
+        active: false,
+        mode: .Html,
+        pair: LinkedTagPair {
+            open_name: empty,
+            close_name: empty,
+            open_tag: empty,
+            close_tag: empty,
+            paired: false,
+            is_self_closing: false,
+            is_void: false,
+            is_fragment: false,
+        },
+    }
+}
+
+pub fn LinkedTagSession.begin(text: str, cursor_byte: u64, mode: TagMode) -> LinkedTagSession {
+    match linked_tag_ranges(text, cursor_byte, mode) {
+        .Some(pair) => LinkedTagSession { active: true, mode, pair },
+        .None => LinkedTagSession.idle(),
+    }
+}
+
+pub fn LinkedTagSession.apply_edit(mut s: LinkedTagSession, text: str, new_name: str) -> Option<str> {
+    if !s.active { return .None }
+    if new_name.is_empty() && !(s.mode is .Jsx) { return .None }
+    let .Some(res) = linked_tag_sync_edit(text, s.pair, new_name) else { return .None }
+    s.pair = res.1
+    .Some(res.0)
+}
+
+pub fn LinkedTagSession.cancel(mut s: LinkedTagSession) {
+    s.active = false
+}
+
+// ---- LSP `textDocument/linkedEditingRange` JSON codec --------------------------------------
+
+/// LSP `LinkedEditingRangeParams`.
+@derive(Eq, Show, std.Json)
+pub struct LspLinkedEditingRangeParams {
+    pub textDocument: LspTextDocumentIdentifier,
+    pub position: LspPosition,
+}
+
+/// LSP `LinkedEditingRanges`.
+@derive(Eq, Show, std.Json)
+pub struct LspLinkedEditingRanges {
+    pub ranges: Vec<LspRange>,
+    @std.Json(omit_empty)
+    pub wordPattern: Option<str> = .None,
+}
+
+pub fn encode_linked_editing_params(uri: str, text: str, cursor_byte: u64, enc: LspEncoding) -> str {
+    let starts = line_starts(text)
+    let params = LspLinkedEditingRangeParams {
+        textDocument: LspTextDocumentIdentifier { uri: uri.clone() },
+        position: byte_to_lsp_position(text, starts, cursor_byte, enc),
+    }
+    std.json.encode(params)
+}
+
+pub fn decode_linked_editing_params(json: str) -> Option<LspLinkedEditingRangeParams> {
+    let parsed = try {
+        std.json.decode<LspLinkedEditingRangeParams>(json)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+pub fn encode_linked_editing_ranges(
+    text: str,
+    pair_opt: Option<LinkedTagPair>,
+    word_pattern: Option<str>,
+    enc: LspEncoding,
+) -> str {
+    let .Some(pair) = pair_opt else { return "null" }
+    if !pair.paired { return "null" }
+    let starts = line_starts(text)
+    let ranges: Vec<LspRange> = [
+        span_to_lsp_range(text, starts, pair.open_name, enc),
+        span_to_lsp_range(text, starts, pair.close_name, enc),
+    ]
+    let payload = LspLinkedEditingRanges {
+        ranges,
+        wordPattern: word_pattern.clone(),
+    }
+    std.json.encode(payload)
+}
+
+pub fn decode_linked_editing_ranges(json: str) -> Option<LspLinkedEditingRanges> {
+    let trimmed = json.trim()
+    if trimmed == "null" { return .None }
+    let parsed = try {
+        std.json.decode<LspLinkedEditingRanges>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+pub fn linked_editing_ranges_to_bytes(
+    text: str,
+    resp: LspLinkedEditingRanges,
+    enc: LspEncoding,
+) -> Vec<ByteSpan> {
+    let starts = line_starts(text)
+    let out: Vec<ByteSpan> = []
+    for r in resp.ranges {
+        out.push(lsp_range_to_span(text, starts, r, enc))
+    }
+    out
+}
+
+// =============================================================================================
+// 2. Smart Expand / Shrink Selection (`SelectionChain`) & LSP `textDocument/selectionRange`
+// =============================================================================================
+
+@derive(Copy, Eq)
+priv struct SelOpen {
+    at: u64,
+    close: u8,
+    ident_start: Option<u64>,
+    call_start: Option<u64>,
+    saved_stmt_start: u64,
+}
+
+priv struct SelBest {
+    found: bool,
+    span: ByteSpan,
+    len: u64,
+}
+
+@inline
+priv fn bracket_closer(b: u8) -> u8 {
+    if b == 40u8 { 41u8 }
+    else if b == 91u8 { 93u8 }
+    else if b == 123u8 { 125u8 }
+    else { 0u8 }
+}
+
+priv fn snap_span(text: str, lo: u64, hi: u64) -> ByteSpan {
+    let a = text.floor_char_boundary(lo)
+    let b = ceil_char_boundary(text, hi)
+    if a <= b { ByteSpan { lo: a, hi: b } } else { ByteSpan { lo: b, hi: a } }
+}
+
+@inline
+priv fn consider_sel(
+    text: str,
+    raw_lo: u64,
+    raw_hi: u64,
+    qlo: u64,
+    qhi: u64,
+    cur_len: u64,
+    empty: bool,
+    shrinking: bool,
+    mut best: SelBest,
+) {
+    if raw_hi <= raw_lo { return }
+    if shrinking && (raw_lo < qlo || raw_hi > qhi) { return }
+    let c = snap_span(text, raw_lo, raw_hi)
+    let clen = c.hi - c.lo
+    if clen == 0u64 { return }
+    if shrinking {
+        if clen < cur_len && (!best.found || clen > best.len) {
+            best.found = true
+            best.span = c
+            best.len = clen
+        }
+    } else {
+        let fits = if empty {
+            c.lo <= qlo && qlo <= c.hi
+        } else {
+            clen > cur_len && c.lo <= qlo && qhi <= c.hi
+        }
+        if fits && (!best.found || clen < best.len) {
+            best.found = true
+            best.span = c
+            best.len = clen
+        }
+    }
+}
+
+priv fn emit_words_in_range(
+    text: str,
+    b: [u8],
+    from: u64,
+    to: u64,
+    qlo: u64,
+    qhi: u64,
+    cur_len: u64,
+    empty: bool,
+    shrinking: bool,
+    mut best: SelBest,
+) {
+    let k = from
+    while k < to {
+        if is_ident_byte(b[k]) {
+            let w = k
+            k += 1u64
+            while k < to && is_ident_byte(b[k]) { k += 1u64 }
+            consider_sel(text, w, k, qlo, qhi, cur_len, empty, shrinking, mut best)
+        } else {
+            k += 1u64
+        }
+    }
+}
+
+priv fn trim_span(b: [u8], from: u64, to: u64) -> Option<ByteSpan> {
+    if to <= from { return .None }
+    let lo = from
+    while lo < to && is_ws(b[lo]) { lo += 1u64 }
+    let hi = to
+    while hi > lo && is_ws(b[hi - 1u64]) { hi -= 1u64 }
+    if hi > lo { .Some(ByteSpan { lo, hi }) } else { .None }
+}
+
+/// Checks whether bytes `[from..to)` form a member access separator (`.`, `?.`, `::`, `->`)
+/// with optional inline spaces/tabs around it.
+priv fn is_member_sep(b: [u8], from: u64, to: u64) -> bool {
+    let lo = from
+    while lo < to && (b[lo] == 32u8 || b[lo] == 9u8) { lo += 1u64 }
+    let hi = to
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8) { hi -= 1u64 }
+    let len = hi - lo
+    if len == 1u64 { return b[lo] == 46u8 }
+    if len == 2u64 {
+        let a = b[lo]
+        let c = b[lo + 1u64]
+        return (a == 58u8 && c == 58u8) || (a == 45u8 && c == 62u8) || (a == 63u8 && c == 46u8)
+    }
+    false
+}
+
+priv fn consider_line_candidates(
+    text: str,
+    b: [u8],
+    qlo: u64,
+    qhi: u64,
+    cur_len: u64,
+    empty: bool,
+    shrinking: bool,
+    mut best: SelBest,
+) {
+    let n = b.len()
+    if n == 0u64 { return }
+    let anchor = if qlo < n { qlo } else { n - 1u64 }
+    let line_lo = anchor
+    while line_lo > 0u64 {
+        let prev = b[line_lo - 1u64]
+        if prev == 10u8 { break }
+        if prev == 13u8 && !(line_lo < n && b[line_lo] == 10u8) { break }
+        line_lo -= 1u64
+    }
+    let line_hi = anchor
+    while line_hi < n && b[line_hi] != 10u8 && b[line_hi] != 13u8 {
+        line_hi += 1u64
+    }
+    if line_hi < n && b[line_hi] == 10u8 && line_hi > line_lo && b[line_hi - 1u64] == 13u8 {
+        line_hi -= 1u64
+    }
+    // Check that qhi is also on this same line before emitting line candidates.
+    if qhi <= line_hi {
+        if trim_span(b, line_lo, line_hi) is .Some(ts) {
+            consider_sel(text, ts.lo, ts.hi, qlo, qhi, cur_len, empty, shrinking, mut best)
+        }
+        consider_sel(text, line_lo, line_hi, qlo, qhi, cur_len, empty, shrinking, mut best)
+    }
+    consider_sel(text, 0u64, n, qlo, qhi, cur_len, empty, shrinking, mut best)
+}
+
+priv fn scan_selection_best(
+    text: str,
+    qlo: u64,
+    qhi: u64,
+    cur_len: u64,
+    empty: bool,
+    shrinking: bool,
+) -> SelBest {
+    let b: [u8] = text
+    let n = b.len()
+    let best = SelBest { found: false, span: ByteSpan.empty(0u64), len: 0u64 }
+    let stack: Vec<SelOpen> = []
+    let chain_start: u64 = 0u64
+    let chain_end: u64 = 0u64
+    let has_chain = false
+    let last_ident_start: u64 = 0u64
+    let last_ident_end: u64 = 0u64
+    let has_ident = false
+    let stmt_start: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if ch == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            // Line comment `// ...`: emit words, inner comment body, and full comment.
+            let c_start = i
+            let j = i + 2u64
+            while j < n && b[j] != 10u8 && b[j] != 13u8 { j += 1u64 }
+            emit_words_in_range(text, b, c_start + 2u64, j, qlo, qhi, cur_len, empty, shrinking, mut best)
+            if trim_span(b, c_start + 2u64, j) is .Some(inner) {
+                consider_sel(text, inner.lo, inner.hi, qlo, qhi, cur_len, empty, shrinking, mut best)
+            }
+            consider_sel(text, c_start, j, qlo, qhi, cur_len, empty, shrinking, mut best)
+            has_chain = false
+            has_ident = false
+            i = j
+        } else if ch == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            // Block comment `/* ... */`: emit words, inner comment body, and full comment.
+            let c_start = i
+            let j = i + 2u64
+            let closed = false
+            while j < n {
+                if b[j] == 42u8 && j + 1u64 < n && b[j + 1u64] == 47u8 {
+                    j += 2u64
+                    closed = true
+                    break
+                }
+                j += 1u64
+            }
+            let body_end = if closed { j - 2u64 } else { j }
+            emit_words_in_range(text, b, c_start + 2u64, body_end, qlo, qhi, cur_len, empty, shrinking, mut best)
+            if trim_span(b, c_start + 2u64, body_end) is .Some(inner) {
+                consider_sel(text, inner.lo, inner.hi, qlo, qhi, cur_len, empty, shrinking, mut best)
+            }
+            consider_sel(text, c_start, j, qlo, qhi, cur_len, empty, shrinking, mut best)
+            has_chain = false
+            has_ident = false
+            i = j
+        } else if ch == 34u8 || ch == 39u8 || ch == 96u8 {
+            // String literal `"..."`, `'...'`, `` `...` ``.
+            let start = i
+            let j = start + 1u64
+            let closed = false
+            let stop = false
+            while j < n && !stop && !closed {
+                let c = b[j]
+                if c == 92u8 {
+                    if j + 1u64 < n {
+                        let esc = b[j + 1u64]
+                        if (esc == 10u8 || esc == 13u8) && ch != 96u8 {
+                            stop = true
+                        } else {
+                            j += 2u64
+                        }
+                    } else {
+                        stop = true
+                    }
+                } else if c == ch {
+                    j += 1u64
+                    closed = true
+                } else if (c == 10u8 || c == 13u8) && ch != 96u8 {
+                    stop = true
+                } else {
+                    j += 1u64
+                }
+            }
+            let body_end = if closed { j - 1u64 } else { j }
+            emit_words_in_range(text, b, start + 1u64, body_end, qlo, qhi, cur_len, empty, shrinking, mut best)
+            consider_sel(text, start + 1u64, body_end, qlo, qhi, cur_len, empty, shrinking, mut best)
+            consider_sel(text, start, j, qlo, qhi, cur_len, empty, shrinking, mut best)
+            has_chain = false
+            has_ident = false
+            i = j
+        } else if bracket_closer(ch) != 0u8 {
+            let attach_ident: Option<u64> = if ch != 123u8 && has_ident && last_ident_end == i {
+                .Some(last_ident_start)
+            } else {
+                .None
+            }
+            let attach_chain: Option<u64> = if ch != 123u8 && has_chain && chain_end == i {
+                .Some(chain_start)
+            } else {
+                .None
+            }
+            stack.push(SelOpen {
+                at: i,
+                close: bracket_closer(ch),
+                ident_start: attach_ident,
+                call_start: attach_chain,
+                saved_stmt_start: stmt_start,
+            })
+            has_chain = false
+            has_ident = false
+            stmt_start = i + 1u64
+            i += 1u64
+        } else if ch == 41u8 || ch == 93u8 || ch == 125u8 {
+            if !stack.is_empty() && stack[stack.len() - 1u64].close == ch {
+                let top = stack[stack.len() - 1u64]
+                stack.truncate(stack.len() - 1u64)
+                let open = top.at
+                if ch == 125u8 {
+                    if trim_span(b, stmt_start, i) is .Some(st) {
+                        consider_sel(text, st.lo, st.hi, qlo, qhi, cur_len, empty, shrinking, mut best)
+                    }
+                    if trim_span(b, open + 1u64, i) is .Some(bi) {
+                        consider_sel(text, bi.lo, bi.hi, qlo, qhi, cur_len, empty, shrinking, mut best)
+                    }
+                } else if i > open + 1u64 {
+                    consider_sel(text, open + 1u64, i, qlo, qhi, cur_len, empty, shrinking, mut best)
+                }
+                consider_sel(text, open, i + 1u64, qlo, qhi, cur_len, empty, shrinking, mut best)
+                if top.ident_start is .Some(w) {
+                    consider_sel(text, w, i + 1u64, qlo, qhi, cur_len, empty, shrinking, mut best)
+                }
+                if top.call_start is .Some(cs) {
+                    consider_sel(text, cs, i + 1u64, qlo, qhi, cur_len, empty, shrinking, mut best)
+                    chain_start = cs
+                    chain_end = i + 1u64
+                    has_chain = true
+                } else {
+                    has_chain = false
+                }
+                has_ident = false
+                stmt_start = if ch == 125u8 { i + 1u64 } else { top.saved_stmt_start }
+            } else {
+                has_chain = false
+                has_ident = false
+            }
+            i += 1u64
+        } else if ch == 59u8 {
+            // Statement terminator `;` at current paren/brace level.
+            if trim_span(b, stmt_start, i + 1u64) is .Some(st) {
+                consider_sel(text, st.lo, st.hi, qlo, qhi, cur_len, empty, shrinking, mut best)
+            }
+            stmt_start = i + 1u64
+            has_chain = false
+            has_ident = false
+            i += 1u64
+        } else if is_ident_byte(ch) {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_byte(b[i]) { i += 1u64 }
+            consider_sel(text, start, i, qlo, qhi, cur_len, empty, shrinking, mut best)
+            if has_chain && is_member_sep(b, chain_end, start) {
+                chain_end = i
+                consider_sel(text, chain_start, chain_end, qlo, qhi, cur_len, empty, shrinking, mut best)
+            } else {
+                chain_start = start
+                chain_end = i
+                has_chain = true
+            }
+            last_ident_start = start
+            last_ident_end = i
+            has_ident = true
+        } else {
+            if ch == 10u8 || ch == 13u8 || ch == 44u8 {
+                if ch == 44u8 {
+                    has_chain = false
+                }
+                has_ident = false
+            }
+            i += 1u64
+        }
+    }
+    if stmt_start > 0u64 && stmt_start < n {
+        if trim_span(b, stmt_start, n) is .Some(st) {
+            consider_sel(text, st.lo, st.hi, qlo, qhi, cur_len, empty, shrinking, mut best)
+        }
+    }
+    consider_line_candidates(text, b, qlo, qhi, cur_len, empty, shrinking, mut best)
+    best
+}
+
+/// Expands `span` to the smallest strictly enclosing structural range in `text`,
+/// returning `span` (snapped to UTF-8 scalar boundaries) if nothing larger encloses it.
+pub fn expand_selection(text: str, span: ByteSpan) -> ByteSpan {
+    let n = text.len()
+    let norm = snap_span(text, std.num.min<u64>(span.lo, n), std.num.min<u64>(span.hi, n))
+    if norm.lo == 0u64 && norm.hi == n { return norm }
+    let best = scan_selection_best(text, norm.lo, norm.hi, norm.hi - norm.lo, norm.lo == norm.hi, false)
+    if best.found { best.span } else { norm }
+}
+
+/// Shrinks `span` to the largest strictly enclosed structural range in `text`,
+/// returning `span` unchanged when already empty or no smaller structure exists.
+pub fn shrink_selection(text: str, span: ByteSpan) -> ByteSpan {
+    let n = text.len()
+    let norm = snap_span(text, std.num.min<u64>(span.lo, n), std.num.min<u64>(span.hi, n))
+    if norm.lo == norm.hi { return norm }
+    let best = scan_selection_best(text, norm.lo, norm.hi, norm.hi - norm.lo, false, true)
+    if best.found { best.span } else { norm }
+}
+
+/// Computes the complete expansion hierarchy starting from caret `cursor_byte` up to the whole document.
+pub fn selection_hierarchy(text: str, cursor_byte: u64) -> Vec<ByteSpan> {
+    let n = text.len()
+    let pos = text.floor_char_boundary(std.num.min<u64>(cursor_byte, n))
+    let out: Vec<ByteSpan> = []
+    let cur = ByteSpan.empty(pos)
+    let guard: u64 = 0u64
+    while guard < 128u64 {
+        let next = expand_selection(text, cur)
+        if next == cur { break }
+        out.push(next)
+        cur = next
+        guard += 1u64
+    }
+    out
+}
+
+/// Smart expand/shrink selection state with an exact undo stack of prior expansions (`std.Storable`).
+@derive(Eq, Show)
+pub struct SelectionChain {
+    priv stack: Vec<ByteSpan>,
+    priv current: ByteSpan,
+}
+
+pub fn SelectionChain.new(cursor_byte: u64) -> SelectionChain {
+    SelectionChain { stack: [], current: ByteSpan.empty(cursor_byte) }
+}
+
+pub fn SelectionChain.from_span(span: ByteSpan) -> SelectionChain {
+    SelectionChain { stack: [], current: span }
+}
+
+pub fn SelectionChain.current(c: SelectionChain) -> ByteSpan {
+    c.current
+}
+
+pub fn SelectionChain.depth(c: SelectionChain) -> u64 {
+    c.stack.len()
+}
+
+pub fn SelectionChain.can_shrink(c: SelectionChain) -> bool {
+    !c.stack.is_empty()
+}
+
+pub fn SelectionChain.clear_history(mut c: SelectionChain) {
+    c.stack.clear()
+}
+
+pub fn SelectionChain.reset(mut c: SelectionChain, span: ByteSpan) {
+    c.stack.clear()
+    c.current = span
+}
+
+/// Expands the current selection one structural level and pushes the prior span onto the shrink stack.
+pub fn SelectionChain.expand(mut c: SelectionChain, text: str) -> ByteSpan {
+    let n = text.len()
+    let cur = snap_span(text, std.num.min<u64>(c.current.lo, n), std.num.min<u64>(c.current.hi, n))
+    c.current = cur
+    let next = expand_selection(text, cur)
+    if next != cur {
+        c.stack.push(cur)
+        c.current = next
+    }
+    c.current
+}
+
+/// Exact undo of the last `expand`, popping from the shrink stack. Unchanged if the stack is empty.
+pub fn SelectionChain.shrink(mut c: SelectionChain) -> ByteSpan {
+    if !c.stack.is_empty() {
+        let last = c.stack.len() - 1u64
+        c.current = c.stack[last]
+        c.stack.truncate(last)
+    }
+    c.current
+}
+
+/// Pops from the shrink stack if available, or falls back to `shrink_selection` when the stack is empty.
+pub fn SelectionChain.shrink_or_scan(mut c: SelectionChain, text: str) -> ByteSpan {
+    if !c.stack.is_empty() {
+        return c.shrink()
+    }
+    c.current = shrink_selection(text, c.current)
+    c.current
+}
+
+// ---- LSP `textDocument/selectionRange` chain parser & encoder -------------------------------
+
+/// Flattened LSP `SelectionRange` chain ordered innermost-to-outermost (`[range, parent, ...]`).
+@derive(Eq, Show)
+pub struct LspSelectionChain {
+    pub ranges: Vec<LspRange>,
+}
+
+priv fn parse_lsp_pos_val(v: view std.json.Value) -> Option<LspPosition> {
+    let .Some(lv) = v.get_view("line") else { return .None }
+    let .Some(cv) = v.get_view("character") else { return .None }
+    let .Some(line) = lv.as_u64() else { return .None }
+    let .Some(character) = cv.as_u64() else { return .None }
+    .Some(LspPosition { line, character })
+}
+
+priv fn parse_lsp_range_val(v: view std.json.Value) -> Option<LspRange> {
+    let .Some(sv) = v.get_view("start") else { return .None }
+    let .Some(ev) = v.get_view("end") else { return .None }
+    let .Some(start) = parse_lsp_pos_val(sv) else { return .None }
+    let .Some(end) = parse_lsp_pos_val(ev) else { return .None }
+    if !lsp_position_le(start, end) { return .None }
+    .Some(LspRange { start, end })
+}
+
+priv fn lsp_position_le(a: LspPosition, b: LspPosition) -> bool {
+    a.line < b.line || (a.line == b.line && a.character <= b.character)
+}
+
+priv fn collect_selection_chain(v: view std.json.Value, depth: u64, mut out: Vec<LspRange>) -> bool {
+    if depth >= 256u64 { return false }
+    let .Some(rv) = v.get_view("range") else { return false }
+    let .Some(r) = parse_lsp_range_val(rv) else { return false }
+    if !out.is_empty() {
+        let child = out[out.len() - 1u64]
+        if !lsp_position_le(r.start, child.start) || !lsp_position_le(child.end, r.end) {
+            return false
+        }
+    }
+    out.push(r)
+    if v.get_view("parent") is .Some(pv) {
+        if !pv.is_null() {
+            return collect_selection_chain(pv, depth + 1u64, mut out)
+        }
+    }
+    true
+}
+
+/// Parses an LSP `textDocument/selectionRange` JSON response (`SelectionRange[] | null`).
+pub fn decode_selection_ranges(json: str) -> Option<Vec<LspSelectionChain>> {
+    let trimmed = json.trim()
+    if trimmed == "null" { return .None }
+    let root = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => return .None }
+    if root.is_null() { return .None }
+    if !root.is_array() { return .None }
+    let chains: Vec<LspSelectionChain> = []
+    for i in 0u64..root.len() {
+        let .Some(item) = root.at_view(i) else { return .None }
+        let ranges: Vec<LspRange> = []
+        if !collect_selection_chain(item, 0u64, mut ranges) { return .None }
+        chains.push(LspSelectionChain { ranges })
+    }
+    .Some(chains)
+}
+
+priv fn build_selection_range_val(ranges: Vec<LspRange>, idx: u64) -> std.json.Value {
+    let r = ranges[idx]
+    let start_obj = std.json.object()
+    start_obj.push("line", .Number { value: std.json.Number { text: "${r.start.line}" } })
+    start_obj.push("character", .Number { value: std.json.Number { text: "${r.start.character}" } })
+    let end_obj = std.json.object()
+    end_obj.push("line", .Number { value: std.json.Number { text: "${r.end.line}" } })
+    end_obj.push("character", .Number { value: std.json.Number { text: "${r.end.character}" } })
+    let range_obj = std.json.object()
+    range_obj.push("start", start_obj.finish())
+    range_obj.push("end", end_obj.finish())
+
+    let node = std.json.object()
+    node.push("range", range_obj.finish())
+    if idx + 1u64 < ranges.len() {
+        node.push("parent", build_selection_range_val(ranges, idx + 1u64))
+    }
+    node.finish()
+}
+
+/// Encodes `LspSelectionChain` list into nested LSP `SelectionRange[]` JSON.
+pub fn encode_selection_ranges(chains: Vec<LspSelectionChain>) -> str {
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for ch in chains {
+        if !ch.ranges.is_empty() {
+            arr.push(build_selection_range_val(ch.ranges, 0u64))
+        }
+    }
+    let list_val = std.json.Value.List { items: arr }
+    std.json.encode(list_val)
+}
+
+/// Converts an `LspSelectionChain` to deduplicated UTF-8 `ByteSpan`s (innermost-to-outermost).
+pub fn selection_chain_to_bytes(text: str, chain: LspSelectionChain, enc: LspEncoding) -> Vec<ByteSpan> {
+    let starts = line_starts(text)
+    let out: Vec<ByteSpan> = []
+    for r in chain.ranges {
+        let sp = lsp_range_to_span(text, starts, r, enc)
+        if out.is_empty() || out[out.len() - 1u64] != sp {
+            out.push(sp)
+        }
+    }
+    out
+}
+
+/// Returns the ordered byte spans for the requested position in an LSP selection response.
+pub fn lsp_selection_bytes_at(text: str, json: str, index: u64, enc: LspEncoding) -> Option<Vec<ByteSpan>> {
+    let .Some(chains) = decode_selection_ranges(json) else { return .None }
+    if index >= chains.len() { return .None }
+    .Some(selection_chain_to_bytes(text, chains[index], enc))
+}
+
+// =============================================================================================
+// 3. Document & Terminal Link Detector (`detect_links`)
+// =============================================================================================
+
+/// Category of a detected document or terminal link.
+@derive(Copy, Eq, Show)
+pub enum LinkKind {
+    Http,
+    Https,
+    FileUri,
+    Path,
+}
+
+/// A detected link in document/terminal text with parsed target, optional 1-based line/col,
+/// and exact half-open UTF-8 byte offsets `[byte_start, byte_end)`.
+@derive(Eq, Show)
+pub struct DetectedLink {
+    pub kind: LinkKind,
+    pub target: str,
+    pub line: Option<u64> = .None,
+    pub col: Option<u64> = .None,
+    pub byte_start: u64,
+    pub byte_end: u64,
+}
+
+priv fn matches_ci_at(b: [u8], at: u64, pat: str) -> bool {
+    let plen = pat.len()
+    if at + plen > b.len() { return false }
+    for i in 0u64..plen {
+        if ascii_lower(b[at + i]) != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_url_stop(c: u8) -> bool {
+    is_ws(c) || c == 60u8 || c == 62u8 || c == 34u8 || c == 39u8 || c == 96u8
+}
+
+priv fn is_trailing_punct(c: u8) -> bool {
+    c == 46u8 || c == 44u8 || c == 59u8 || c == 58u8 || c == 33u8 || c == 63u8
+}
+
+priv fn unhex_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+priv fn percent_decode(s: str) -> Option<str> {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == 37u8 {
+            if i + 2u64 >= n { return .None }
+            let .Some(h) = unhex_nibble(b[i + 1u64]) else { return .None }
+            let .Some(l) = unhex_nibble(b[i + 2u64]) else { return .None }
+            let byte = h * 16u8 + l
+            if byte == 0u8 { return .None }
+            out.push_byte(byte)
+            i += 3u64
+        } else {
+            if c == 0u8 { return .None }
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    let decoded = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(decoded)
+}
+
+priv fn has_drive_prefix(s: str) -> bool {
+    s.len() >= 2u64 && is_alpha(s.byte(0)) && s.byte(1) == 58u8
+}
+
+priv fn decode_file_uri_target(uri: str) -> Option<str> {
+    if uri.len() < 7u64 { return .None }
+    let b: [u8] = uri
+    let body_end = uri.len()
+    for i in 7u64..uri.len() {
+        if b[i] == 63u8 || b[i] == 35u8 {
+            body_end = i
+            break
+        }
+    }
+    // Strip optional trailing `:line[:col]` before decoding path if present on `file://.../x.rs:10:2`.
+    let body = uri[7u64..body_end]
+    let path_end = body.len()
+    let body_b: [u8] = body
+    // Never strip the Windows drive colon at `/C:` (index 2) or `C:` (index 1).
+    let min_colon: u64 = if path_end >= 3u64 && body_b[0] == 47u8 && is_alpha(body_b[1]) && body_b[2] == 58u8 {
+        3u64
+    } else if path_end >= 2u64 && is_alpha(body_b[0]) && body_b[1] == 58u8 {
+        2u64
+    } else {
+        0u64
+    }
+    let last_slash: u64 = min_colon
+    for i in min_colon..path_end {
+        if body_b[i] == 47u8 || body_b[i] == 92u8 { last_slash = i + 1u64 }
+    }
+    let split = split_colon_loc(body_b, last_slash, path_end)
+    if split.1.is_some() {
+        path_end = split.0
+    }
+    let clean_body = body[0u64..path_end]
+    let slash_idx = clean_body.len()
+    for i in 0u64..clean_body.len() {
+        if clean_body.byte(i) == 47u8 {
+            slash_idx = i
+            break
+        }
+    }
+    let auth_raw = clean_body[0u64..slash_idx]
+    let path_raw = if slash_idx < clean_body.len() { clean_body[slash_idx..clean_body.len()] } else { "" }
+    let .Some(auth) = percent_decode(auth_raw) else { return .None }
+    let .Some(path) = percent_decode(path_raw) else { return .None }
+    if auth.is_empty() || std.text.eq_ignore_ascii_case(auth, "localhost") {
+        if path.starts_with("/") {
+            let rest = path[1u64..path.len()].clone()
+            if has_drive_prefix(rest) {
+                return .Some(rest.replace("/", "\\"))
+            }
+            return .Some(path)
+        }
+        return .Some(path)
+    }
+    if auth.len() == 2u64 && has_drive_prefix(auth) {
+        return .Some("${auth}${path.replace("/", "\\")}")
+    }
+    .Some("\\\\${auth}${path.replace("/", "\\")}")
+}
+
+priv fn parse_u64_slice(b: [u8], lo: u64, hi: u64) -> Option<u64> {
+    if hi <= lo { return .None }
+    let acc: u64 = 0u64
+    for i in lo..hi {
+        let c = b[i]
+        if !is_digit(c) { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    if acc > 0u64 { .Some(acc) } else { .None }
+}
+
+priv fn parse_file_uri_line_col(uri: str) -> (Option<u64>, Option<u64>) {
+    let b: [u8] = uri
+    let n = b.len()
+    let hash_pos: Option<u64> = .None
+    for i in 7u64..n {
+        if b[i] == 35u8 {
+            hash_pos = .Some(i)
+            break
+        }
+    }
+    if hash_pos is .Some(hp) {
+        let p = hp + 1u64
+        if p < n && (b[p] == 76u8 || b[p] == 108u8) { p += 1u64 }
+        let l_start = p
+        while p < n && is_digit(b[p]) { p += 1u64 }
+        if p > l_start {
+            let line_v = parse_u64_slice(b, l_start, p)
+            if p < n && (b[p] == 67u8 || b[p] == 99u8 || b[p] == 58u8 || b[p] == 44u8) {
+                let c_start = p + 1u64
+                let q = c_start
+                while q < n && is_digit(b[q]) { q += 1u64 }
+                if q > c_start {
+                    return (line_v, parse_u64_slice(b, c_start, q))
+                }
+            }
+            return (line_v, .None)
+        }
+    }
+    // Fallback: check `:line` or `:line:col` before `#`/`?` or at end.
+    let end_p = n
+    for i in 7u64..n {
+        if b[i] == 63u8 || b[i] == 35u8 {
+            end_p = i
+            break
+        }
+    }
+    let path_tail = 7u64
+    for i in 7u64..end_p {
+        if b[i] == 47u8 || b[i] == 92u8 { path_tail = i + 1u64 }
+    }
+    let location = split_colon_loc(b, path_tail, end_p)
+    (location.1, location.2)
+}
+
+/// Returns the end of a URL after trimming trailing punctuation in `O(url_len)`.
+priv fn scan_url_end(b: [u8], start: u64, prefix_len: u64) -> u64 {
+    let n = b.len()
+    let j = start + prefix_len
+    let paren_depth: u64 = 0u64
+    let bracket_depth: u64 = 0u64
+    let brace_depth: u64 = 0u64
+    while j < n {
+        let c = b[j]
+        if is_url_stop(c) { break }
+        if c == 40u8 {
+            paren_depth += 1u64
+        } else if c == 41u8 {
+            if paren_depth > 0u64 { paren_depth -= 1u64 } else { break }
+        } else if c == 91u8 {
+            bracket_depth += 1u64
+        } else if c == 93u8 {
+            if bracket_depth > 0u64 { bracket_depth -= 1u64 } else { break }
+        } else if c == 123u8 {
+            brace_depth += 1u64
+        } else if c == 125u8 {
+            if brace_depth > 0u64 { brace_depth -= 1u64 } else { break }
+        }
+        j += 1u64
+    }
+    while j > start + prefix_len && is_trailing_punct(b[j - 1u64]) {
+        j -= 1u64
+    }
+    j
+}
+
+@inline
+priv fn is_sep(c: u8) -> bool {
+    c == 47u8 || c == 92u8
+}
+
+@inline
+priv fn is_path_delim(c: u8) -> bool {
+    is_ws(c) || c == 60u8 || c == 62u8 || c == 34u8 || c == 39u8 || c == 96u8
+        || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8
+        || c == 44u8 || c == 59u8 || c == 61u8
+}
+
+priv fn has_alpha_ext(b: [u8], lo: u64, hi: u64) -> bool {
+    let i = hi
+    let dot: Option<u64> = .None
+    while i > lo {
+        i -= 1u64
+        let c = b[i]
+        if is_sep(c) { break }
+        if c == 46u8 {
+            dot = .Some(i)
+            break
+        }
+    }
+    let .Some(d) = dot else { return false }
+    // Extension must be non-empty, <= 12 chars, start after a non-dot/non-sep char, and have a letter.
+    if d == lo || is_sep(b[d - 1u64]) || b[d - 1u64] == 46u8 { return false }
+    let ext_len = hi - (d + 1u64)
+    if ext_len == 0u64 || ext_len > 12u64 { return false }
+    let has_letter = false
+    for k in (d + 1u64)..hi {
+        let c = b[k]
+        if is_alpha(c) { has_letter = true }
+        else if !is_digit(c) { return false }
+    }
+    has_letter
+}
+
+priv fn is_valid_file_path_bytes(b: [u8], lo: u64, hi: u64, has_line_col: bool) -> bool {
+    if hi <= lo { return false }
+    if is_sep(b[hi - 1u64]) { return false }
+    let win_drive = hi - lo >= 4u64 && is_alpha(b[lo]) && b[lo + 1u64] == 58u8 && is_sep(b[lo + 2u64])
+    let unc = hi - lo >= 5u64 && b[lo] == 92u8 && b[lo + 1u64] == 92u8
+    let has_sep = false
+    for i in lo..hi {
+        if b[i] == 58u8 && !(win_drive && i == lo + 1u64) { return false }
+        if is_sep(b[i]) { has_sep = true }
+    }
+    if win_drive || unc { return true }
+    let ext_ok = has_alpha_ext(b, lo, hi)
+    if has_sep && (ext_ok || has_line_col) { return true }
+    if has_line_col && ext_ok { return true }
+    false
+}
+
+/// Attempts to parse `(line[, col])` starting at `open_paren` (`b[open_paren] == '('`).
+/// Returns `(close_paren_plus_1, line, col)` on match.
+priv fn try_parse_paren_loc(b: [u8], open_paren: u64) -> Option<(u64, u64, Option<u64>)> {
+    let n = b.len()
+    if open_paren >= n || b[open_paren] != 40u8 { return .None }
+    let p = open_paren + 1u64
+    let l_lo = p
+    while p < n && is_digit(b[p]) { p += 1u64 }
+    if p == l_lo { return .None }
+    let .Some(line_v) = parse_u64_slice(b, l_lo, p) else { return .None }
+    if p < n && b[p] == 41u8 {
+        return .Some((p + 1u64, line_v, .None))
+    }
+    if p < n && b[p] == 44u8 {
+        p += 1u64
+        while p < n && b[p] == 32u8 { p += 1u64 }
+        let c_lo = p
+        while p < n && is_digit(b[p]) { p += 1u64 }
+        if p > c_lo && p < n && b[p] == 41u8 {
+            if parse_u64_slice(b, c_lo, p) is .Some(col_v) {
+                return .Some((p + 1u64, line_v, .Some(col_v)))
+            }
+        }
+    }
+    .None
+}
+
+/// Splits trailing `:line` or `:line:col` from `[lo..hi)`. Returns `(path_hi, line, col)`.
+priv fn split_colon_loc(b: [u8], lo: u64, hi: u64) -> (u64, Option<u64>, Option<u64>) {
+    // Strip trailing `:` (e.g. `src/main.rs:10:5: error`) before parsing digits.
+    let end = hi
+    while end > lo && b[end - 1u64] == 58u8 { end -= 1u64 }
+    if end <= lo { return (hi, .None, .None) }
+
+    // Find up to two `:digits` segments from the right, never consuming drive colon `X:` at `lo + 1`.
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    let k = end
+    while k > lo {
+        k -= 1u64
+        if b[k] == 58u8 {
+            if k == lo + 1u64 && is_alpha(b[lo]) { break }
+            if c1.is_none() { c1 = .Some(k) }
+            else { c2 = .Some(k); break }
+        } else if !is_digit(b[k]) {
+            break
+        }
+    }
+    if c1 is .Some(p1) {
+        if c2 is .Some(p2) {
+            if p1 > p2 + 1u64 && end > p1 + 1u64 {
+                if parse_u64_slice(b, p2 + 1u64, p1) is .Some(lv) {
+                    if parse_u64_slice(b, p1 + 1u64, end) is .Some(cv) {
+                        return (p2, .Some(lv), .Some(cv))
+                    }
+                }
+            }
+        }
+        if end > p1 + 1u64 {
+            if parse_u64_slice(b, p1 + 1u64, end) is .Some(lv) {
+                return (p1, .Some(lv), .None)
+            }
+        }
+    }
+    (end, .None, .None)
+}
+
+/// Single-pass linear scanner detecting `http://`, `https://`, `file://` URIs, and compiler/editor
+/// `path/to/file.ext:line[:col]` or `path(line,col)` links (both POSIX and Windows `C:\...` paths).
+pub fn detect_links(text: str) -> Vec<DetectedLink> {
+    let b: [u8] = text
+    let n = b.len()
+    let out: Vec<DetectedLink> = []
+    let i: u64 = 0u64
+
+    while i < n {
+        let ch = b[i]
+        if is_path_delim(ch) {
+            i += 1u64
+            continue
+        }
+
+        // Token boundary check: preceding byte must not be ASCII alnum (or path char inside a token).
+        let at_boundary = i == 0u64 || is_path_delim(b[i - 1u64]) || b[i - 1u64] == 58u8
+        if !at_boundary {
+            i += 1u64
+            continue
+        }
+
+        // 1. Check URL schemes (`https://`, `http://`, `file://`).
+        if matches_ci_at(b, i, "https://") {
+            let end_pos = scan_url_end(b, i, 8u64)
+            if end_pos > i + 8u64 {
+                out.push(DetectedLink {
+                    kind: .Https,
+                    target: text[i..end_pos].clone(),
+                    line: .None,
+                    col: .None,
+                    byte_start: i,
+                    byte_end: end_pos,
+                })
+                i = end_pos
+                continue
+            }
+        } else if matches_ci_at(b, i, "http://") {
+            let end_pos = scan_url_end(b, i, 7u64)
+            if end_pos > i + 7u64 {
+                out.push(DetectedLink {
+                    kind: .Http,
+                    target: text[i..end_pos].clone(),
+                    line: .None,
+                    col: .None,
+                    byte_start: i,
+                    byte_end: end_pos,
+                })
+                i = end_pos
+                continue
+            }
+        } else if matches_ci_at(b, i, "file://") {
+            let end_pos = scan_url_end(b, i, 7u64)
+            if end_pos > i + 7u64 {
+                let raw_uri = text[i..end_pos].clone()
+                let lc = parse_file_uri_line_col(raw_uri)
+                let target = decode_file_uri_target(raw_uri) ?? raw_uri
+                out.push(DetectedLink {
+                    kind: .FileUri,
+                    target,
+                    line: lc.0,
+                    col: lc.1,
+                    byte_start: i,
+                    byte_end: end_pos,
+                })
+                i = end_pos
+                continue
+            }
+        }
+
+        // 2. Scan candidate compiler/file path token.
+        let tok_start = i
+        let j = i
+        while j < n && !is_path_delim(b[j]) {
+            j += 1u64
+        }
+        let tok_end = j
+
+        // Check for `path(line,col)` / `path(line)` MSVC-style suffix.
+        if tok_end < n && b[tok_end] == 40u8 {
+            if try_parse_paren_loc(b, tok_end) is .Some(pl) {
+                let full_end = pl.0
+                if is_valid_file_path_bytes(b, tok_start, tok_end, true) {
+                    out.push(DetectedLink {
+                        kind: .Path,
+                        target: text[tok_start..tok_end].clone(),
+                        line: .Some(pl.1),
+                        col: pl.2,
+                        byte_start: tok_start,
+                        byte_end: full_end,
+                    })
+                    i = full_end
+                    continue
+                }
+            }
+        }
+
+        // Trim trailing `.`, `,`, `;`, `!`, `?` before checking `:line[:col]`.
+        let trimmed_end = tok_end
+        while trimmed_end > tok_start && (b[trimmed_end - 1u64] == 46u8 || b[trimmed_end - 1u64] == 44u8
+            || b[trimmed_end - 1u64] == 59u8 || b[trimmed_end - 1u64] == 33u8 || b[trimmed_end - 1u64] == 63u8) {
+            trimmed_end -= 1u64
+        }
+        // Trim trailing `:` (e.g. `src/main.rs:42:7:`).
+        while trimmed_end > tok_start && b[trimmed_end - 1u64] == 58u8 {
+            trimmed_end -= 1u64
+        }
+
+        if trimmed_end > tok_start {
+            let split = split_colon_loc(b, tok_start, trimmed_end)
+            let path_hi = split.0
+            let line_opt = split.1
+            let col_opt = split.2
+            // Trim trailing dots on path if colon loc was split, e.g. shouldn't happen unless malformed.
+            if is_valid_file_path_bytes(b, tok_start, path_hi, line_opt.is_some()) {
+                out.push(DetectedLink {
+                    kind: .Path,
+                    target: text[tok_start..path_hi].clone(),
+                    line: line_opt,
+                    col: col_opt,
+                    byte_start: tok_start,
+                    byte_end: trimmed_end,
+                })
+                i = tok_end
+                continue
+            }
+        }
+
+        i = if tok_end > tok_start { tok_end } else { tok_start + 1u64 }
+    }
+    out
+}
+
+/// Returns the detected link covering `cursor_byte` (`byte_start <= cursor_byte < byte_end`), if any.
+pub fn link_at(text: str, cursor_byte: u64) -> Option<DetectedLink> {
+    if cursor_byte >= text.len() { return .None }
+    let links = detect_links(text)
+    for l in move links {
+        if cursor_byte >= l.byte_start && cursor_byte < l.byte_end {
+            return .Some(l)
+        }
+    }
+    .None
+}

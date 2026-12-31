@@ -1,5 +1,18 @@
-/// View: Toggle Full Screen (F11). The window loop makes the host call.
+/// View: Toggle Full Screen (F11), Zen Mode (`workbench.action.toggleZenMode`),
+/// and Centered Editor Layout (`workbench.action.toggleCenteredLayout`).
+/// The window loop performs the host full-screen call when a `.ToggleFullScreen` chore arrives.
 namespace aorta.app
+
+/// Command ID for toggling Zen Mode (VS Code / RSCode compatibility).
+pub const ZEN_MODE_COMMAND: str = "workbench.action.toggleZenMode"
+/// Command ID for toggling Centered Editor Layout (VS Code / RSCode compatibility).
+pub const CENTERED_LAYOUT_COMMAND: str = "workbench.action.toggleCenteredLayout"
+/// Default window (ms) in which two Escape presses exit Zen Mode (`Esc Esc`).
+pub const ZEN_DOUBLE_ESC_WINDOW_MS: u64 = 500u64
+/// Default maximum editor column width (px) when Centered Editor Layout is active.
+pub const CENTERED_DEFAULT_MAX_COL_W: f32 = 960.0
+/// Default minimum horizontal margin (px) required on each side before centering activates.
+pub const CENTERED_DEFAULT_MIN_SIDE_MARGIN: f32 = 48.0
 
 /// The host call needs the window, so it travels as a chore.
 pub fn App.toggle_full_screen(mut s: App) { s.chores.push(.ToggleFullScreen) }
@@ -12,6 +25,357 @@ pub fn App.full_screen_key(mut s: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
     true
 }
 
+/// Snapshot of workbench chrome visibility saved on Zen Mode entry and restored on exit.
+@derive(Copy, Eq)
+pub struct ChromeVisibility {
+    pub activity_bar: bool = true
+    pub sidebar: bool = true
+    pub panel: bool = false
+    pub status_bar: bool = true
+    pub tabs: bool = true
+    pub full_screen: bool = false
+}
+
+pub fn ChromeVisibility.default_visible() -> ChromeVisibility { ChromeVisibility {} }
+
+pub fn ChromeVisibility.hidden() -> ChromeVisibility {
+    ChromeVisibility {
+        activity_bar: false
+        sidebar: false
+        panel: false
+        status_bar: false
+        tabs: false
+        full_screen: false
+    }
+}
+
+/// Controls tab-bar visibility while Zen Mode is active (mirrors `zenMode.showTabs`).
+@derive(Copy, Eq)
+pub enum ZenShowTabs {
+    Multiple
+    Single
+    None
+}
+
+pub fn ZenShowTabs.shows_tabs(mode: ZenShowTabs, tab_count: u64) -> bool {
+    match mode {
+        .Multiple => tab_count > 1u64
+        .Single => tab_count >= 1u64
+        .None => false
+    }
+}
+
+/// Options governing what Zen Mode hides or toggles (mirrors `zenMode.*` settings).
+@derive(Copy, Eq)
+pub struct ZenConfig {
+    pub full_screen: bool = true
+    pub center_layout: bool = true
+    pub hide_activity_bar: bool = true
+    pub hide_sidebar: bool = true
+    pub hide_panel: bool = true
+    pub hide_status_bar: bool = true
+    pub show_tabs: ZenShowTabs = .None
+    pub hide_line_numbers: bool = false
+    pub silent_notifications: bool = true
+    pub double_esc_window_ms: u64 = ZEN_DOUBLE_ESC_WINDOW_MS
+}
+
+/// Outcome of a Zen Mode state transition.
+@derive(Copy, Eq)
+pub enum ZenTransition {
+    None
+    Entered { request_full_screen: bool }
+    Exited { request_full_screen: bool }
+}
+
+/// Computed horizontal geometry for Centered Editor Layout within an editor area.
+@derive(Copy)
+pub struct CenteredLayoutRect {
+    pub x: f32 = 0.0
+    pub w: f32 = 0.0
+    pub left_margin: f32 = 0.0
+    pub right_margin: f32 = 0.0
+    pub active: bool = false
+}
+
+/// Pure horizontal centering calculation for the editor column.
+///
+/// When `area_w` is at least `max_col_w + 2 * min_side_margin`, the editor column is centered
+/// at width `max_col_w` with equal side margins (each at least `min_side_margin`). Otherwise
+/// centering collapses gracefully to full width (`x = 0`, `w = area_w`, `active = false`).
+/// In all finite positive cases `left_margin + w + right_margin == area_w`.
+pub fn centered_editor_rect(area_w: f32, max_col_w: f32, min_side_margin: f32) -> CenteredLayoutRect {
+    if !std.f32.is_finite(area_w) || !(area_w > 0.0) {
+        return CenteredLayoutRect {}
+    }
+    let margin_min = if !std.f32.is_finite(min_side_margin) || min_side_margin < 0.0 { 0.0 } else { min_side_margin }
+    if !std.f32.is_finite(max_col_w) || !(max_col_w > 0.0) {
+        return CenteredLayoutRect { x: 0.0, w: area_w, left_margin: 0.0, right_margin: 0.0, active: false }
+    }
+    let needed = max_col_w + margin_min * 2.0
+    if !std.f32.is_finite(needed) || area_w < needed {
+        return CenteredLayoutRect { x: 0.0, w: area_w, left_margin: 0.0, right_margin: 0.0, active: false }
+    }
+    let left = (area_w - max_col_w) * 0.5
+    let right = area_w - max_col_w - left
+    CenteredLayoutRect {
+        x: left
+        w: max_col_w
+        left_margin: left
+        right_margin: right
+        active: true
+    }
+}
+
+/// State and configuration for Centered Editor Layout (`workbench.action.toggleCenteredLayout`).
+@derive(Copy)
+pub struct CenteredLayoutState {
+    pub enabled: bool = false
+    pub max_col_w: f32 = CENTERED_DEFAULT_MAX_COL_W
+    pub min_side_margin: f32 = CENTERED_DEFAULT_MIN_SIDE_MARGIN
+    pub auto_disable_on_split: bool = true
+}
+
+pub fn CenteredLayoutState.new() -> CenteredLayoutState { CenteredLayoutState {} }
+
+pub fn CenteredLayoutState.toggle(mut c: CenteredLayoutState) -> bool {
+    c.enabled = !c.enabled
+    c.enabled
+}
+
+pub fn CenteredLayoutState.set_enabled(mut c: CenteredLayoutState, on: bool) {
+    c.enabled = on
+}
+
+pub fn CenteredLayoutState.set_max_width(mut c: CenteredLayoutState, max_col_w: f32) {
+    c.max_col_w = if !std.f32.is_finite(max_col_w) || !(max_col_w > 0.0) {
+        CENTERED_DEFAULT_MAX_COL_W
+    } else {
+        max_col_w
+    }
+}
+
+pub fn CenteredLayoutState.set_min_side_margin(mut c: CenteredLayoutState, min_side_margin: f32) {
+    c.min_side_margin = if !std.f32.is_finite(min_side_margin) || min_side_margin < 0.0 {
+        0.0
+    } else {
+        min_side_margin
+    }
+}
+
+/// True when centering should apply given the current editor split group count.
+pub fn CenteredLayoutState.effective_active(c: CenteredLayoutState, split_count: u64) -> bool {
+    c.enabled && !(c.auto_disable_on_split && split_count > 1u64)
+}
+
+/// Compute the effective editor rectangle for `area_w` and `split_count`.
+pub fn CenteredLayoutState.rect(c: CenteredLayoutState, area_w: f32, split_count: u64) -> CenteredLayoutRect {
+    if !c.effective_active(split_count) {
+        let safe_w = if !std.f32.is_finite(area_w) || !(area_w > 0.0) { 0.0 } else { area_w }
+        return CenteredLayoutRect { x: 0.0, w: safe_w, left_margin: 0.0, right_margin: 0.0, active: false }
+    }
+    centered_editor_rect(area_w, c.max_col_w, c.min_side_margin)
+}
+
+/// State machine for Zen Mode (`workbench.action.toggleZenMode`) and its nested centered layout.
+@derive(Copy)
+pub struct ZenState {
+    pub active: bool = false
+    pub saved_chrome: Option<ChromeVisibility> = .None
+    pub current_chrome: ChromeVisibility = ChromeVisibility {}
+    pub saved_centered: Option<bool> = .None
+    /// Full-screen state requested by the outstanding window chores.
+    pub pending_full_screen: Option<bool> = .None
+    pub last_esc_ms: Option<u64> = .None
+    pub config: ZenConfig = ZenConfig {}
+    pub centered: CenteredLayoutState = CenteredLayoutState {}
+}
+
+pub fn ZenState.new() -> ZenState { ZenState {} }
+
+pub fn ZenState.with_config(config: ZenConfig) -> ZenState {
+    ZenState { config }
+}
+
+/// Enter Zen Mode, saving `prior` chrome visibility and centered-layout state once.
+/// Calling `enter` while already active is a no-op so the original snapshot is never clobbered.
+/// Hidden chrome elements stay hidden even when the corresponding `hide_*` option is false.
+pub fn ZenState.enter(mut z: ZenState, prior: ChromeVisibility, tab_count: u64) -> ZenTransition {
+    if z.active { return .None }
+    z.last_esc_ms = .None
+    z.saved_chrome = .Some(prior)
+    z.saved_centered = .Some(z.centered.enabled)
+    let next = ChromeVisibility {
+        activity_bar: if z.config.hide_activity_bar { false } else { prior.activity_bar }
+        sidebar: if z.config.hide_sidebar { false } else { prior.sidebar }
+        panel: if z.config.hide_panel { false } else { prior.panel }
+        status_bar: if z.config.hide_status_bar { false } else { prior.status_bar }
+        tabs: prior.tabs && z.config.show_tabs.shows_tabs(tab_count)
+        full_screen: if z.config.full_screen { true } else { prior.full_screen }
+    }
+    z.current_chrome = next
+    if z.config.center_layout { z.centered.enabled = true }
+    z.active = true
+    .Entered { request_full_screen: next.full_screen != prior.full_screen }
+}
+
+/// Exit Zen Mode and restore the saved chrome visibility and centered-layout state.
+/// Calling `exit` while inactive is a no-op.
+pub fn ZenState.exit(mut z: ZenState) -> ZenTransition {
+    if !z.active { return .None }
+    let cur_fs = z.current_chrome.full_screen
+    let restored = match z.saved_chrome {
+        .Some(c) => c
+        .None => ChromeVisibility.default_visible()
+    }
+    if z.saved_centered is .Some(prev_centered) {
+        z.centered.enabled = prev_centered
+    }
+    z.saved_chrome = .None
+    z.saved_centered = .None
+    z.last_esc_ms = .None
+    z.current_chrome = restored
+    z.active = false
+    .Exited { request_full_screen: restored.full_screen != cur_fs }
+}
+
+/// Toggle Zen Mode on or off.
+pub fn ZenState.toggle(mut z: ZenState, prior: ChromeVisibility, tab_count: u64) -> ZenTransition {
+    if z.active { z.exit() } else { z.enter(prior, tab_count) }
+}
+
+/// Handle an Escape key press at monotonic timestamp `now_ms`.
+/// Two presses within `config.double_esc_window_ms` exit Zen Mode cleanly.
+/// Returns `.None` on the first press, after expiration, when inactive, or when disabled (`0`).
+pub fn ZenState.on_escape(mut z: ZenState, now_ms: u64) -> ZenTransition {
+    if !z.active {
+        z.last_esc_ms = .None
+        return .None
+    }
+    let window = z.config.double_esc_window_ms
+    if window == 0u64 {
+        z.last_esc_ms = .None
+        return .None
+    }
+    if z.last_esc_ms is .Some(prev) {
+        if now_ms >= prev && now_ms - prev <= window {
+            return z.exit()
+        }
+    }
+    z.last_esc_ms = .Some(now_ms)
+    .None
+}
+
+/// Clear any pending first Escape timestamp (call on intervening non-Escape input).
+pub fn ZenState.cancel_escape(mut z: ZenState) {
+    z.last_esc_ms = .None
+}
+
+/// Toggle Centered Editor Layout inside this Zen state.
+pub fn ZenState.toggle_centered_layout(mut z: ZenState) -> bool {
+    z.centered.toggle()
+}
+
+/// Effective centered editor rect for the given editor area width and split group count.
+pub fn ZenState.effective_centered_rect(z: ZenState, area_w: f32, split_count: u64) -> CenteredLayoutRect {
+    z.centered.rect(area_w, split_count)
+}
+
+/// Whether line numbers should be displayed, respecting `config.hide_line_numbers` in Zen Mode.
+pub fn ZenState.show_line_numbers(z: ZenState, prior_show: bool) -> bool {
+    if z.active && z.config.hide_line_numbers { false } else { prior_show }
+}
+
+/// Whether notifications should be silenced while Zen Mode is active.
+pub fn ZenState.silence_notifications(z: ZenState) -> bool {
+    z.active && z.config.silent_notifications
+}
+
+/// Dispatch Zen Mode / Centered Editor Layout command IDs; returns true if handled.
+pub fn ZenState.on_command(mut z: ZenState, id: str, prior: ChromeVisibility, tab_count: u64) -> bool {
+    if id == ZEN_MODE_COMMAND {
+        let _ = z.toggle(prior, tab_count)
+        return true
+    }
+    if id == CENTERED_LAYOUT_COMMAND {
+        let _ = z.toggle_centered_layout()
+        return true
+    }
+    false
+}
+
+/// Capture live App chrome state (`s.side`, `s.panel`, `s.full_screen`) together with external
+/// bar visibility flags supplied by the frame layer.
+pub fn App.snapshot_chrome(s: App, activity_bar: bool, status_bar: bool, tabs: bool) -> ChromeVisibility {
+    ChromeVisibility {
+        activity_bar
+        sidebar: s.side
+        panel: s.panel
+        status_bar
+        tabs
+        full_screen: s.full_screen
+    }
+}
+
+/// Project the state after all queued toggles, including any queued by F11. The window
+/// loop drains the chores as a batch and updates `s.full_screen` for each delivered toggle.
+priv fn App.requested_full_screen(s: App) -> Option<bool> {
+    let pending: Option<bool> = .None
+    for chore in s.chores {
+        if chore is .ToggleFullScreen { pending = .Some(!(pending ?? s.full_screen)) }
+    }
+    pending
+}
+
+priv fn App.apply_chrome_request(mut s: App, chrome: ChromeVisibility, pending: Option<bool>) -> Option<bool> {
+    s.side = chrome.sidebar
+    s.panel = chrome.panel
+    if (pending ?? s.full_screen) == chrome.full_screen { return pending }
+    s.toggle_full_screen()
+    .Some(chrome.full_screen)
+}
+
+/// Apply chrome visibility to live App fields and queue any needed window change.
+pub fn App.apply_chrome(mut s: App, chrome: ChromeVisibility) {
+    let pending = s.requested_full_screen()
+    let _ = s.apply_chrome_request(chrome, pending)
+}
+
+/// Toggle Zen Mode against live App state and apply the resulting chrome visibility.
+pub fn App.toggle_zen_mode(mut s: App, mut z: ZenState, activity_bar: bool, status_bar: bool, tabs: bool) -> ZenTransition {
+    z.pending_full_screen = s.requested_full_screen()
+    let prior = s.snapshot_chrome(activity_bar, status_bar, tabs)
+    prior.full_screen = z.pending_full_screen ?? s.full_screen
+    let tr = z.toggle(prior, s.bufs.len())
+    if !(tr is .None) {
+        z.pending_full_screen = s.apply_chrome_request(z.current_chrome, z.pending_full_screen)
+    }
+    tr
+}
+
+/// Route an Escape key press through Zen Mode double-Escape timing and restore App chrome on exit.
+pub fn App.zen_escape(mut s: App, mut z: ZenState, now_ms: u64) -> ZenTransition {
+    z.pending_full_screen = s.requested_full_screen()
+    let tr = z.on_escape(now_ms)
+    if tr is .Exited { .. } {
+        z.pending_full_screen = s.apply_chrome_request(z.current_chrome, z.pending_full_screen)
+    }
+    tr
+}
+
+/// Available editor area width in window points after subtracting visible chrome bars.
+pub fn App.editor_area_width(s: App, chrome: ChromeVisibility) -> f32 {
+    let act = if chrome.activity_bar { ACT_W } else { 0.0 }
+    let side = if chrome.sidebar { s.side_w() } else { 0.0 }
+    let w = s.w - act - side
+    if !std.f32.is_finite(w) || w <= 0.0 { 0.0 } else { w }
+}
+
+/// Compute the centered editor column rectangle for the current App window and split count.
+pub fn App.centered_editor_rect(s: App, centered: CenteredLayoutState, chrome: ChromeVisibility) -> CenteredLayoutRect {
+    centered.rect(s.editor_area_width(chrome), s.splits.len())
+}
+
 test "F11 asks for full screen only outside a debug session" {
     let s = App {}
     let none = ui.Mods {}
@@ -22,4 +386,295 @@ test "F11 asks for full screen only outside a debug session" {
     s.debug.state = .Running
     assert !s.full_screen_key(.F { n: 11 }, none)
     assert s.chores.len() == 1
+}
+
+test "zen mode saves and restores all prior chrome visibility and centered state" {
+    let prior = ChromeVisibility {
+        activity_bar: true
+        sidebar: true
+        panel: true
+        status_bar: true
+        tabs: true
+        full_screen: false
+    }
+    let z = ZenState.new()
+    assert !z.active && !z.centered.enabled
+    let entered = z.enter(prior, 3u64)
+    assert entered is .Entered { request_full_screen: true }
+    assert z.active
+    assert !z.current_chrome.activity_bar
+    assert !z.current_chrome.sidebar
+    assert !z.current_chrome.panel
+    assert !z.current_chrome.status_bar
+    assert !z.current_chrome.tabs
+    assert z.current_chrome.full_screen
+    assert z.centered.enabled
+    assert z.silence_notifications()
+    assert z.show_line_numbers(true)
+
+    // Re-entering while active must not overwrite the saved snapshot.
+    let again = z.enter(ChromeVisibility.hidden(), 0u64)
+    assert again is .None
+    assert z.saved_chrome == .Some(prior)
+
+    let exited = z.exit()
+    assert exited is .Exited { request_full_screen: true }
+    assert !z.active
+    assert z.current_chrome == prior
+    assert !z.centered.enabled
+    assert z.saved_chrome is .None
+    assert z.saved_centered is .None
+    assert !z.silence_notifications()
+
+    // Exiting while inactive is a no-op.
+    assert z.exit() is .None
+}
+
+test "zen mode preserves previously hidden chrome and full screen state" {
+    let prior = ChromeVisibility {
+        activity_bar: false
+        sidebar: false
+        panel: false
+        status_bar: false
+        tabs: true
+        full_screen: true
+    }
+    let cfg = ZenConfig {
+        full_screen: true
+        center_layout: false
+        hide_activity_bar: false
+        hide_sidebar: false
+        hide_panel: false
+        hide_status_bar: false
+        show_tabs: .Multiple
+        hide_line_numbers: true
+        silent_notifications: false
+        double_esc_window_ms: ZEN_DOUBLE_ESC_WINDOW_MS
+    }
+    let z = ZenState.with_config(cfg)
+    z.centered.enabled = true
+
+    // With only 1 tab and show_tabs = Multiple, tabs hide even though prior.tabs was true.
+    let tr = z.enter(prior, 1u64)
+    assert tr is .Entered { request_full_screen: false }
+    assert !z.current_chrome.activity_bar
+    assert !z.current_chrome.sidebar
+    assert !z.current_chrome.panel
+    assert !z.current_chrome.status_bar
+    assert !z.current_chrome.tabs
+    assert z.current_chrome.full_screen
+    assert z.centered.enabled
+    assert !z.show_line_numbers(true)
+    assert !z.silence_notifications()
+
+    let out = z.exit()
+    assert out is .Exited { request_full_screen: false }
+    assert z.current_chrome == prior
+    assert z.centered.enabled
+    assert z.show_line_numbers(true)
+}
+
+test "zen mode tab visibility modes follow single multiple and none" {
+    assert !ZenShowTabs.None.shows_tabs(0u64)
+    assert !ZenShowTabs.None.shows_tabs(5u64)
+    assert !ZenShowTabs.Single.shows_tabs(0u64)
+    assert ZenShowTabs.Single.shows_tabs(1u64)
+    assert ZenShowTabs.Single.shows_tabs(3u64)
+    assert !ZenShowTabs.Multiple.shows_tabs(0u64)
+    assert !ZenShowTabs.Multiple.shows_tabs(1u64)
+    assert ZenShowTabs.Multiple.shows_tabs(2u64)
+}
+
+test "zen mode exits on double Escape within window and ignores stale or canceled presses" {
+    let prior = ChromeVisibility.default_visible()
+    let z = ZenState.new()
+
+    // Inactive Escape does nothing.
+    assert z.on_escape(100u64) is .None
+
+    let _ = z.enter(prior, 2u64)
+    assert z.active
+
+    // First Escape records timestamp.
+    assert z.on_escape(1000u64) is .None
+    assert z.active && z.last_esc_ms == .Some(1000u64)
+
+    // Intervening key cancels the pending Escape; next press starts a new pair.
+    z.cancel_escape()
+    assert z.last_esc_ms is .None
+    assert z.on_escape(1100u64) is .None
+    assert z.active
+
+    // Outside window does not exit, refreshes timestamp.
+    assert z.on_escape(1700u64) is .None
+    assert z.active && z.last_esc_ms == .Some(1700u64)
+
+    // Clock moving backwards does not underflow or exit; resets timestamp.
+    assert z.on_escape(1600u64) is .None
+    assert z.active && z.last_esc_ms == .Some(1600u64)
+
+    // Exact boundary (1600 + 500 == 2100) exits cleanly and restores chrome.
+    let out = z.on_escape(2100u64)
+    assert out is .Exited { request_full_screen: true }
+    assert !z.active
+    assert z.current_chrome == prior
+    assert z.last_esc_ms is .None
+}
+
+test "zen mode double Escape can be disabled with zero window" {
+    let cfg = ZenConfig { double_esc_window_ms: 0u64 }
+    let z = ZenState.with_config(cfg)
+    let _ = z.enter(ChromeVisibility.default_visible(), 1u64)
+    assert z.on_escape(100u64) is .None
+    assert z.on_escape(100u64) is .None
+    assert z.active
+}
+
+test "zen mode commands dispatch toggleZenMode and toggleCenteredLayout" {
+    let z = ZenState.new()
+    let prior = ChromeVisibility.default_visible()
+    assert !z.on_command("workbench.action.toggleFullScreen", prior, 2u64)
+    assert z.on_command(CENTERED_LAYOUT_COMMAND, prior, 2u64)
+    assert z.centered.enabled && !z.active
+    assert z.on_command(ZEN_MODE_COMMAND, prior, 2u64)
+    assert z.active && z.centered.enabled
+    assert z.on_command(ZEN_MODE_COMMAND, prior, 2u64)
+    assert !z.active && z.centered.enabled
+}
+
+test "centered editor rect centers wide areas and collapses gracefully on narrow or invalid widths" {
+    // Wide window: 1440 with 960 max column -> 240 margins on each side.
+    let wide = centered_editor_rect(1440.0, 960.0, 48.0)
+    assert wide.active
+    assert wide.x == 240.0 && wide.w == 960.0
+    assert wide.left_margin == 240.0 && wide.right_margin == 240.0
+    assert wide.left_margin + wide.w + wide.right_margin == 1440.0
+
+    // Exact minimum width to center: 960 + 2 * 48 = 1056.
+    let exact = centered_editor_rect(1056.0, 960.0, 48.0)
+    assert exact.active
+    assert exact.x == 48.0 && exact.w == 960.0
+    assert exact.left_margin == 48.0 && exact.right_margin == 48.0
+
+    // Odd pixel remainder preserves total width exactly.
+    let odd = centered_editor_rect(1057.0, 960.0, 48.0)
+    assert odd.active
+    assert odd.w == 960.0
+    assert odd.left_margin + odd.w + odd.right_margin == 1057.0
+
+    // Just below minimum margin threshold collapses to full width.
+    let narrow = centered_editor_rect(1055.0, 960.0, 48.0)
+    assert !narrow.active
+    assert narrow.x == 0.0 && narrow.w == 1055.0
+    assert narrow.left_margin == 0.0 && narrow.right_margin == 0.0
+
+    // Narrower than max column collapses to full width.
+    let tiny = centered_editor_rect(640.0, 960.0, 48.0)
+    assert !tiny.active && tiny.x == 0.0 && tiny.w == 640.0
+
+    // Invalid / non-positive widths fail safely.
+    let zero = centered_editor_rect(0.0, 960.0, 48.0)
+    assert !zero.active && zero.w == 0.0
+    let neg_area = centered_editor_rect(-100.0, 960.0, 48.0)
+    assert !neg_area.active && neg_area.w == 0.0
+    let neg_col = centered_editor_rect(1200.0, -50.0, 48.0)
+    assert !neg_col.active && neg_col.w == 1200.0
+    let neg_margin = centered_editor_rect(1200.0, 960.0, -20.0)
+    assert neg_margin.active && neg_margin.left_margin == 120.0 && neg_margin.w == 960.0
+}
+
+test "centered layout state supports toggle clamping and multi-split auto-disable" {
+    let c = CenteredLayoutState.new()
+    assert !c.enabled && c.auto_disable_on_split
+    assert !c.effective_active(1u64)
+
+    assert c.toggle()
+    assert c.effective_active(1u64)
+    assert !c.effective_active(2u64)
+
+    let split_rect = c.rect(1600.0, 2u64)
+    assert !split_rect.active && split_rect.w == 1600.0
+
+    let single_rect = c.rect(1600.0, 1u64)
+    assert single_rect.active && single_rect.w == CENTERED_DEFAULT_MAX_COL_W
+
+    // Opting out of auto-disable keeps centering active with multiple splits.
+    c.auto_disable_on_split = false
+    assert c.effective_active(2u64)
+    assert c.rect(1600.0, 2u64).active
+
+    c.set_max_width(800.0)
+    c.set_min_side_margin(40.0)
+    assert c.max_col_w == 800.0 && c.min_side_margin == 40.0
+    c.set_max_width(0.0)
+    c.set_min_side_margin(-10.0)
+    assert c.max_col_w == CENTERED_DEFAULT_MAX_COL_W && c.min_side_margin == 0.0
+}
+
+test "App zen and centered helpers coordinate chores chrome and splits" {
+    let s = App {}
+    s.w = 1440.0
+    s.side = true
+    s.panel = true
+    s.full_screen = false
+    let z = ZenState.new()
+
+    // Enter Zen Mode via App helper: hides side & panel, queues full-screen chore.
+    let tr_in = s.toggle_zen_mode(mut z, true, true, true)
+    assert tr_in is .Entered { request_full_screen: true }
+    assert z.active && !s.side && !s.panel
+    assert !s.full_screen
+    assert s.chores.len() == 1 && s.chores[0] is .ToggleFullScreen
+
+    // Simulate the window loop flipping `s.full_screen` when running the chore.
+    s.full_screen = true
+    s.chores.clear()
+
+    // In Zen Mode, activity bar and sidebar are hidden so centered area is full window width.
+    assert s.editor_area_width(z.current_chrome) == 1440.0
+    let cr = s.centered_editor_rect(z.centered, z.current_chrome)
+    assert cr.active && cr.w == 960.0 && cr.left_margin == 240.0
+
+    // Splitting disables centered layout automatically when auto_disable_on_split is true.
+    assert s.splits.split(.Horizontal) is .Some(_)
+    let cr_split = s.centered_editor_rect(z.centered, z.current_chrome)
+    assert !cr_split.active && cr_split.w == 1440.0
+
+    // Double-Escape exits Zen Mode and restores sidebar, panel, and full-screen chore.
+    assert s.zen_escape(mut z, 2000u64) is .None
+    assert z.active && s.chores.is_empty()
+    let tr_out = s.zen_escape(mut z, 2300u64)
+    assert tr_out is .Exited { request_full_screen: true }
+    assert !z.active && s.side && s.panel
+    assert s.chores.len() == 1 && s.chores[0] is .ToggleFullScreen
+}
+
+test "zen rapid double-toggle restores full_screen before either chore is delivered" {
+    let s = App {}
+    let z = ZenState.new()
+
+    assert s.toggle_zen_mode(mut z, true, true, true) is .Entered { request_full_screen: true }
+    assert z.pending_full_screen == .Some(true)
+    assert s.toggle_zen_mode(mut z, true, true, true) is .Exited { request_full_screen: true }
+    assert !z.active && !s.full_screen
+    assert z.pending_full_screen == .Some(false)
+
+    let chores = std.mem.replace(mut s.chores, [])
+    for chore in chores {
+        assert chore is .ToggleFullScreen
+        s.full_screen = !s.full_screen
+    }
+    assert !s.full_screen
+    assert s.zen_escape(mut z, 0u64) is .None
+    assert z.pending_full_screen is .None
+}
+
+test "zen preserves a full_screen toggle already queued by F11" {
+    let s = App {}
+    let z = ZenState.new()
+    assert s.full_screen_key(.F { n: 11 }, ui.Mods {})
+    assert s.toggle_zen_mode(mut z, true, true, true) is .Entered { request_full_screen: false }
+    assert s.toggle_zen_mode(mut z, true, true, true) is .Exited { request_full_screen: false }
+    assert !z.active && z.pending_full_screen == .Some(true)
+    assert s.chores.len() == 1 && s.chores[0] is .ToggleFullScreen
 }

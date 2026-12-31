@@ -128,6 +128,7 @@ fn App.sync_binding_context_for(mut s: App, os: std.os.Os) {
     sync_key_bool(mut s.keys, "findWidgetVisible", find)
     sync_key_bool(mut s.keys, "inQuickOpen", quick)
     sync_key_bool(mut s.keys, "inQuickInput", quick)
+    sync_key_bool(mut s.keys, "inKeybindings", s.keyui.open)
     sync_key_bool(mut s.keys, "sideBarFocus", side)
     sync_key_bool(mut s.keys, "editorHasSelection", selected)
     sync_key_bool(mut s.keys, "editorHasMultipleSelections", multiple)
@@ -187,7 +188,7 @@ fn App.sync_binding_context_for(mut s: App, os: std.os.Os) {
     sync_when_bool(mut s.when, "accessibleViewIsShown", false)
     sync_when_bool(mut s.when, "inReferenceSearchEditor", false)
     sync_when_bool(mut s.when, "isInEmbeddedEditor", false)
-    sync_when_bool(mut s.when, "inKeybindings", false)
+    sync_when_bool(mut s.when, "inKeybindings", s.keyui.open)
     sync_when_bool(mut s.when, "activeEditorIsPinned", false)
     sync_when_bool(mut s.when, "activeEditorGroupEmpty", active_empty)
     sync_when_bool(mut s.when, "canNavigateBack", can_back)
@@ -773,5 +774,20 @@ test "keybindings_claim accepts both event forms for a shifted US key" {
         let ctrl_shift = ui.Mods { ctrl: true, shift: true }
         assert keybindings_claim(s, .Char { ch: 47u32 }, ctrl_shift)
         assert keybindings_claim(s, .Char { ch: 63u32 }, ctrl_shift)
+    }
+}
+
+
+test "opening the keyboard shortcuts modal flips the inKeybindings context key" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.new_file()
+        s.sync_binding_context()
+        assert !s.context_when("inKeybindings") && !s.keys.truthy("inKeybindings")
+        s.keyui.open = true
+        assert s.context_when("inKeybindings") && s.keys.truthy("inKeybindings")
+        assert s.when.get("inKeybindings") is .Some(.Bool(true))
+        s.keyui.open = false
+        assert !s.context_when("inKeybindings") && !s.keys.truthy("inKeybindings")
     }
 }

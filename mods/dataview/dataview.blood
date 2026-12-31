@@ -1,0 +1,1763 @@
+/// Native Structured CSV/TSV Table Viewer & Safe SVG Live Preview Engine for Aorta.
+///
+/// Provides:
+/// - **RFC 4180 CSV/TSV Table Engine (`CsvTable`)**:
+///   - Quote-aware delimiter auto-detection (`,`, `\t`, `;`, `|`) across sample logical records.
+///   - Full RFC 4180 parsing with quoted fields, `""` escaped quotes, embedded newlines, CRLF/LF,
+///     and optional UTF-8 BOM preservation.
+///   - Virtualized row slicing (`visible_rows(start, count)`), per-column auto-width estimator,
+///     smart numeric-vs-lexical stable column sorting (`.Asc`/`.Desc`), case-insensitive
+///     substring row filtering, cell editing (`set_cell` / `set_visible_cell`), and lossless
+///     RFC 4180 re-serialization (`to_csv`).
+/// - **Safe SVG Preview Inspector & Sanitizer (`SvgPreview`)**:
+///   - Root `<svg ...>` attribute parsing (`viewBox`, `width`, `height`, `preserveAspectRatio`)
+///     supporting `px`, `pt`, `%`, unitless floats, and scientific notation.
+///   - Intrinsic aspect ratio & viewport fit / zoom / pan rectangle computation.
+///   - Passive SVG image markup with active elements, event attributes, and external direct
+///     references removed. Includes element, path, byte, and removal counts.
+///
+/// All exported types are plain owned values satisfying `std.Storable`.
+namespace aorta.dataview
+
+// ============================================================================
+// Shared text & numeric helpers
+// ============================================================================
+
+priv fn slice_str(s: str, lo: u64, hi: u64) -> str {
+    if lo >= hi || hi > s.len() {
+        return ""
+    }
+    if lo == 0u64 && hi == s.len() {
+        return s.clone()
+    }
+    if std.text.get_view(s, lo, hi) is .Some(v) { return v.to_owned() }
+    let b: [u8] = s
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn trim_ascii_bounds(b: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let a = lo
+    let z = hi
+    while a < z && is_ascii_ws(b[a]) { a += 1u64 }
+    while z > a && is_ascii_ws(b[z - 1u64]) { z -= 1u64 }
+    (a, z)
+}
+
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+/// Parses a finite `f64` from `b[lo..hi]` without accepting `"inf"` or `"NaN"`.
+priv fn parse_finite_f64_range(b: [u8], lo: u64, hi: u64) -> Option<f64> {
+    if lo >= hi || hi > b.len() { return .None }
+    let i = lo
+    if b[i] == '+' || b[i] == '-' {
+        i += 1u64
+        if i >= hi { return .None }
+    }
+    let first = b[i]
+    if !(is_digit_byte(first) || first == '.') {
+        return .None
+    }
+    // Reject trailing whitespace or non-numeric suffixes not handled by parse_f64_bytes
+    let has_digit = false
+    let seen_dot = false
+    let k = i
+    while k < hi {
+        let ch = b[k]
+        if is_digit_byte(ch) {
+            has_digit = true
+            k += 1u64
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true
+            k += 1u64
+        } else if (ch == 'e' || ch == 'E') && has_digit {
+            k += 1u64
+            if k < hi && (b[k] == '+' || b[k] == '-') { k += 1u64 }
+            let exp_digits = 0u64
+            while k < hi && is_digit_byte(b[k]) {
+                exp_digits += 1u64
+                k += 1u64
+            }
+            if exp_digits == 0u64 || k != hi { return .None }
+            break
+        } else {
+            return .None
+        }
+    }
+    if !has_digit { return .None }
+    try {
+        let v = std.num.parse_f64_bytes(b[lo..hi])?
+        if is_finite_f64(v) { .Some(v) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_finite_f64_trimmed(s: str) -> Option<f64> {
+    let b: [u8] = s
+    let (lo, hi) = trim_ascii_bounds(b, 0u64, b.len())
+    parse_finite_f64_range(b, lo, hi)
+}
+
+priv fn eq_ascii_icase_slice(a: [u8], lo: u64, hi: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if hi < lo || (hi - lo) != lb.len() || hi > a.len() { return false }
+    let n = lb.len()
+    for i in 0u64..n {
+        if ascii_lower_byte(a[lo + i]) != ascii_lower_byte(lb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_ascii_icase_slice(a: [u8], lo: u64, hi: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if hi < lo || (hi - lo) < lb.len() || hi > a.len() { return false }
+    let n = lb.len()
+    for i in 0u64..n {
+        if ascii_lower_byte(a[lo + i]) != ascii_lower_byte(lb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_ignore_ascii_case(hay: str, needle: str) -> bool {
+    let nb: [u8] = needle
+    let m = nb.len()
+    if m == 0u64 { return true }
+    let hb: [u8] = hay
+    let n = hb.len()
+    // Check if needle has non-ASCII bytes; if so, fall back to Unicode simple lowercasing
+    let ascii_only = true
+    for k in 0u64..m {
+        if nb[k] >= 128u8 {
+            ascii_only = false
+            break
+        }
+    }
+    if !ascii_only {
+        return std.text.lower(hay).contains(std.text.lower(needle))
+    }
+    if m > n { return false }
+    let first = ascii_lower_byte(nb[0u64])
+    let lim = n - m
+    let i = 0u64
+    while i <= lim {
+        if ascii_lower_byte(hb[i]) == first {
+            let ok = true
+            let j = 1u64
+            while j < m {
+                if ascii_lower_byte(hb[i + j]) != ascii_lower_byte(nb[j]) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cmp_str_lexical_smart(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let na = ab.len()
+    let nb = bb.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let la = ascii_lower_byte(ab[i])
+        let lb = ascii_lower_byte(bb[i])
+        if la < lb { return .Less }
+        if la > lb { return .Greater }
+    }
+    if na < nb { return .Less }
+    if na > nb { return .Greater }
+    // Raw byte tie-break so 'A' (65) orders deterministically before 'a' (97)
+    for i in 0u64..n {
+        let ra = ab[i]
+        let rb = bb[i]
+        if ra < rb { return .Less }
+        if ra > rb { return .Greater }
+    }
+    .Equal
+}
+
+priv fn reverse_ordering(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+// ============================================================================
+// Part 1: RFC 4180 CSV/TSV Table Engine
+// ============================================================================
+
+/// Line ending style detected or used when serializing CSV/TSV text.
+@derive(Copy, Eq, Show)
+pub enum LineEnding {
+    Lf
+    CrLf
+    Cr
+}
+
+/// Sort direction for table columns.
+@derive(Copy, Eq, Show)
+pub enum SortDir {
+    Asc
+    Desc
+}
+
+/// Sort strategy for `CsvTable.sort_by_column_with`.
+@derive(Copy, Eq, Show)
+pub enum SortMode {
+    /// Automatically uses numeric ordering if all non-empty cells in the column parse as finite numbers.
+    Auto
+    Numeric
+    Lexical
+}
+
+/// Detected data kind of a column.
+@derive(Copy, Eq, Show)
+pub enum ColumnKind {
+    Text
+    Numeric
+    Mixed
+}
+
+/// Options controlling CSV/TSV parsing.
+@derive(Copy, Eq, Show)
+pub struct CsvParseOptions {
+    /// Explicit delimiter byte; `.None` auto-detects from `,`, `\t`, `;`, `|`.
+    pub delimiter: Option<u8> = .None
+    /// Whether the first logical record is treated as column headers.
+    pub has_header: bool = true
+}
+
+/// A single virtualized row returned by `CsvTable.visible_rows`.
+@derive(Eq)
+pub struct TableRowView {
+    /// Zero-based index in `CsvTable.rows`.
+    pub source_row: u64
+    /// Cell strings for this row, padded to `CsvTable.col_count()`.
+    pub cells: Vec<str>
+}
+
+@derive(Copy)
+priv struct NumSortKey {
+    idx: u64
+    empty: bool
+    val: f64
+}
+
+/// Stateful RFC 4180 CSV/TSV table model suitable for direct storage in Aorta's `S` state.
+@derive(Eq)
+pub struct CsvTable {
+    pub delimiter: u8
+    pub has_header: bool
+    pub has_bom: bool
+    pub line_ending: LineEnding
+    pub trailing_newline: bool
+    pub headers: Vec<str>
+    pub rows: Vec<Vec<str>>
+    pub max_cols: u64
+    pub filter_query: str
+    pub has_filter: bool
+    pub filtered_indices: Vec<u64>
+    pub sort_col: Option<u64>
+    pub sort_dir: SortDir
+    header_quotes: Vec<u64>
+    row_quotes: Vec<Vec<u64>>
+    record_endings: Vec<LineEnding>
+}
+
+priv fn has_utf8_bom(b: [u8]) -> bool {
+    b.len() >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8
+}
+
+/// Auto-detects the field delimiter (`,`, `\t`, `;`, or `|`) from up to 20 sample logical records,
+/// respecting RFC 4180 quoted fields, `""` escaped quotes, embedded newlines, and optional UTF-8 BOM.
+pub fn detect_delimiter(raw: str) -> u8 {
+    let b: [u8] = raw
+    let n = b.len()
+    let i = if has_utf8_bom(b) { 3u64 } else { 0u64 }
+    if i >= n { return ',' }
+
+    let candidates: [u8; 4] = [',', '\t', ';', '|']
+    // Store per-candidate counts across up to 20 records: rec * 4 + k
+    let rec_counts = Vec.filled<u64>(80u64, 0u64)
+    let rec_nonempty = Vec.filled<bool>(20u64, false)
+    let num_recs = 0u64
+    let cur_counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let cur_has_data = false
+    let in_quotes = false
+    let scan_limit = if n - i > 65536u64 { i + 65536u64 } else { n }
+
+    while i < scan_limit && num_recs < 20u64 {
+        let ch = b[i]
+        if in_quotes {
+            cur_has_data = true
+            if ch == '"' {
+                if i + 1u64 < n && b[i + 1u64] == '"' {
+                    i += 2u64
+                } else {
+                    in_quotes = false
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        } else if ch == '"' {
+            in_quotes = true
+            cur_has_data = true
+            i += 1u64
+        } else if ch == '\r' || ch == '\n' {
+            if cur_has_data {
+                for k in 0u64..4u64 {
+                    rec_counts[num_recs * 4u64 + k] = cur_counts[k]
+                    cur_counts[k] = 0u64
+                }
+                rec_nonempty[num_recs] = true
+                num_recs += 1u64
+                cur_has_data = false
+            }
+            if ch == '\r' && i + 1u64 < n && b[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            cur_has_data = true
+            if ch == ',' { cur_counts[0u64] += 1u64 }
+            else if ch == '\t' { cur_counts[1u64] += 1u64 }
+            else if ch == ';' { cur_counts[2u64] += 1u64 }
+            else if ch == '|' { cur_counts[3u64] += 1u64 }
+            i += 1u64
+        }
+    }
+    if cur_has_data && num_recs < 20u64 {
+        for k in 0u64..4u64 {
+            rec_counts[num_recs * 4u64 + k] = cur_counts[k]
+        }
+        rec_nonempty[num_recs] = true
+        num_recs += 1u64
+    }
+    if num_recs == 0u64 { return ',' }
+
+    let best_idx = 0u64
+    let best_score = 0i64
+    for k in 0u64..4u64 {
+        let total = 0u64
+        let recs_with_hit = 0u64
+        let min_hit = std.u64.MAX
+        let max_hit = 0u64
+        for r in 0u64..num_recs {
+            if rec_nonempty[r] {
+                let c = rec_counts[r * 4u64 + k]
+                total += c
+                if c > 0u64 { recs_with_hit += 1u64 }
+                if c < min_hit { min_hit = c }
+                if c > max_hit { max_hit = c }
+            }
+        }
+        if total == 0u64 { continue }
+        let score = total.to_i64() * 10i64
+        if num_recs >= 2u64 {
+            if min_hit == max_hit && min_hit > 0u64 {
+                // Every sampled record has identical non-zero delimiter count
+                score += 1_000_000i64 + min_hit.to_i64() * 1000i64
+            } else if recs_with_hit == num_recs {
+                let spread = (max_hit - min_hit).to_i64()
+                score += 10_000i64 - spread * 50i64
+            } else {
+                score += recs_with_hit.to_i64() * 100i64 - (num_recs - recs_with_hit).to_i64() * 200i64
+            }
+        }
+        if score > best_score {
+            best_score = score
+            best_idx = k
+        }
+    }
+    if best_score <= 0i64 { ',' } else { candidates[best_idx] }
+}
+
+/// Parses CSV/TSV text using auto-detected delimiter and header row enabled.
+pub fn CsvTable.parse(raw: str) -> CsvTable {
+    CsvTable.parse_with(raw, CsvParseOptions {})
+}
+
+/// Parses CSV/TSV text with explicit `CsvParseOptions`.
+pub fn CsvTable.parse_with(raw: str, opts: CsvParseOptions) -> CsvTable {
+    let b: [u8] = raw
+    let n = b.len()
+    let has_bom = has_utf8_bom(b)
+    let pos = if has_bom { 3u64 } else { 0u64 }
+    let delim = match opts.delimiter {
+        .Some(d) if d > 0u8 && d < 128u8 && d != '"' && d != '\r' && d != '\n' => d,
+        _ => detect_delimiter(raw),
+    }
+    let header_quotes: Vec<u64> = Vec.new()
+    let row_quotes: Vec<Vec<u64>> = Vec.new()
+    let record_endings: Vec<LineEnding> = Vec.new()
+    let crlf = 0u64
+    let lf = 0u64
+    let cr = 0u64
+
+    let headers: Vec<str> = Vec.new()
+    let rows: Vec<Vec<str>> = Vec.new()
+    let got_header = false
+    let trailing_newline = false
+    let max_cols = 0u64
+
+    while pos < n {
+        let row: Vec<str> = Vec.new()
+        let quotes: Vec<u64> = Vec.new()
+        let ended_with_nl = false
+        loop {
+            let field = ""
+            if pos < n && b[pos] == '"' {
+                quotes.push(row.len())
+                pos += 1u64
+                let inner_start = pos
+                let inner_end = n
+                let escaped = false
+                while pos < n {
+                    if b[pos] == '"' {
+                        if pos + 1u64 < n && b[pos + 1u64] == '"' {
+                            escaped = true
+                            pos += 2u64
+                        } else {
+                            inner_end = pos
+                            pos += 1u64
+                            break
+                        }
+                    } else {
+                        pos += 1u64
+                    }
+                }
+                if !escaped {
+                    field = slice_str(raw, inner_start, inner_end)
+                } else {
+                    let sb = std.bytes.Bytes.with_capacity(inner_end - inner_start)
+                    let seg_start = inner_start
+                    let k = inner_start
+                    while k < inner_end {
+                        if b[k] == '"' && k + 1u64 < inner_end && b[k + 1u64] == '"' {
+                            if k > seg_start { sb.push_bytes(b[seg_start..k]) }
+                            sb.push_byte('"')
+                            k += 2u64
+                            seg_start = k
+                        } else {
+                            k += 1u64
+                        }
+                    }
+                    if inner_end > seg_start { sb.push_bytes(b[seg_start..inner_end]) }
+                    field = bytes_to_str_safe(sb)
+                }
+                // Tolerate any trailing non-delimiter/non-newline chars after closing quote
+                if pos < n && b[pos] != delim && b[pos] != '\n' && b[pos] != '\r' {
+                    let extra_start = pos
+                    while pos < n && b[pos] != delim && b[pos] != '\n' && b[pos] != '\r' {
+                        pos += 1u64
+                    }
+                    field.push(slice_str(raw, extra_start, pos))
+                }
+            } else {
+                // Unquoted field
+                let field_start = pos
+                while pos < n && b[pos] != delim && b[pos] != '\n' && b[pos] != '\r' {
+                    pos += 1u64
+                }
+                field = slice_str(raw, field_start, pos)
+            }
+            row.push(move field)
+
+            if pos < n && b[pos] == delim {
+                pos += 1u64
+                continue
+            }
+            if pos < n && (b[pos] == '\r' || b[pos] == '\n') {
+                if b[pos] == '\n' {
+                    record_endings.push(.Lf)
+                    lf += 1u64
+                    pos += 1u64
+                } else if pos + 1u64 < n && b[pos + 1u64] == '\n' {
+                    record_endings.push(.CrLf)
+                    crlf += 1u64
+                    pos += 2u64
+                } else {
+                    record_endings.push(.Cr)
+                    cr += 1u64
+                    pos += 1u64
+                }
+                ended_with_nl = true
+                break
+            }
+            break
+        }
+        if pos >= n {
+            trailing_newline = ended_with_nl
+        }
+        let rlen = row.len()
+        if rlen > max_cols { max_cols = rlen }
+        if opts.has_header && !got_header {
+            headers = move row
+            header_quotes = move quotes
+            got_header = true
+        } else {
+            rows.push(move row)
+            row_quotes.push(move quotes)
+        }
+    }
+
+    let line_ending = if crlf >= cr && crlf > lf {
+        LineEnding.CrLf
+    } else if cr > lf {
+        LineEnding.Cr
+    } else {
+        LineEnding.Lf
+    }
+    CsvTable {
+        delimiter: delim,
+        has_header: opts.has_header,
+        has_bom,
+        line_ending,
+        trailing_newline,
+        headers,
+        rows,
+        max_cols,
+        filter_query: "",
+        has_filter: false,
+        filtered_indices: Vec.new(),
+        sort_col: .None,
+        sort_dir: .Asc,
+        header_quotes,
+        row_quotes,
+        record_endings,
+    }
+}
+
+/// Number of columns (maximum across headers and all rows).
+pub fn CsvTable.col_count(t: CsvTable) -> u64 {
+    t.max_cols
+}
+
+/// Total number of data rows (excluding header row).
+pub fn CsvTable.row_count(t: CsvTable) -> u64 {
+    t.rows.len()
+}
+
+/// Number of visible rows after applying the active filter.
+pub fn CsvTable.visible_row_count(t: CsvTable) -> u64 {
+    if t.has_filter { t.filtered_indices.len() } else { t.rows.len() }
+}
+
+/// Returns the cell at `(row, col)` in `t.rows`, or `.None` if out of bounds.
+pub fn CsvTable.get_cell(t: CsvTable, row: u64, col: u64) -> Option<str> {
+    if row >= t.rows.len() || col >= t.max_cols { return .None }
+    if col < t.rows[row].len() {
+        .Some(t.rows[row][col].clone())
+    } else {
+        .Some("")
+    }
+}
+
+/// Returns a slice of virtualized rows `[start, start + count)` from the current view
+/// (respecting active sorting and filtering).
+pub fn CsvTable.visible_rows(t: CsvTable, start: u64, count: u64) -> Vec<TableRowView> {
+    let total = t.visible_row_count()
+    if start >= total || count == 0u64 { return Vec.new() }
+    let end = std.num.min(total, start.saturating_add(count))
+    let out = Vec.with_capacity<TableRowView>(end - start)
+    let cols = t.max_cols
+    for vi in start..end {
+        let src = if t.has_filter { t.filtered_indices[vi] } else { vi }
+        let row_ref = t.rows[src]
+        let cells = Vec.with_capacity<str>(cols)
+        let rlen = row_ref.len()
+        for c in 0u64..cols {
+            if c < rlen {
+                cells.push(row_ref[c].clone())
+            } else {
+                cells.push("")
+            }
+        }
+        out.push(TableRowView { source_row: src, cells })
+    }
+    out
+}
+
+priv fn cell_display_width_capped(s: str, cap: u64) -> u64 {
+    let b: [u8] = s
+    let n = b.len()
+    let best = 0u64
+    let cur = 0u64
+    for i in 0u64..n {
+        let ch = b[i]
+        if ch == '\n' || ch == '\r' {
+            if cur > best { best = cur }
+            if best >= cap { return cap }
+            cur = 0u64
+        } else if (ch & 0xC0u8) != 0x80u8 {
+            cur += 1u64
+            if cur >= cap { return cap }
+        }
+    }
+    if cur > best { best = cur }
+    if best > cap { cap } else { best }
+}
+
+/// Estimates display character widths per column, clamped to `[min_width, max_width]`.
+pub fn CsvTable.estimate_column_widths(t: CsvTable, min_width: u64, max_width: u64) -> Vec<u64> {
+    let cols = t.max_cols
+    if cols == 0u64 { return Vec.new() }
+    let lo = min_width
+    let hi = if max_width < min_width { min_width } else { max_width }
+    let widths = Vec.filled<u64>(cols, lo)
+    let hlen = t.headers.len()
+    for c in 0u64..cols {
+        if c < hlen {
+            let w = cell_display_width_capped(t.headers[c], hi)
+            if w > widths[c] { widths[c] = w }
+        }
+    }
+    let nrows = t.rows.len()
+    for r in 0u64..nrows {
+        let row = t.rows[r]
+        let rlen = row.len()
+        let lim = if rlen < cols { rlen } else { cols }
+        for c in 0u64..lim {
+            if widths[c] >= hi { continue }
+            let w = cell_display_width_capped(row[c], hi)
+            if w > widths[c] { widths[c] = w }
+        }
+    }
+    widths
+}
+
+/// Estimates display character widths per column using standard defaults (`min = 4`, `max = 48`).
+pub fn CsvTable.column_widths(t: CsvTable) -> Vec<u64> {
+    t.estimate_column_widths(4u64, 48u64)
+}
+
+/// Detects whether column `col` contains purely finite numbers, text, or a mix of both.
+pub fn CsvTable.detect_column_kind(t: CsvTable, col: u64) -> ColumnKind {
+    if col >= t.max_cols || t.rows.is_empty() { return .Text }
+    let num_count = 0u64
+    let text_count = 0u64
+    let n = t.rows.len()
+    for r in 0u64..n {
+        if col >= t.rows[r].len() { continue }
+        let cell = t.rows[r][col]
+        let b: [u8] = cell
+        let (lo, hi) = trim_ascii_bounds(b, 0u64, b.len())
+        if lo >= hi { continue }
+        if parse_finite_f64_range(b, lo, hi) is .Some(_) {
+            num_count += 1u64
+        } else {
+            text_count += 1u64
+        }
+    }
+    if num_count > 0u64 && text_count == 0u64 { .Numeric }
+    else if num_count > 0u64 && text_count > 0u64 { .Mixed }
+    else { .Text }
+}
+
+priv fn cmp_num_keys(a: NumSortKey, b: NumSortKey, dir: SortDir) -> Ordering {
+    // Keep empty cells after non-empty cells in both Asc and Desc
+    if a.empty && b.empty { return .Equal }
+    if a.empty { return .Greater }
+    if b.empty { return .Less }
+    let ord = if a.val < b.val {
+        Ordering.Less
+    } else if a.val > b.val {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+    match dir {
+        .Asc => ord,
+        .Desc => reverse_ordering(ord),
+    }
+}
+
+priv fn reorder_rows_by_indices(mut t: CsvTable, indices: [u64]) {
+    let n = t.rows.len()
+    let rows = t.rows.slice_mut(0u64, n)
+    let quotes = t.row_quotes.slice_mut(0u64, n)
+    let out_rows = Vec.with_capacity<Vec<str>>(n)
+    let out_quotes = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0u64..n {
+        let row = std.mem.take<Vec<str>>(mut rows[indices[i]])
+        let row_quotes = std.mem.take<Vec<u64>>(mut quotes[indices[i]])
+        out_rows.push(move row)
+        out_quotes.push(move row_quotes)
+    }
+    t.rows = move out_rows
+    t.row_quotes = move out_quotes
+}
+
+priv fn refresh_filter(mut t: CsvTable) {
+    if !t.has_filter || t.filter_query.is_empty() {
+        t.has_filter = false
+        t.filtered_indices.clear()
+        return
+    }
+    t.filtered_indices.clear()
+    let q = t.filter_query
+    let n = t.rows.len()
+    for r in 0u64..n {
+        let row = t.rows[r]
+        let rlen = row.len()
+        let matched = false
+        for c in 0u64..rlen {
+            if contains_ignore_ascii_case(row[c], q) {
+                matched = true
+                break
+            }
+        }
+        if matched {
+            t.filtered_indices.push(r)
+        }
+    }
+}
+
+/// Stably sorts `t.rows` by `col` in direction `dir` using smart numeric-vs-lexical detection.
+pub fn CsvTable.sort_by_column(mut t: CsvTable, col: u64, dir: SortDir) {
+    t.sort_by_column_with(col, dir, .Auto)
+}
+
+/// Stably sorts `t.rows` by `col` in direction `dir` with an explicit `SortMode`.
+pub fn CsvTable.sort_by_column_with(mut t: CsvTable, col: u64, dir: SortDir, mode: SortMode) {
+    t.sort_col = .Some(col)
+    t.sort_dir = dir
+    let n = t.rows.len()
+    if n < 2u64 || col >= t.max_cols { return }
+
+    let try_numeric = !(mode is .Lexical)
+    if try_numeric {
+        let keys = Vec.with_capacity<NumSortKey>(n)
+        let num_seen = 0u64
+        let all_ok = true
+        for r in 0u64..n {
+            if col >= t.rows[r].len() {
+                keys.push(NumSortKey { idx: r, empty: true, val: 0.0 })
+                continue
+            }
+            let cell = t.rows[r][col]
+            let b: [u8] = cell
+            let (lo, hi) = trim_ascii_bounds(b, 0u64, b.len())
+            if lo >= hi {
+                keys.push(NumSortKey { idx: r, empty: true, val: 0.0 })
+            } else {
+                match parse_finite_f64_range(b, lo, hi) {
+                    .Some(v) => {
+                        num_seen += 1u64
+                        keys.push(NumSortKey { idx: r, empty: false, val: v })
+                    },
+                    .None => {
+                        if mode is .Numeric {
+                            // Forced numeric mode places non-numeric cells with empties
+                            keys.push(NumSortKey { idx: r, empty: true, val: 0.0 })
+                        } else {
+                            all_ok = false
+                            break
+                        }
+                    },
+                }
+            }
+        }
+        if all_ok && num_seen > 0u64 {
+            keys.sort_by { (a: NumSortKey, b: NumSortKey) -> Ordering => cmp_num_keys(a, b, dir) }
+            let indices = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { indices.push(keys[i].idx) }
+            reorder_rows_by_indices(mut t, indices.view_of())
+            if t.has_filter { refresh_filter(mut t) }
+            return
+        }
+    }
+
+    // Lexical stable sort
+    let indices = Vec.with_capacity<u64>(n)
+    for r in 0u64..n { indices.push(r) }
+    indices.sort_by { (ai: u64, bi: u64) -> Ordering =>
+        let sa = if col < t.rows[ai].len() { t.rows[ai][col] } else { "" }
+        let sb = if col < t.rows[bi].len() { t.rows[bi][col] } else { "" }
+        let ord = cmp_str_lexical_smart(sa, sb)
+        match dir {
+            .Asc => ord,
+            .Desc => reverse_ordering(ord),
+        }
+    }
+    reorder_rows_by_indices(mut t, indices.view_of())
+    if t.has_filter { refresh_filter(mut t) }
+}
+
+/// Applies a case-insensitive substring row filter across all columns (empty clears the filter).
+pub fn CsvTable.set_filter(mut t: CsvTable, query: str) {
+    t.filter_query = query.clone()
+    if query.is_empty() {
+        t.has_filter = false
+        t.filtered_indices.clear()
+        return
+    }
+    t.has_filter = true
+    refresh_filter(mut t)
+}
+
+/// Clears any active row filter.
+pub fn CsvTable.clear_filter(mut t: CsvTable) {
+    t.filter_query = ""
+    t.has_filter = false
+    t.filtered_indices.clear()
+}
+
+/// Edits cell `(row, col)` in `t.rows`, returning `false` if `(row, col)` is out of bounds.
+pub fn CsvTable.set_cell(mut t: CsvTable, row: u64, col: u64, value: str) -> bool {
+    if row >= t.rows.len() || col >= t.max_cols { return false }
+    while t.rows[row].len() <= col {
+        t.rows[row].push("")
+    }
+    t.rows[row][col] = value.clone()
+    if t.has_filter { refresh_filter(mut t) }
+    true
+}
+
+/// Edits cell `(visible_row, col)` in the currently filtered/sorted view, updating the underlying
+/// source row and returning `false` if out of bounds.
+pub fn CsvTable.set_visible_cell(mut t: CsvTable, visible_row: u64, col: u64, value: str) -> bool {
+    let total = t.visible_row_count()
+    if visible_row >= total { return false }
+    let src = if t.has_filter { t.filtered_indices[visible_row] } else { visible_row }
+    CsvTable.set_cell(mut t, src, col, value)
+}
+
+priv fn needs_csv_quoting(cell: str, delim: u8) -> bool {
+    let b: [u8] = cell
+    let n = b.len()
+    for i in 0u64..n {
+        let ch = b[i]
+        if ch == delim || ch == '"' || ch == '\n' || ch == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_csv_record(
+    mut out: std.bytes.Bytes, cells: [str], quotes: [u64], delim: u8, at_start: bool, at_eof: bool,
+) {
+    let n = cells.len()
+    let q = 0u64
+    for i in 0u64..n {
+        if i > 0u64 { out.push_byte(delim) }
+        let cell = cells[i]
+        let was_quoted = q < quotes.len() && quotes[q] == i
+        if was_quoted { q += 1u64 }
+        // A single empty field at EOF needs quotes to distinguish it from no record.
+        let empty_at_eof = at_eof && n == 1u64 && cell.is_empty()
+        let cell_bytes: [u8] = cell
+        let leading_bom = at_start && i == 0u64 && has_utf8_bom(cell_bytes)
+        if !was_quoted && !empty_at_eof && !leading_bom && !needs_csv_quoting(cell, delim) {
+            out.push_str(cell)
+        } else {
+            out.push_byte('"')
+            let b: [u8] = cell
+            let clen = b.len()
+            let seg = 0u64
+            for k in 0u64..clen {
+                if b[k] == '"' {
+                    if k > seg { out.push_bytes(b[seg..k]) }
+                    out.push_str("\"\"")
+                    seg = k + 1u64
+                }
+            }
+            if clen > seg { out.push_bytes(b[seg..clen]) }
+            out.push_byte('"')
+        }
+    }
+}
+
+priv fn write_record_ending(mut out: std.bytes.Bytes, t: CsvTable, index: u64) {
+    let ending = if index < t.record_endings.len() { t.record_endings[index] } else { t.line_ending }
+    out.push_str(match ending {
+        .Lf => "\n",
+        .CrLf => "\r\n",
+        .Cr => "\r",
+    })
+}
+
+/// Re-serializes RFC 4180 records, preserving input quoting, separators, BOM and final newline.
+pub fn CsvTable.to_csv(t: CsvTable) -> str {
+    let out = std.bytes.Bytes.new()
+    if t.has_bom { out.push_str("\u{feff}") }
+    let record = 0u64
+    let nrows = t.rows.len()
+    if t.has_header && !t.headers.is_empty() {
+        let at_eof = nrows == 0u64 && !t.trailing_newline
+        write_csv_record(
+            mut out, t.headers.view_of(), t.header_quotes.view_of(), t.delimiter, !t.has_bom, at_eof,
+        )
+        record += 1u64
+    }
+    for r in 0u64..nrows {
+        if record > 0u64 { write_record_ending(mut out, t, record - 1u64) }
+        let at_eof = r + 1u64 == nrows && !t.trailing_newline
+        write_csv_record(
+            mut out, t.rows[r].view_of(), t.row_quotes[r].view_of(), t.delimiter,
+            record == 0u64 && !t.has_bom, at_eof,
+        )
+        record += 1u64
+    }
+    if record > 0u64 && t.trailing_newline { write_record_ending(mut out, t, record - 1u64) }
+    bytes_to_str_safe(out)
+}
+
+// ============================================================================
+// Part 2: Safe SVG Preview Inspector & Sanitizer
+// ============================================================================
+
+/// SVG CSS length units supported by `SvgPreview`.
+@derive(Copy, Eq, Show)
+pub enum SvgUnit {
+    Unitless
+    Px
+    Pt
+    Percent
+}
+
+/// Parsed SVG length value with unit.
+@derive(Copy, Eq, Show)
+pub struct SvgLength {
+    pub value: f64
+    pub unit: SvgUnit
+}
+
+/// Converts `len` to pixels (`1pt = 96/72 px`), resolving `%` against `reference_px`.
+pub fn SvgLength.to_px(len: SvgLength, reference_px: f64) -> f64 {
+    match len.unit {
+        .Unitless => len.value,
+        .Px => len.value,
+        .Pt => len.value * (96.0 / 72.0),
+        .Percent => (len.value / 100.0) * reference_px,
+    }
+}
+
+/// Parsed `viewBox="min_x min_y width height"` attribute.
+@derive(Copy, Eq, Show)
+pub struct SvgViewBox {
+    pub min_x: f64
+    pub min_y: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// Alignment component of `preserveAspectRatio`.
+@derive(Copy, Eq, Show)
+pub enum SvgAlign {
+    None
+    XMinYMin
+    XMidYMin
+    XMaxYMin
+    XMinYMid
+    XMidYMid
+    XMaxYMid
+    XMinYMax
+    XMidYMax
+    XMaxYMax
+}
+
+/// Meet-or-slice scaling mode of `preserveAspectRatio`.
+@derive(Copy, Eq, Show)
+pub enum SvgMeetOrSlice {
+    Meet
+    Slice
+}
+
+/// Parsed `preserveAspectRatio` attribute (defaults to `xMidYMid meet`).
+@derive(Copy, Eq, Show)
+pub struct PreserveAspectRatio {
+    pub align: SvgAlign = .XMidYMid
+    pub meet_or_slice: SvgMeetOrSlice = .Meet
+}
+
+/// Axis-aligned floating-point rectangle for viewport fit, zoom, and pan.
+@derive(Copy, Eq, Show)
+pub struct SvgRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// Summary statistics emitted by `sanitize_svg`.
+@derive(Copy, Eq, Show)
+pub struct SvgStats {
+    pub raw_bytes: u64
+    pub sanitized_bytes: u64
+    pub element_count: u64
+    pub path_count: u64
+    pub stripped_scripts: u64
+    pub stripped_foreign_objects: u64
+    pub stripped_event_attrs: u64
+    pub stripped_js_urls: u64
+}
+
+/// Sanitized SVG output and security/structure summary stats.
+@derive(Eq)
+pub struct SvgSanitizeResult {
+    pub svg: str
+    pub stats: SvgStats
+}
+
+/// Complete SVG inspection and preview viewport state (`std.Storable`).
+@derive(Eq)
+pub struct SvgPreview {
+    pub has_svg_root: bool
+    pub view_box: Option<SvgViewBox>
+    pub width: Option<SvgLength>
+    pub height: Option<SvgLength>
+    pub preserve_aspect_ratio: PreserveAspectRatio
+    pub sanitized: str
+    pub stats: SvgStats
+    pub zoom: f64 = 1.0
+    pub pan_x: f64 = 0.0
+    pub pan_y: f64 = 0.0
+}
+
+/// Parses an SVG length string (`px`, `pt`, `%`, unitless float, or scientific notation).
+pub fn parse_svg_length(s: str) -> Option<SvgLength> {
+    let b: [u8] = s
+    let (lo, hi) = trim_ascii_bounds(b, 0u64, b.len())
+    if lo >= hi { return .None }
+
+    let i = lo
+    if b[i] == '+' || b[i] == '-' {
+        i += 1u64
+        if i >= hi { return .None }
+    }
+    let has_digit = false
+    let seen_dot = false
+    while i < hi {
+        let ch = b[i]
+        if is_digit_byte(ch) {
+            has_digit = true
+            i += 1u64
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true
+            i += 1u64
+        } else if (ch == 'e' || ch == 'E') && has_digit {
+            // Only consume e/E as scientific exponent if followed by [+-]?[0-9]
+            let e_pos = i + 1u64
+            if e_pos < hi && (b[e_pos] == '+' || b[e_pos] == '-') {
+                e_pos += 1u64
+            }
+            if e_pos < hi && is_digit_byte(b[e_pos]) {
+                i = e_pos
+                while i < hi && is_digit_byte(b[i]) { i += 1u64 }
+            }
+            break
+        } else {
+            break
+        }
+    }
+    if !has_digit { return .None }
+    let val = match parse_finite_f64_range(b, lo, i) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let unit = if i == hi {
+        SvgUnit.Unitless
+    } else if eq_ascii_icase_slice(b, i, hi, "px") {
+        SvgUnit.Px
+    } else if eq_ascii_icase_slice(b, i, hi, "pt") {
+        SvgUnit.Pt
+    } else if (hi - i) == 1u64 && b[i] == '%' {
+        SvgUnit.Percent
+    } else {
+        return .None
+    }
+    .Some(SvgLength { value: val, unit })
+}
+
+/// Parses an SVG `viewBox` attribute (`min_x min_y width height`) separated by whitespace/commas.
+pub fn parse_view_box(s: str) -> Option<SvgViewBox> {
+    let b: [u8] = s
+    let n = b.len()
+    let i = 0u64
+    let vals: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for idx in 0u64..4u64 {
+        while i < n && (is_ascii_ws(b[i]) || (idx > 0u64 && b[i] == ',')) {
+            i += 1u64
+        }
+        if i >= n { return .None }
+        let start = i
+        while i < n && !is_ascii_ws(b[i]) && b[i] != ',' {
+            i += 1u64
+        }
+        match parse_finite_f64_range(b, start, i) {
+            .Some(v) => vals[idx] = v,
+            .None => return .None,
+        }
+    }
+    while i < n && is_ascii_ws(b[i]) { i += 1u64 }
+    if i < n { return .None }
+    if vals[2u64] < 0.0 || vals[3u64] < 0.0 { return .None }
+    .Some(SvgViewBox {
+        min_x: vals[0u64],
+        min_y: vals[1u64],
+        width: vals[2u64],
+        height: vals[3u64],
+    })
+}
+
+/// Parses an SVG `preserveAspectRatio` attribute, defaulting to `xMidYMid meet`.
+pub fn parse_preserve_aspect_ratio(s: str) -> PreserveAspectRatio {
+    let b: [u8] = s
+    let n = b.len()
+    let i = 0u64
+    let tokens: Vec<(u64, u64)> = Vec.new()
+    while i < n {
+        while i < n && is_ascii_ws(b[i]) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ascii_ws(b[i]) { i += 1u64 }
+        tokens.push((start, i))
+    }
+    let idx = 0u64
+    if idx < tokens.len() && eq_ascii_icase_slice(b, tokens[idx].0, tokens[idx].1, "defer") {
+        idx += 1u64
+    }
+    if idx >= tokens.len() { return PreserveAspectRatio {} }
+    let (a0, a1) = tokens[idx]
+    let align = if eq_ascii_icase_slice(b, a0, a1, "none") { SvgAlign.None }
+        else if eq_ascii_icase_slice(b, a0, a1, "xMinYMin") { SvgAlign.XMinYMin }
+        else if eq_ascii_icase_slice(b, a0, a1, "xMidYMin") { SvgAlign.XMidYMin }
+        else if eq_ascii_icase_slice(b, a0, a1, "xMaxYMin") { SvgAlign.XMaxYMin }
+        else if eq_ascii_icase_slice(b, a0, a1, "xMinYMid") { SvgAlign.XMinYMid }
+        else if eq_ascii_icase_slice(b, a0, a1, "xMidYMid") { SvgAlign.XMidYMid }
+        else if eq_ascii_icase_slice(b, a0, a1, "xMaxYMid") { SvgAlign.XMaxYMid }
+        else if eq_ascii_icase_slice(b, a0, a1, "xMinYMax") { SvgAlign.XMinYMax }
+        else if eq_ascii_icase_slice(b, a0, a1, "xMidYMax") { SvgAlign.XMidYMax }
+        else if eq_ascii_icase_slice(b, a0, a1, "xMaxYMax") { SvgAlign.XMaxYMax }
+        else { SvgAlign.XMidYMid }
+    idx += 1u64
+    let mos = SvgMeetOrSlice.Meet
+    if idx < tokens.len() {
+        let (m0, m1) = tokens[idx]
+        if eq_ascii_icase_slice(b, m0, m1, "slice") {
+            mos = .Slice
+        }
+    }
+    PreserveAspectRatio { align, meet_or_slice: mos }
+}
+
+priv fn is_tag_name_byte(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+        || ch == '_' || ch == '-' || ch == ':'
+}
+
+priv fn find_bytes_from(b: [u8], from: u64, pat: str) -> Option<u64> {
+    let pb: [u8] = pat
+    let m = pb.len()
+    let n = b.len()
+    if m == 0u64 { return .Some(from) }
+    if from + m > n { return .None }
+    let hit = std.bytes.find(b, from, n, pb)
+    if hit < n { .Some(hit) } else { .None }
+}
+
+/// Checks if a URL attribute value (possibly obfuscated with whitespace, control chars, or
+/// numeric HTML entities like `&#106;` / `&#x6a;`) starts with `javascript:`, `vbscript:`, or
+/// `data:text/html`.
+priv fn is_dangerous_url_value(raw_val: [u8]) -> bool {
+    let norm = std.bytes.Bytes.with_capacity(24u64)
+    let n = raw_val.len()
+    let i = 0u64
+    while i < n && norm.len() < 20u64 {
+        let ch = raw_val[i]
+        if ch <= 32u8 {
+            i += 1u64
+            continue
+        }
+        if ch == '&' && i + 2u64 < n && raw_val[i + 1u64] == '#' {
+            let j = i + 2u64
+            let cp = 0u32
+            let valid = false
+            if j < n && (raw_val[j] == 'x' || raw_val[j] == 'X') {
+                j += 1u64
+                let digits = 0u64
+                while j < n && digits < 6u64 {
+                    let h = raw_val[j]
+                    if h >= '0' && h <= '9' {
+                        cp = cp * 16u32 + (h - '0').to_u32()
+                    } else if h >= 'a' && h <= 'f' {
+                        cp = cp * 16u32 + (h - 'a' + 10u8).to_u32()
+                    } else if h >= 'A' && h <= 'F' {
+                        cp = cp * 16u32 + (h - 'A' + 10u8).to_u32()
+                    } else {
+                        break
+                    }
+                    digits += 1u64
+                    j += 1u64
+                }
+                valid = digits > 0u64
+            } else {
+                let digits = 0u64
+                while j < n && digits < 7u64 && is_digit_byte(raw_val[j]) {
+                    cp = cp * 10u32 + (raw_val[j] - '0').to_u32()
+                    digits += 1u64
+                    j += 1u64
+                }
+                valid = digits > 0u64
+            }
+            if valid {
+                if j < n && raw_val[j] == ';' { j += 1u64 }
+                if cp > 32u32 && cp < 127u32 {
+                    norm.push_byte(ascii_lower_byte(cp.to_u8()))
+                }
+                i = j
+                continue
+            }
+        }
+        norm.push_byte(ascii_lower_byte(ch))
+        i += 1u64
+    }
+    let nb = norm.view_of()
+    starts_with_ascii_icase_slice(nb, 0u64, nb.len(), "javascript:")
+        || starts_with_ascii_icase_slice(nb, 0u64, nb.len(), "vbscript:")
+        || starts_with_ascii_icase_slice(nb, 0u64, nb.len(), "data:text/html")
+}
+
+priv fn is_svg_url_attr(b: [u8], lo: u64, hi: u64) -> bool {
+    eq_ascii_icase_slice(b, lo, hi, "href")
+        || eq_ascii_icase_slice(b, lo, hi, "src")
+        || eq_ascii_icase_slice(b, lo, hi, "action")
+        || eq_ascii_icase_slice(b, lo, hi, "formaction")
+}
+
+priv fn local_name_start(b: [u8], lo: u64, hi: u64) -> u64 {
+    let start = lo
+    for i in lo..hi {
+        if b[i] == ':' { start = i + 1u64 }
+    }
+    start
+}
+
+priv fn skip_svg_space(b: [u8], lo: u64, hi: u64) -> u64 {
+    let i = lo
+    while i < hi && is_ascii_ws(b[i]) { i += 1u64 }
+    i
+}
+
+priv fn svg_name_end(b: [u8], lo: u64, hi: u64) -> u64 {
+    let i = lo
+    while i < hi && is_tag_name_byte(b[i]) { i += 1u64 }
+    i
+}
+
+/// Returns the index of the closing '>', or .None for an unfinished tag.
+priv fn svg_tag_end(b: [u8], from: u64) -> Option<u64> {
+    let quote = 0u8
+    for i in from..b.len() {
+        let ch = b[i]
+        if quote != 0u8 {
+            if ch == quote { quote = 0u8 }
+        } else if ch == '"' || ch == '\'' {
+            quote = ch
+        } else if ch == '>' {
+            return .Some(i)
+        } else if ch == '<' {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn svg_declaration_end(b: [u8], from: u64) -> u64 {
+    let quote = 0u8
+    let brackets = 0u64
+    let n = b.len()
+    let i = from
+    while i < n {
+        let ch = b[i]
+        if quote != 0u8 {
+            if ch == quote { quote = 0u8 }
+        } else if starts_with_ascii_icase_slice(b, i, n, "<!--") {
+            let .Some(end) = find_bytes_from(b, i + 4u64, "-->") else { return n }
+            i = end + 3u64
+            continue
+        } else if ch == '"' || ch == '\'' {
+            quote = ch
+        } else if ch == '[' {
+            brackets += 1u64
+        } else if ch == ']' && brackets > 0u64 {
+            brackets -= 1u64
+        } else if ch == '>' && brackets == 0u64 {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns the first byte after a comment, CDATA, processing instruction or declaration.
+priv fn svg_misc_end(b: [u8], at: u64) -> Option<u64> {
+    let n = b.len()
+    if at + 1u64 >= n { return .None }
+    if starts_with_ascii_icase_slice(b, at, n, "<!--") {
+        return .Some((find_bytes_from(b, at + 4u64, "-->") ?? (n - 3u64)) + 3u64)
+    }
+    if starts_with_ascii_icase_slice(b, at, n, "<![CDATA[") {
+        return .Some((find_bytes_from(b, at + 9u64, "]]>") ?? (n - 3u64)) + 3u64)
+    }
+    if b[at + 1u64] == '?' {
+        return .Some((find_bytes_from(b, at + 2u64, "?>") ?? (n - 2u64)) + 2u64)
+    }
+    if b[at + 1u64] == '!' {
+        return .Some(svg_declaration_end(b, at + 2u64))
+    }
+    .None
+}
+
+priv fn skip_svg_subtree(b: [u8], from: u64, name: str) -> u64 {
+    let n = b.len()
+    let i = from
+    let depth = 1u64
+    while i < n {
+        let lt = std.bytes.find_byte(b, i, n, '<')
+        if lt + 1u64 >= n { return n }
+        if svg_misc_end(b, lt) is .Some(after) {
+            i = after
+            continue
+        }
+        let closing = b[lt + 1u64] == '/'
+        let lo = if closing { lt + 2u64 } else { lt + 1u64 }
+        let hi = svg_name_end(b, lo, n)
+        let .Some(gt) = svg_tag_end(b, hi) else {
+            i = lt + 1u64
+            continue
+        }
+        if eq_ascii_icase_slice(b, lo, hi, name) {
+            if closing {
+                depth -= 1u64
+                if depth == 0u64 { return gt + 1u64 }
+            } else if b[gt - 1u64] != '/' {
+                depth += 1u64
+            }
+        }
+        i = gt + 1u64
+    }
+    n
+}
+
+@derive(Copy)
+priv struct SvgAttribute {
+    name_end: u64
+    value_start: u64
+    value_end: u64
+    next: u64
+    quote: u8
+    has_value: bool
+}
+
+priv fn read_svg_attribute(b: [u8], start: u64, end: u64) -> Option<SvgAttribute> {
+    let name_end = svg_name_end(b, start, end)
+    if name_end == start { return .None }
+    let eq = skip_svg_space(b, name_end, end)
+    if eq == end || b[eq] != '=' {
+        return .Some(SvgAttribute {
+            name_end, value_start: name_end, value_end: name_end, next: name_end,
+            quote: '"', has_value: false,
+        })
+    }
+    let lo = skip_svg_space(b, eq + 1u64, end)
+    if lo == end { return .None }
+    let ch = b[lo]
+    if ch == '"' || ch == '\'' {
+        let hi = std.bytes.find_byte(b, lo + 1u64, end, ch)
+        if hi == end { return .None }
+        return .Some(SvgAttribute {
+            name_end, value_start: lo + 1u64, value_end: hi, next: hi + 1u64,
+            quote: ch, has_value: true,
+        })
+    }
+    let hi = lo
+    while hi < end && !is_ascii_ws(b[hi]) {
+        if b[hi] == '"' || b[hi] == '\'' || b[hi] == '<' { return .None }
+        hi += 1u64
+    }
+    .Some(SvgAttribute { name_end, value_start: lo, value_end: hi, next: hi, quote: '"', has_value: true })
+}
+
+priv fn is_preview_element(name: str) -> bool {
+    match name {
+        "svg" | "g" | "defs" | "symbol" | "use" | "a" | "switch" | "view"
+        | "title" | "desc" | "marker" | "pattern" | "mask" | "clipPath"
+        | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
+        | "text" | "tspan" | "textPath" | "image" | "linearGradient" | "radialGradient" | "stop"
+        | "filter" | "feBlend" | "feColorMatrix" | "feComponentTransfer" | "feComposite"
+        | "feConvolveMatrix" | "feDiffuseLighting" | "feDisplacementMap" | "feDistantLight"
+        | "feDropShadow" | "feFlood" | "feFuncA" | "feFuncB" | "feFuncG" | "feFuncR"
+        | "feGaussianBlur" | "feImage" | "feMerge" | "feMergeNode" | "feMorphology"
+        | "feOffset" | "fePointLight" | "feSpecularLighting" | "feSpotLight" | "feTile"
+        | "feTurbulence" => true,
+        _ => false,
+    }
+}
+
+priv fn write_preview_attributes(
+    mut out: std.bytes.Bytes, mut stats: SvgStats, b: [u8], start: u64, end: u64,
+) -> bool {
+    let i = skip_svg_space(b, start, end)
+    while i < end {
+        let .Some(attr) = read_svg_attribute(b, i, end) else { return false }
+        let name_end = attr.name_end
+        let local = local_name_start(b, i, name_end)
+        let value = b[attr.value_start..attr.value_end]
+        if starts_with_ascii_icase_slice(b, local, name_end, "on") {
+            stats.stripped_event_attrs += 1u64
+        } else if is_svg_url_attr(b, local, name_end) && is_dangerous_url_value(value) {
+            stats.stripped_js_urls += 1u64
+        } else if attr.has_value && !eq_ascii_icase_slice(b, i, name_end, "style")
+            && !eq_ascii_icase_slice(b, i, name_end, "xmlns")
+            && (local == i || eq_ascii_icase_slice(b, i, name_end, "xlink:href")
+                || eq_ascii_icase_slice(b, i, name_end, "xml:space")
+                || eq_ascii_icase_slice(b, i, name_end, "xml:lang")) {
+            let vlo = skip_svg_space(b, attr.value_start, attr.value_end)
+            let local_url = vlo < attr.value_end && b[vlo] == '#'
+            if !is_svg_url_attr(b, local, name_end) || local_url {
+                if std.bytes.find_byte(b, attr.value_start, attr.value_end, '<') < attr.value_end {
+                    return false
+                }
+                out.push_byte(' ')
+                out.push_bytes(b[i..name_end])
+                out.push_byte('=')
+                out.push_byte(attr.quote)
+                out.push_bytes(value)
+                out.push_byte(attr.quote)
+            }
+        }
+        i = skip_svg_space(b, attr.next, end)
+    }
+    true
+}
+
+/// Keeps a passive SVG subset for an image renderer, dropping active elements, document directives,
+/// event attributes, inline styles and external direct references.
+pub fn sanitize_svg(raw: str) -> SvgSanitizeResult {
+    let b: [u8] = raw
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let stats = SvgStats {
+        raw_bytes: n,
+        sanitized_bytes: 0u64,
+        element_count: 0u64,
+        path_count: 0u64,
+        stripped_scripts: 0u64,
+        stripped_foreign_objects: 0u64,
+        stripped_event_attrs: 0u64,
+        stripped_js_urls: 0u64,
+    }
+    let open: Vec<str> = Vec.new()
+    let i = if has_utf8_bom(b) { 3u64 } else { 0u64 }
+    let root_closed = false
+    while i < n {
+        let lt = std.bytes.find_byte(b, i, n, '<')
+        if !open.is_empty() {
+            out.push_bytes(b[i..lt])
+        } else if skip_svg_space(b, i, lt) < lt {
+            break
+        }
+        if lt + 1u64 >= n { break }
+        if svg_misc_end(b, lt) is .Some(after) {
+            if !open.is_empty() && starts_with_ascii_icase_slice(b, lt, n, "<![CDATA[") {
+                out.push_bytes(b[lt..after])
+            }
+            i = after
+            continue
+        }
+
+        let closing = b[lt + 1u64] == '/'
+        let start = if closing { lt + 2u64 } else { lt + 1u64 }
+        let end = svg_name_end(b, start, n)
+        if start == end { break }
+        let .Some(gt) = svg_tag_end(b, end) else { break }
+        let name = slice_str(raw, start, end)
+        if closing {
+            if open.is_empty() || open[open.len() - 1u64] != name
+                || skip_svg_space(b, end, gt) != gt { break }
+            open.truncate(open.len() - 1u64)
+            out.push_str("</")
+            out.push_str(name)
+            out.push_byte('>')
+            if open.is_empty() {
+                root_closed = true
+                break
+            }
+        } else {
+            if open.is_empty() && name != "svg" { break }
+            let self_closed = b[gt - 1u64] == '/'
+            let local = local_name_start(b, start, end)
+            if eq_ascii_icase_slice(b, local, end, "script") {
+                stats.stripped_scripts += 1u64
+            } else if eq_ascii_icase_slice(b, local, end, "foreignObject") {
+                stats.stripped_foreign_objects += 1u64
+            }
+            if !is_preview_element(name) {
+                i = if self_closed { gt + 1u64 } else { skip_svg_subtree(b, gt + 1u64, name) }
+                continue
+            }
+            stats.element_count += 1u64
+            if name == "path" { stats.path_count += 1u64 }
+            out.push_byte('<')
+            out.push_str(name)
+            if open.is_empty() {
+                out.push_str(" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"")
+            }
+            let attrs_end = if self_closed { gt - 1u64 } else { gt }
+            if !write_preview_attributes(mut out, mut stats, b, end, attrs_end) { break }
+            if self_closed {
+                out.push_str("/>")
+                if open.is_empty() {
+                    root_closed = true
+                    break
+                }
+            } else {
+                out.push_byte('>')
+                open.push(move name)
+            }
+        }
+        i = gt + 1u64
+    }
+    let sanitized = if root_closed { bytes_to_str_safe(out) } else { "" }
+    stats.sanitized_bytes = sanitized.len()
+    SvgSanitizeResult { svg: sanitized, stats }
+}
+
+/// Convenience wrapper returning only the sanitized SVG string.
+pub fn sanitize_svg_text(raw: str) -> str {
+    sanitize_svg(raw).svg
+}
+
+priv fn parse_root_svg_attrs(svg: str) -> (bool, Option<SvgViewBox>, Option<SvgLength>, Option<SvgLength>, PreserveAspectRatio) {
+    let view_box: Option<SvgViewBox> = .None
+    let width: Option<SvgLength> = .None
+    let height: Option<SvgLength> = .None
+    let par = PreserveAspectRatio {}
+    let b: [u8] = svg
+    // Nonempty sanitizer output starts with the validated root tag.
+    if b.len() < 5u64 { return (false, view_box, width, height, par) }
+    let .Some(gt) = svg_tag_end(b, 4u64) else { return (false, view_box, width, height, par) }
+    let end = if b[gt - 1u64] == '/' { gt - 1u64 } else { gt }
+    let i = skip_svg_space(b, 4u64, end)
+    while i < end {
+        let .Some(attr) = read_svg_attribute(b, i, end) else { break }
+        let value = slice_str(svg, attr.value_start, attr.value_end)
+        if eq_ascii_icase_slice(b, i, attr.name_end, "viewBox") {
+            view_box = parse_view_box(value)
+        } else if eq_ascii_icase_slice(b, i, attr.name_end, "width") {
+            if parse_svg_length(value) is .Some(len) && len.value >= 0.0 { width = .Some(len) }
+        } else if eq_ascii_icase_slice(b, i, attr.name_end, "height") {
+            if parse_svg_length(value) is .Some(len) && len.value >= 0.0 { height = .Some(len) }
+        } else if eq_ascii_icase_slice(b, i, attr.name_end, "preserveAspectRatio") {
+            par = parse_preserve_aspect_ratio(value)
+        }
+        i = skip_svg_space(b, attr.next, end)
+    }
+    (true, view_box, width, height, par)
+}
+
+/// Sanitizes `raw` and inspects the `<svg ...>` root attributes into an `SvgPreview`.
+pub fn SvgPreview.inspect(raw: str) -> SvgPreview {
+    let res = sanitize_svg(raw)
+    let (has_svg_root, view_box, width, height, par) = parse_root_svg_attrs(res.svg)
+    SvgPreview {
+        has_svg_root,
+        view_box,
+        width,
+        height,
+        preserve_aspect_ratio: par,
+        sanitized: res.svg,
+        stats: res.stats,
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+    }
+}
+
+/// Computes the SVG's intrinsic aspect ratio (`width / height`), or `.None` if indeterminate.
+pub fn SvgPreview.aspect_ratio(p: SvgPreview) -> Option<f64> {
+    if p.width is .Some(w) && p.height is .Some(h) {
+        if !(w.unit is .Percent) && !(h.unit is .Percent) {
+            let w_px = w.to_px(0.0)
+            let h_px = h.to_px(0.0)
+            if w_px > 0.0 && h_px > 0.0 {
+                return .Some(w_px / h_px)
+            }
+        }
+    }
+    if p.view_box is .Some(vb) {
+        if vb.width > 0.0 && vb.height > 0.0 {
+            return .Some(vb.width / vb.height)
+        }
+    }
+    .None
+}
+
+/// Resolves the SVG's intrinsic `(width, height)` in pixels within a `(viewport_w, viewport_h)`
+/// container (used for `%` lengths and fallback when dimensions are omitted).
+pub fn SvgPreview.intrinsic_size(p: SvgPreview, viewport_w: f64, viewport_h: f64) -> (f64, f64) {
+    let vw = if viewport_w > 0.0 { viewport_w } else { 0.0 }
+    let vh = if viewport_h > 0.0 { viewport_h } else { 0.0 }
+    let vb_ratio = match p.view_box {
+        .Some(vb) if vb.width > 0.0 && vb.height > 0.0 => Option<f64>.Some(vb.width / vb.height),
+        _ => Option<f64>.None,
+    }
+
+    match (p.width, p.height) {
+        (.Some(w), .Some(h)) => (w.to_px(vw), h.to_px(vh)),
+        (.Some(w), .None) => {
+            let wpx = w.to_px(vw)
+            let hpx = match vb_ratio {
+                .Some(r) => wpx / r,
+                .None => vh,
+            }
+            (wpx, hpx)
+        },
+        (.None, .Some(h)) => {
+            let hpx = h.to_px(vh)
+            let wpx = match vb_ratio {
+                .Some(r) => hpx * r,
+                .None => vw,
+            }
+            (wpx, hpx)
+        },
+        (.None, .None) => match p.view_box {
+            .Some(vb) if vb.width > 0.0 && vb.height > 0.0 => (vb.width, vb.height),
+            _ => (vw, vh),
+        },
+    }
+}
+
+/// Computes the fitted destination rectangle inside `(0, 0, viewport_w, viewport_h)` honoring
+/// `viewBox` / intrinsic dimensions and `preserveAspectRatio`.
+pub fn SvgPreview.fit_rect(p: SvgPreview, viewport_w: f64, viewport_h: f64) -> SvgRect {
+    if viewport_w <= 0.0 || viewport_h <= 0.0 {
+        return SvgRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    }
+    if p.preserve_aspect_ratio.align is .None {
+        return SvgRect { x: 0.0, y: 0.0, width: viewport_w, height: viewport_h }
+    }
+
+    let (src_w, src_h) = match p.view_box {
+        .Some(vb) if vb.width > 0.0 && vb.height > 0.0 => (vb.width, vb.height),
+        _ => p.intrinsic_size(viewport_w, viewport_h),
+    }
+    if src_w <= 0.0 || src_h <= 0.0 {
+        return SvgRect { x: 0.0, y: 0.0, width: viewport_w, height: viewport_h }
+    }
+
+    let sx = viewport_w / src_w
+    let sy = viewport_h / src_h
+    let scale = match p.preserve_aspect_ratio.meet_or_slice {
+        .Meet => if sx < sy { sx } else { sy },
+        .Slice => if sx > sy { sx } else { sy },
+    }
+    let rw = src_w * scale
+    let rh = src_h * scale
+    let slack_x = viewport_w - rw
+    let slack_y = viewport_h - rh
+
+    let x = match p.preserve_aspect_ratio.align {
+        .XMinYMin | .XMinYMid | .XMinYMax => 0.0,
+        .XMidYMin | .XMidYMid | .XMidYMax => slack_x * 0.5,
+        .XMaxYMin | .XMaxYMid | .XMaxYMax => slack_x,
+        .None => 0.0,
+    }
+    let y = match p.preserve_aspect_ratio.align {
+        .XMinYMin | .XMidYMin | .XMaxYMin => 0.0,
+        .XMinYMid | .XMidYMid | .XMaxYMid => slack_y * 0.5,
+        .XMinYMax | .XMidYMax | .XMaxYMax => slack_y,
+        .None => 0.0,
+    }
+    SvgRect { x, y, width: rw, height: rh }
+}
+
+/// Computes the viewport rectangle after applying `zoom` (centered on the viewport) and pan `(pan_x, pan_y)`.
+pub fn SvgPreview.zoom_pan_rect(
+    p: SvgPreview,
+    viewport_w: f64,
+    viewport_h: f64,
+    zoom: f64,
+    pan_x: f64,
+    pan_y: f64,
+) -> SvgRect {
+    let fit = p.fit_rect(viewport_w, viewport_h)
+    let z = if zoom > 0.001 && is_finite_f64(zoom) { zoom } else { 0.001 }
+    let cx = viewport_w * 0.5
+    let cy = viewport_h * 0.5
+    SvgRect {
+        x: cx + (fit.x - cx) * z + pan_x,
+        y: cy + (fit.y - cy) * z + pan_y,
+        width: fit.width * z,
+        height: fit.height * z,
+    }
+}
+
+/// Computes the current viewport rectangle using `p.zoom`, `p.pan_x`, and `p.pan_y`.
+pub fn SvgPreview.view_rect(p: SvgPreview, viewport_w: f64, viewport_h: f64) -> SvgRect {
+    p.zoom_pan_rect(viewport_w, viewport_h, p.zoom, p.pan_x, p.pan_y)
+}
+
+/// Sets absolute zoom level (clamped to `[0.05, 64.0]`).
+pub fn SvgPreview.set_zoom(mut p: SvgPreview, zoom: f64) {
+    if !is_finite_f64(zoom) { return }
+    let z = if zoom < 0.05 { 0.05 } else if zoom > 64.0 { 64.0 } else { zoom }
+    p.zoom = z
+}
+
+/// Multiplies current zoom by `factor` (clamped to `[0.05, 64.0]`).
+pub fn SvgPreview.zoom_by(mut p: SvgPreview, factor: f64) {
+    if !is_finite_f64(factor) || factor <= 0.0 { return }
+    p.set_zoom(p.zoom * factor)
+}
+
+/// Translates pan offset by `(dx, dy)` viewport pixels.
+pub fn SvgPreview.pan_by(mut p: SvgPreview, dx: f64, dy: f64) {
+    if is_finite_f64(dx) { p.pan_x += dx }
+    if is_finite_f64(dy) { p.pan_y += dy }
+}
+
+/// Resets zoom to `1.0` and pan to `(0.0, 0.0)`.
+pub fn SvgPreview.reset_view(mut p: SvgPreview) {
+    p.zoom = 1.0
+    p.pan_x = 0.0
+    p.pan_y = 0.0
+}

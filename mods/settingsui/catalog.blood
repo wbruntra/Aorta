@@ -151,6 +151,13 @@ pub fn supported_settings() -> Vec<Setting> {
             scope: "language-overridable"
         }
         Setting {
+            key: "editor.vimMode"
+            description: ["Enable Vim modal editing."]
+            kind: .Bool
+            default: .Bool(false)
+            scope: "window"
+        }
+        Setting {
             key: "editor.wordWrap"
             description: ["Controls how lines should wrap."]
             kind: .Enum { choices: [
@@ -168,6 +175,14 @@ pub fn supported_settings() -> Vec<Setting> {
             description: ["Controls the wrapping column of the editor when `#editor.wordWrap#` is `wordWrapColumn` or `bounded`."]
             kind: .Int { min: 1u64, max: 1000u64 }
             default: .Int(80u64)
+            scope: "language-overridable"
+        }
+        Setting {
+            key: "editor.rulers"
+            description: ["Render vertical rulers (right margin guides) after a certain number of monospace characters. Use comma-separated columns, e.g. 80, 120."]
+            kind: .Text { max_bytes: 128u64 }
+            default: .Text("")
+            keywords: ["right margin", "margin", "ruler", "rulers", "column", "line length"]
             scope: "language-overridable"
         }
         Setting {
@@ -206,6 +221,9 @@ pub fn is_supported(key: str) -> bool {
 /// The message shown when a value is not accepted, matching mods/preferences wording.
 pub fn rule(s: Setting) -> str {
     let key = s.key
+    if key == "editor.rulers" {
+        return "${key} must be comma-separated column numbers from 1 to 1000."
+    }
     match s.kind {
         .Bool => "${key} must be true or false."
         .Int { min, max } => "${key} must be a whole number from ${min} to ${max}."
@@ -286,6 +304,17 @@ pub fn literal_of(v: Value) -> str {
     }
 }
 
+/// JSON literal text for a setting value, writing `editor.rulers` as a VS Code JSON array.
+pub fn literal_for(s: Setting, v: Value) -> str {
+    if s.key == "editor.rulers" {
+        return match v {
+            .Text(t) => aorta.preferences.format_rulers_json(aorta.preferences.parse_rulers_text(t))
+            _ => literal_of(v)
+        }
+    }
+    literal_of(v)
+}
+
 pub fn same_value(a: Value, b: Value) -> bool {
     match a {
         .Bool(x) => if b is .Bool(y) { x == y } else { false }
@@ -310,8 +339,15 @@ pub fn check_value(s: Setting, v: Value) -> str {
         }
         .Text { max_bytes } => match v {
             .Text(t) => {
-                let trimmed = t.trim()
-                if trimmed.is_empty() || trimmed.len() > max_bytes { rule(s) } else { "" }
+                if s.key == "editor.rulers" {
+                    let trimmed = t.trim()
+                    if trimmed.len() > max_bytes { return rule(s) }
+                    if trimmed.is_empty() { return "" }
+                    if aorta.preferences.rulers_text_valid(trimmed) { "" } else { rule(s) }
+                } else {
+                    let trimmed = t.trim()
+                    if trimmed.is_empty() || trimmed.len() > max_bytes { rule(s) } else { "" }
+                }
             }
             _ => rule(s)
         }
@@ -345,6 +381,12 @@ pub fn parse_literal(s: Setting, raw: [u8]) -> Result<Value, str> {
             .Ok(.Float(x))
         }
         .Text { max_bytes } => {
+            if s.key == "editor.rulers" {
+                return match aorta.preferences.parse_rulers_json(raw) {
+                    .Some(cols) => .Ok(.Text(aorta.preferences.format_rulers_text(cols)))
+                    .None => .Err(rule(s))
+                }
+            }
             let text = try { cur.as_str()? } catch { std.json.Bad { .. } => { return .Err(rule(s)) } }
             let t = text.trim()
             if t.is_empty() || t.len() > max_bytes { return .Err(rule(s)) }
@@ -377,6 +419,12 @@ pub fn parse_draft(s: Setting, text: str) -> Result<Value, str> {
             if !std.f64.is_finite(x) || !(x >= min && x <= max) { .Err(rule(s)) } else { .Ok(.Float(x)) }
         }
         .Text { max_bytes } => {
+            if s.key == "editor.rulers" {
+                if t.len() > max_bytes { return .Err(rule(s)) }
+                if t.is_empty() { return .Ok(.Text("".clone())) }
+                if !aorta.preferences.rulers_text_valid(t) { return .Err(rule(s)) }
+                return .Ok(.Text(aorta.preferences.format_rulers_text(aorta.preferences.parse_rulers_text(t))))
+            }
             if t.is_empty() || t.len() > max_bytes { .Err(rule(s)) } else { .Ok(.Text(t.clone())) }
         }
         .Enum { .. } => .Err(rule(s))

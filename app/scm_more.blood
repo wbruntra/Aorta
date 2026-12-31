@@ -788,15 +788,50 @@ pub fn App.scm_tree_badge(s: App, path: str) -> Option<(str, ui.Color)> {
     st.badge(rel, git_look(s.pal))
 }
 
-/// The tree row for the Explorer: the usual button with the optional M/U/A/D/!/R badge at the right.
+/// AA status chip using `aorta.git.status_badge`, keeping readable contrast on light themes too
+/// (since `aorta.git.readable_ink` only lifts toward white).
+fn scm_status_badge(look: aorta.git.Look, colors: aorta.chrome.Colors, grp: aorta.git.Group, code: u8) -> aorta.git.StatusBadge {
+    let sb = aorta.git.status_badge(look, grp, code)
+    if !colors.dark {
+        let base = if grp is .Conflicted || code == 'U' { look.deco_conflict }
+            else if code == 'M' || code == 'T' { look.deco_modified }
+            else if code == 'A' { look.deco_added }
+            else if code == 'D' { look.deco_deleted }
+            else if code == 'R' || code == 'C' { look.deco_renamed }
+            else { look.deco_untracked }
+        let bg = aorta.chrome.mix(look.side, base, 0.16).with_alpha(1.0)
+        let fg = aorta.chrome.readable(base, bg, 4.5)
+        return aorta.git.StatusBadge { letter: sb.letter, fg, bg }
+    }
+    sb
+}
+
+/// Explorer AA status badge chip matching `Status.badge` priority (conflict > changed > untracked > staged).
+fn App.scm_tree_status_badge(s: App, path: str) -> Option<aorta.git.StatusBadge> {
+    let .Some(r) = s.git.repo else { return .None }
+    let .Some(st) = s.git.status else { return .None }
+    let .Some(rel) = r.rel(path) else { return .None }
+    let look = git_look(s.pal)
+    let colors = chrome_colors(s.pal)
+    for f in st.conflicted { if f.path == rel { return .Some(scm_status_badge(look, colors, .Conflicted, 'U')) } }
+    for f in st.changed { if f.path == rel { return .Some(scm_status_badge(look, colors, .Changed, f.code)) } }
+    for f in st.untracked { if f.path == rel { return .Some(scm_status_badge(look, colors, .Untracked, '?')) } }
+    for f in st.staged { if f.path == rel { return .Some(scm_status_badge(look, colors, .Staged, f.code)) } }
+    .None
+}
+
+/// The tree row for the Explorer: the usual button with the optional M/U/A/D/!/R status chip at the right.
 pub fn App.scm_tree_row(s: App, mut v: ui.View<Msg>, i: u64, name: str, path: str, mark: str, style: ui.StyleId, move msg: Msg) {
     let g = v.open_row("tr${i}", ui.Box { w: .Fill, h: .Fixed(TREE_H), align: .Center })
     // The inner button keeps the old key and fill so click behaviour and ids stay the same.
     v.button_box("t${i}", "${mark}${name}", .Fill, .Fixed(TREE_H), style, move msg)
-    if s.scm_tree_badge(path.clone()) is .Some(b) {
-        let (letter, color) = b
-        let st = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center), pad: ui.Insets { left: 2.0, top: 0.0, right: 8.0, bottom: 0.0 } })
-        v.text_box("badge", letter, .Hug, .Fixed(TREE_H), st)
+    if s.scm_tree_status_badge(path.clone()) is .Some(sb) {
+        let st = v.style(ui.Style {
+            color: .Some(sb.fg), bg: .Some(sb.bg), radius: 4.0, pad: ui.Insets.xy(5.0, 1.0)
+            font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center), text_align: .Some(.Center)
+        })
+        v.text_box("badge", sb.letter, .Fixed(22.0), .Fixed(19.0), st)
+        v.spacer("badge-pad", .Fixed(4.0), .Fixed(1.0))
     }
     v.end(move g)
 }
@@ -1542,13 +1577,12 @@ fn scm_active_button(s: App) -> aorta.git.ActionButton {
     aorta.git.ActionButton { kind: 0, title: "Commit", tooltip: "Commit Changes", enabled: false }
 }
 
-fn scm_rows(s: App, w: f32) -> Vec<ScmRow> {
+fn scm_rows_for(s: App, entries: [(aorta.git.Group, aorta.git.FileItem)], w: f32) -> Vec<ScmRow> {
     let out: Vec<ScmRow> = []
     out.push(.ChangesHead)
     if !scm_section_closed(s, 0u8) {
         out.push(.Commit)
         out.push(.Action)
-        let entries = s.git.entries()
         // Clean working tree / unborn branch / loading: the same quiet empty state as aorta.git.view.
         if entries.is_empty() {
             let (title, detail) = aorta.git.empty_state(s.git)
@@ -1616,6 +1650,11 @@ fn scm_rows(s: App, w: f32) -> Vec<ScmRow> {
     out
 }
 
+fn scm_rows(s: App, w: f32) -> Vec<ScmRow> {
+    let entries = if !scm_section_closed(s, 0u8) { s.git.entries() } else { [] }
+    scm_rows_for(s, entries, w)
+}
+
 fn scm_row_h(s: App, row: ScmRow, w: f32) -> f32 {
     match row {
         .Commit => scm_commit_h(s, w) + 8.0 + SCM_COMMIT_META_H
@@ -1668,10 +1707,17 @@ fn scm_badge(mut v: ui.View<Msg>, key: str, text: str, colors: aorta.chrome.Colo
     v.text_box(key, text, .Hug, .Fixed(19.0), ink)
 }
 
+fn scm_commit_meta(message: str) -> str {
+    let guide = aorta.git.commit_guidance(message.clone())
+    let (subj_n, total_n) = aorta.git.commit_counter(message)
+    if total_n > subj_n { "${guide} \u{00B7} ${total_n} total" } else { guide }
+}
+
 /// The Source Control sidebar: header, Changes section with the commit box and full-width action
 /// button, collapsible resource groups with Seti file icons and hover actions, stashes, Graph.
 pub fn App.scm_sidebar_view(s: App, mut v: ui.View<Msg>, w: f32, body_h: f32) {
     let colors = chrome_colors(s.pal)
+    let look = git_look(s.pal)
     let head_bg = v.style(ui.Style { bg: .Some(colors.side_bg), clip_children: true })
     let root = v.open_col("scm-side", ui.Box { w: .Fixed(w), h: .Fixed(body_h), style: head_bg })
     // Header: 35px, "Source Control" at x=20 and a 22px "..." action 8px from the right.
@@ -1686,21 +1732,18 @@ pub fn App.scm_sidebar_view(s: App, mut v: ui.View<Msg>, w: f32, body_h: f32) {
     }
     // Body: rows from the row-snapped scroll offset; clipped.
     let clip = v.style(ui.Style { bg: .Some(colors.side_bg), clip_children: true })
-    let rows = scm_rows(s, w)
-    let total: f32 = 0.0
-    for r in rows.clone() { total += scm_row_h(s, r, w) }
+    let entries = if !scm_section_closed(s, 0u8) { s.git.entries() } else { [] }
+    let rows = scm_rows_for(s, entries, w)
     let scroll = s.scm.scroll_y
     let body = v.open_col("scm-list", ui.Box { w: .Fixed(w), h: .Fixed(body_h - aorta.chrome.SIDE_HEADER_H), style: clip })
     let y: f32 = 0.0
     let shown: f32 = 0.0
     let max_h = body_h - aorta.chrome.SIDE_HEADER_H
     for i in 0..rows.len() {
-        let row = rows[i].clone()
-        let rh = scm_row_h(s, row.clone(), w)
+        let rh = scm_row_h(s, rows[i], w)
         if y + rh <= scroll + 0.01 { y += rh; continue }
         if shown >= max_h { break }
-        let entries = s.git.entries()
-        scm_draw_row(s, entries, mut v, i, row, w, y - scroll, colors)
+        scm_draw_row(s, entries, mut v, i, rows[i], w, y - scroll, colors, look)
         shown += rh
         y += rh
     }
@@ -1725,18 +1768,18 @@ fn scm_sel_style(mut v: ui.View<Msg>, colors: aorta.chrome.Colors, selected: boo
     v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if selected { bg } else { colors.row_hover }), radius: 4.0, clip_children: true, pad: ui.Insets.zero() })
 }
 
-fn scm_draw_row(s: App, entries: Vec<(aorta.git.Group, aorta.git.FileItem)>, mut v: ui.View<Msg>, idx: u64, row: ScmRow, w: f32, y: f32, colors: aorta.chrome.Colors) {
+fn scm_draw_row(s: App, entries: [(aorta.git.Group, aorta.git.FileItem)], mut v: ui.View<Msg>, idx: u64, row: ScmRow, w: f32, y: f32, colors: aorta.chrome.Colors, look: aorta.git.Look) {
     let focused = false
     let _ = (idx, y)
     match row {
         .ChangesHead => {
             let rowst = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 } })
-            v.row_at("changes-head", idx, ui.Box { w: .Fixed(w), h: .Fixed(22.0), align: .Center, style: rowst }) { mut v =>
+            v.row_at("changes-head", idx, ui.Box { w: .Fixed(w), h: .Fixed(22.0), gap: 2.0, align: .Center, style: rowst }) { mut v =>
                 let tw = scm_icon_button_style(mut v, colors)
                 let folded = scm_section_closed(s, 0u8)
                 v.button_box("tw", ci(if folded { CI_CHEVRON_RIGHT } else { CI_CHEVRON_DOWN }), .Fixed(16.0), .Fixed(20.0), tw, .Scm { act: .ToggleChangesSection })
                 v.button_box("title", "Changes", .Fill, .Fixed(20.0), v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), color: .Some(colors.section_fg), font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Left), pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 } }), .Scm { act: .ToggleChangesSection })
-                let changes = s.git.entries().len()
+                let changes = entries.len()
                 if changes > 0u64 { scm_badge(mut v, "count", "${changes}", colors) }
                 scm_codicon_button(mut v, "commit", CI_CHECK, "Commit", colors, .Git { act: .Commit })
                 scm_codicon_button(mut v, "refresh", CI_REFRESH, "Refresh", colors, .Git { act: .Refresh })
@@ -1776,10 +1819,13 @@ fn scm_draw_row(s: App, entries: Vec<(aorta.git.Group, aorta.git.FileItem)>, mut
                     v.on_key(.Down, ui.Mods {}, .Git { act: .HistoryNext })
                 }
                 // Git convention: 50-character subject with a 72-character hard wrap.
-                let guide = aorta.git.commit_guidance(s.git.message)
+                let guide = scm_commit_meta(s.git.message)
+                let (subj_n, _) = aorta.git.commit_counter(s.git.message)
                 let over = aorta.git.commit_too_long(s.git.message)
+                let warn = subj_n > aorta.git.COMMIT_SOFT_LIMIT && !over
+                let guide_ink = if over { colors.error } else if warn { colors.warning } else { colors.fg_muted }
                 let guide_st = v.style(ui.Style {
-                    color: .Some(if over { colors.error } else { colors.input_placeholder })
+                    color: .Some(guide_ink)
                     font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Right), text_align: .Some(.Right)
                 })
                 let needed = ((w - 2.0 * SCM_CONTENT_INSET) / 5.4).to_u64()
@@ -1813,7 +1859,7 @@ fn scm_draw_row(s: App, entries: Vec<(aorta.git.Group, aorta.git.FileItem)>, mut
             let folded = false
             for c in s.git.collapsed_groups { if c == gr { folded = true } }
             let rowst = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 } })
-            v.row_at("group", idx, ui.Box { w: .Fixed(w), h: .Fixed(22.0), align: .Center, style: rowst }) { mut v =>
+            v.row_at("group", idx, ui.Box { w: .Fixed(w), h: .Fixed(22.0), gap: 2.0, align: .Center, style: rowst }) { mut v =>
                 let scope = v.scope_id()
                 let ghover = v.is_hovered(scope.child("title")) || v.is_hovered(scope.child("gact"))
                 let tw = scm_icon_button_style(mut v, colors)
@@ -1889,7 +1935,7 @@ fn scm_draw_row(s: App, entries: Vec<(aorta.git.Group, aorta.git.FileItem)>, mut
                     }
                 }
                 // Status chip at the right: M/A/D/R/U letter with contrast-checked ink on a tinted surface.
-                let sb = aorta.git.status_badge(git_look(s.pal), grp, file.code)
+                let sb = scm_status_badge(look, colors, grp, file.code)
                 let badge_st = v.style(ui.Style {
                     color: .Some(sb.fg), bg: .Some(sb.bg), radius: 4.0, pad: ui.Insets.xy(5.0, 1.0)
                     font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center), text_align: .Some(.Center)
@@ -1969,7 +2015,7 @@ fn scm_draw_row(s: App, entries: Vec<(aorta.git.Group, aorta.git.FileItem)>, mut
         }
         .StashHead => {
             let rowst = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 } })
-            v.row_at("stash-head", idx, ui.Box { w: .Fixed(w), h: .Fixed(22.0), align: .Center, style: rowst }) { mut v =>
+            v.row_at("stash-head", idx, ui.Box { w: .Fixed(w), h: .Fixed(22.0), gap: 2.0, align: .Center, style: rowst }) { mut v =>
                 let tw = scm_icon_button_style(mut v, colors)
                 let folded = scm_section_closed(s, 2u8)
                 v.button_box("tw", ci(if folded { CI_CHEVRON_RIGHT } else { CI_CHEVRON_DOWN }), .Fixed(16.0), .Fixed(20.0), tw, .Scm { act: .ToggleStashSection })
@@ -2342,4 +2388,122 @@ test "scm_more: branch picker creates and switches, sync counts ahead and behind
             assert s.git.status is .Some(sw) && sw.head.branch == "main"
         }
     }
+}
+
+test "scm_more: status badges, commit guidance meta, empty states and menu reveal draw cleanly" {
+    // 1. AA status badges stay readable on both dark and light palettes.
+    let palettes = [aorta.themes.dark_2026(), aorta.themes.light_modern()]
+    let codes: [u8; 5] = ['M', 'A', 'D', 'R', '?']
+    let groups: [aorta.git.Group; 5] = [.Changed, .Staged, .Changed, .Staged, .Untracked]
+    let letters: [str; 5] = ["M", "A", "D", "R", "U"]
+    for pal in palettes {
+        let look = git_look(pal)
+        let colors = chrome_colors(pal)
+        for i in 0..5u64 {
+            let sb = scm_status_badge(look, colors, groups[i], codes[i])
+            assert sb.letter == letters[i]
+            assert sb.bg.a == 1.0
+            assert aorta.chrome.contrast(sb.fg, sb.bg) >= 4.5
+        }
+        let conf = scm_status_badge(look, colors, .Conflicted, 'U')
+        assert conf.letter == "!" && aorta.chrome.contrast(conf.fg, conf.bg) >= 4.5
+    }
+
+    // 2. Commit meta combines 50/72 subject guidance with total length on multi-line messages.
+    assert scm_commit_meta("") == "Subject 0/50 \u{00B7} first line becomes the subject"
+    assert scm_commit_meta("short") == "5/50" && !aorta.git.commit_too_long("short")
+    let fifty_one = "a"
+    for _ in 1..51 { fifty_one = "${fifty_one}a" }
+    assert scm_commit_meta(fifty_one.clone()) == "51/72 \u{00B7} wrap soon" && !aorta.git.commit_too_long(fifty_one)
+    let over = "a"
+    for _ in 1..73 { over = "${over}a" }
+    assert aorta.git.commit_too_long(over.clone()) && scm_commit_meta(over) == "73/72 \u{00B7} over limit, move detail to the body"
+    assert scm_commit_meta("short\nbody line") == "5/50 \u{00B7} 15 total"
+
+    // 3. Sidebar rows include empty state for clean/unborn/loading and count pills when dirty.
+    let s = App {}
+    s.pal = aorta.themes.dark_2026()
+    s.git.status = .Some(aorta.git.Status { head: aorta.git.Head { branch: "main" } })
+    let clean_rows = scm_rows(s, 260.0)
+    let saw_empty = false
+    for r in clean_rows {
+        if r is .Empty { title, detail } {
+            assert title == "Working tree clean" && detail.contains("on main")
+            saw_empty = true
+        }
+    }
+    assert saw_empty
+
+    s.git.status = .Some(aorta.git.Status {
+        head: aorta.git.Head { branch: "main" }
+        conflicted: [aorta.git.FileItem { path: "m.txt", code: 'U' }]
+        staged: [aorta.git.FileItem { path: "a.txt", code: 'A' }]
+        changed: [aorta.git.FileItem { path: "src/b.txt", code: 'M' }]
+        untracked: [aorta.git.FileItem { path: "c.txt", code: '?' }]
+    })
+    s.git.stashes = [aorta.git.Stash { ref_name: "stash@{0}", index: 0, description: "WIP" }]
+    s.git.message = "short\nwith body"
+    let dirty_rows = scm_rows(s, 260.0)
+    let saw_group = false
+    let saw_stash = false
+    for r in dirty_rows {
+        if r is .GroupHead { code, count, .. } {
+            if code == 2u8 { assert count == 2u64 } // changed + mixed untracked
+            saw_group = true
+        }
+        if r is .StashHead { saw_stash = true }
+    }
+    assert saw_group && saw_stash
+
+    // 4. Scene render covers sidebar (dark + light) and context-menu smooth reveal overlay.
+    let w = ui.Scene.open<Msg>(256u64, 320.0, 620.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    s.motion_pref = .Full
+    s.scm.menu_entries = scm_more_menu(s)
+    s.scm.menu_state = ui.kit.MenuState { open: true, highlighted: .Some(0u32) }
+    s.scm.menu_x = 40.0
+    s.scm.menu_y = 60.0
+    let _ = w.step_with(s, mut sh, text, |st, mut v| {
+        st.scm_sidebar_view(mut v, 260.0, 540.0)
+        st.scm_draw_overlays(mut v)
+    })
+    s.pal = aorta.themes.light_modern()
+    s.git.status = .Some(aorta.git.Status { head: aorta.git.Head { branch: "main", unborn: true } })
+    s.git.stashes = []
+    s.git.message = over
+    let _ = w.step_with(s, mut sh, text, |st, mut v| {
+        st.scm_sidebar_view(mut v, 260.0, 540.0)
+    })
+}
+
+test "scm_more: sidebar redraw avoids per-row entries cloning across many changed files" {
+    let s = App {}
+    s.pal = aorta.themes.dark_2026()
+    let changed: Vec<aorta.git.FileItem> = []
+    for i in 0..200u64 {
+        changed.push(aorta.git.FileItem { path: "src/module_${i}.blood", code: 'M' })
+    }
+    s.git.status = .Some(aorta.git.Status {
+        head: aorta.git.Head { branch: "main" }
+        changed: move changed
+    })
+    s.git.ensure_entries()
+
+    let w = ui.Scene.open<Msg>(512u64, 320.0, 620.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, |st, mut v| {
+        st.scm_sidebar_view(mut v, 260.0, 540.0)
+    })
+    let a0 = std.perf.heap_allocs()
+    for _ in 0..10u64 {
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, |st, mut v| {
+            st.scm_sidebar_view(mut v, 260.0, 540.0)
+        })
+    }
+    let allocs = std.perf.heap_allocs() - a0
+    // Cloning 200 paths for each visible row would exceed this budget.
+    assert allocs < 15_000u64
 }

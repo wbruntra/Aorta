@@ -26,10 +26,14 @@ pub struct Preferences {
     tab_size: u64 = 4
     /// Insert spaces when Tab is pressed, from `editor.insertSpaces`.
     insert_spaces: bool = true
+    /// Enable modal editing, from `editor.vimMode`.
+    vim_mode: bool = false
     /// Soft-wrap mode, from `editor.wordWrap`.
     word_wrap: WordWrap = .Off
     /// Column to wrap at for `.WordWrapColumn` and `.Bounded`, from `editor.wordWrapColumn`.
     word_wrap_column: u64 = 80
+    /// Vertical ruler columns (sorted, deduplicated, 1..=1000, max 16), from `editor.rulers`.
+    pub rulers: Vec<u64> = []
     /// Size of code text, from `editor.fontSize`.
     font_size: f32 = 14.0
     /// Line height in pixels, from `editor.lineHeight`; 0 lets the editor choose.
@@ -77,8 +81,9 @@ pub fn Import.is_clean(i: Import) -> bool { i.problems.is_empty() && i.unknown.i
 pub fn is_known(key: str) -> bool {
     match key {
         "editor.tabSize" | "editor.insertSpaces" | "editor.wordWrap" | "editor.wordWrapColumn"
+        | "editor.rulers"
         | "editor.fontSize" | "editor.lineHeight" | "editor.fontFamily" | "editor.lineNumbers"
-        | "editor.renderWhitespace" | "editor.trimAutoWhitespace"
+        | "editor.renderWhitespace" | "editor.trimAutoWhitespace" | "editor.vimMode"
         | "files.trimTrailingWhitespace" | "files.insertFinalNewline" | "files.eol"
         | "editor.unicodeHighlight.nonBasicASCII" | "editor.unicodeHighlight.invisibleCharacters"
         | "editor.unicodeHighlight.ambiguousCharacters" | "editor.unicodeHighlight.includeComments"
@@ -92,9 +97,11 @@ pub fn is_known(key: str) -> bool {
 priv fn rule(key: str) -> str {
     let must = match key {
         "editor.tabSize" => "a whole number from 1 to 16"
-        "editor.insertSpaces" | "editor.trimAutoWhitespace" | "files.trimTrailingWhitespace" | "files.insertFinalNewline" | "terminal.integrated.mouseWheelZoom" => "true or false"
+        "editor.insertSpaces" | "editor.trimAutoWhitespace" | "editor.vimMode"
+        | "files.trimTrailingWhitespace" | "files.insertFinalNewline" | "terminal.integrated.mouseWheelZoom" => "true or false"
         "editor.wordWrap" => "\"off\", \"on\", \"wordWrapColumn\" or \"bounded\""
         "editor.wordWrapColumn" => "a whole number from 1 to 1000"
+        "editor.rulers" => "an array of column numbers from 1 to 1000, objects with a \"column\" property, or a comma-separated string"
         "editor.fontSize" => "a number from 6 to 72"
         "terminal.integrated.fontSize" => "a number from 6 to 100"
         "editor.lineHeight" => "a number from 0 to 150"
@@ -161,6 +168,180 @@ priv fn bool_of(raw: [u8]) -> Option<bool> {
     }
 }
 
+/// Keep ruler columns in `1..=1000`, sorted ascending, deduplicated, and capped at 16.
+pub fn normalize_rulers(cols: Vec<u64>) -> Vec<u64> {
+    let valid: Vec<u64> = []
+    for c in cols {
+        if c >= 1u64 && c <= 1000u64 { valid.push(c) }
+    }
+    let i: u64 = 1u64
+    while i < valid.len() {
+        let cur = valid[i]
+        let j = i
+        while j > 0u64 && valid[j - 1u64] > cur {
+            valid[j] = valid[j - 1u64]
+            j -= 1u64
+        }
+        valid[j] = cur
+        i += 1u64
+    }
+    let out: Vec<u64> = []
+    for c in valid {
+        if out.len() >= 16u64 { break }
+        if out.is_empty() || out[out.len() - 1u64] != c { out.push(c) }
+    }
+    out
+}
+
+/// Parse comma/whitespace-separated ruler column numbers (e.g. `"80, 120"`).
+/// Empty, non-integer, and out-of-range tokens are ignored; the result is sorted ascending,
+/// deduplicated, and capped at 16 columns.
+pub fn parse_rulers_text(text: str) -> Vec<u64> {
+    let raw: Vec<u64> = []
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (text.byte(i) == ',' || text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && text.byte(i) != ',' && text.byte(i) != ' ' && text.byte(i) != '\t' && text.byte(i) != '\n' && text.byte(i) != '\r' {
+            i += 1u64
+        }
+        if i > start {
+            let tok = text[start..i]
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(tok)?) } catch { _ => .None }
+            match parsed {
+                .Some(col) => raw.push(col)
+                .None => {}
+            }
+        }
+    }
+    normalize_rulers(raw)
+}
+
+/// True when every non-empty comma/whitespace-separated token in `text` is an integer in `1..=1000`.
+pub fn rulers_text_valid(text: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (text.byte(i) == ',' || text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && text.byte(i) != ',' && text.byte(i) != ' ' && text.byte(i) != '\t' && text.byte(i) != '\n' && text.byte(i) != '\r' {
+            i += 1u64
+        }
+        if i > start {
+            let tok = text[start..i]
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(tok)?) } catch { _ => .None }
+            let col = match parsed {
+                .Some(x) => x
+                .None => return false
+            }
+            if col < 1u64 || col > 1000u64 { return false }
+        }
+    }
+    true
+}
+
+/// Format ruler columns as `"80, 120"` (or `""` when empty).
+pub fn format_rulers_text(cols: Vec<u64>) -> str {
+    let norm = normalize_rulers(cols)
+    let out = ""
+    for i in 0..norm.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("${norm[i]}")
+    }
+    out
+}
+
+/// Format ruler columns as a VS Code JSON array literal: `"[80, 120]"` (or `"[]"` when empty).
+pub fn format_rulers_json(cols: Vec<u64>) -> str {
+    let norm = normalize_rulers(cols)
+    let out = "["
+    for i in 0..norm.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("${norm[i]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn ruler_object_column(plain: std.bytes.Bytes, lo: u64, hi: u64) -> Option<u64> {
+    let bytes = plain.view_of()
+    let at = std.json.skip_ws(plain, lo + 1u64)
+    let found: Option<u64> = .None
+    while at < hi && bytes[at] != '}' {
+        let key_lo = at
+        let key_hi = at
+        let ok = try { std.json.skip_value_at(plain, mut key_hi, 1)?; true } catch { std.json.Bad { .. } => false }
+        if !ok { return .None }
+        let key = try { std.json.decode_bytes<str>(bytes[key_lo..key_hi])? } catch { std.json.Bad { .. } => return .None }
+        let colon = std.json.skip_ws(plain, key_hi)
+        if colon >= hi || bytes[colon] != ':' { return .None }
+        let val_lo = std.json.skip_ws(plain, colon + 1u64)
+        let val_hi = val_lo
+        let ok2 = try { std.json.skip_value_at(plain, mut val_hi, 1)?; true } catch { std.json.Bad { .. } => false }
+        if !ok2 { return .None }
+        if key == "column" {
+            let cur = std.json.Cursor.new(bytes[val_lo..val_hi])
+            found = try { .Some(cur.as_u64()?) } catch { std.json.Bad { .. } => .None }
+        }
+        at = std.json.skip_ws(plain, val_hi)
+        if at < hi && bytes[at] == ',' { at = std.json.skip_ws(plain, at + 1u64) }
+    }
+    found
+}
+
+/// Parse an `editor.rulers` JSON value: an array of numbers `[80, 120]`, an array of ruler
+/// objects `[{"column": 80, "color": "#5a5a5a"}, 120]`, or a comma-separated string `"80, 120"`.
+/// Returns `.None` when the top-level JSON value is not an array or string (or is malformed).
+pub fn parse_rulers_json(raw: [u8]) -> Option<Vec<u64>> {
+    let plain = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() { plain.push_byte(raw[i]) }
+    let size = plain.len()
+    let bytes = plain.view_of()
+    let start = std.json.skip_ws(plain, 0)
+    if start >= size { return .None }
+    let first = bytes[start]
+    if first == '"' {
+        let cur = std.json.Cursor.new(raw)
+        let s = try { cur.as_str()? } catch { std.json.Bad { .. } => return .None }
+        return .Some(parse_rulers_text(s))
+    }
+    if first != '[' { return .None }
+    let out: Vec<u64> = []
+    let at = std.json.skip_ws(plain, start + 1u64)
+    while at < size && bytes[at] != ']' {
+        let item_lo = at
+        let item_hi = at
+        let ok = try { std.json.skip_value_at(plain, mut item_hi, 1)?; true } catch { std.json.Bad { .. } => false }
+        if !ok { return .None }
+        if item_lo < item_hi && bytes[item_lo] == '{' {
+            match ruler_object_column(plain, item_lo, item_hi) {
+                .Some(col) => out.push(col)
+                .None => {}
+            }
+        } else {
+            let cur = std.json.Cursor.new(bytes[item_lo..item_hi])
+            let parsed: Option<u64> = try { .Some(cur.as_u64()?) } catch { std.json.Bad { .. } => .None }
+            match parsed {
+                .Some(col) => out.push(col)
+                .None => {}
+            }
+        }
+        at = std.json.skip_ws(plain, item_hi)
+        if at < size && bytes[at] == ',' {
+            at = std.json.skip_ws(plain, at + 1u64)
+        } else if at < size && bytes[at] != ']' {
+            return .None
+        }
+    }
+    if at >= size || bytes[at] != ']' { return .None }
+    .Some(normalize_rulers(out))
+}
+
 /// Apply one value to `p`, or answer what was wrong with it.
 fn apply(mut p: Preferences, key: str, raw: [u8]) -> Option<str> {
     let v = std.json.Cursor.new(raw)
@@ -172,6 +353,7 @@ fn apply(mut p: Preferences, key: str, raw: [u8]) -> Option<str> {
                 p.tab_size = x
             }
             "editor.insertSpaces" => { p.insert_spaces = v.as_bool()? }
+            "editor.vimMode" => { p.vim_mode = v.as_bool()? }
             "editor.wordWrap" => {
                 let x = v.as_str()?
                 p.word_wrap = match x {
@@ -330,6 +512,14 @@ priv fn apply_field(mut out: Import, d: Doc, key: str, f: Field, source: str) {
         apply_bool_map(mut out, d, key, f, source)
         return
     }
+    if key == "editor.rulers" {
+        let raw = d.plain.view_of()[f.lo..f.hi]
+        match parse_rulers_json(raw) {
+            .Some(cols) => out.prefs.rulers = move cols
+            .None => out.problems.push(problem_at(source, f.lo, key, rule(key)))
+        }
+        return
+    }
     let raw = d.plain.view_of()[f.lo..f.hi]
     match apply(mut out.prefs, key, raw) {
         .Some(message) => out.problems.push(problem_at(source, f.lo, key, message))
@@ -391,6 +581,19 @@ pub fn import_file(path: str) -> Import needs { std.sys.Fs } {
         }
     }
     import_jsonc(text)
+}
+
+test "editor.vimMode defaults off and accepts only JSON booleans" {
+    assert is_known("editor.vimMode")
+    assert !import_jsonc("{}").prefs.vim_mode
+    let on = import_jsonc("{\"editor.vimMode\": true}")
+    assert on.is_clean() && on.prefs.vim_mode
+    let off = import_jsonc("{\"editor.vimMode\": true, \"editor.vimMode\": false}")
+    assert off.is_clean() && !off.prefs.vim_mode
+    let invalid = import_jsonc("{\"editor.vimMode\": true, \"editor.vimMode\": \"false\"}")
+    assert invalid.prefs.vim_mode && invalid.unknown.is_empty() && invalid.problems.len() == 1
+    assert invalid.problems[0].key == "editor.vimMode"
+    assert invalid.problems[0].message == "editor.vimMode must be true or false."
 }
 
 test "maps every editor.unicodeHighlight setting with upstream defaults" {
@@ -616,6 +819,47 @@ test "maps terminal font size and mouse wheel zoom with 6 to 100 bounds" {
     assert bad.problems.len() == 2
     assert !bad.prefs.terminal_mouse_wheel_zoom && bad.prefs.terminal_font_size == 14.0f32
     assert bad.problems[1].message == "terminal.integrated.fontSize must be a number from 6 to 100."
+}
+
+test "editor.rulers parses arrays, objects, strings, normalizes, and rejects bad types" {
+    assert is_known("editor.rulers")
+    assert import_jsonc("{}").prefs.rulers.is_empty()
+    assert parse_rulers_text("").is_empty()
+    assert parse_rulers_text("   ,  ").is_empty()
+    assert parse_rulers_text("120, 80, 80, 0, 1001, -5, abc, 100") == [80u64, 100u64, 120u64]
+    assert parse_rulers_text("1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18").len() == 16u64
+    assert format_rulers_text([120u64, 80u64, 80u64]) == "80, 120"
+    assert format_rulers_text([]) == ""
+    assert format_rulers_json([120u64, 80u64]) == "[80, 120]"
+    assert format_rulers_json([]) == "[]"
+    assert rulers_text_valid("") && rulers_text_valid("80, 120") && rulers_text_valid("120, 80, 80")
+    assert !rulers_text_valid("0") && !rulers_text_valid("1001") && !rulers_text_valid("80, abc")
+
+    let arr = import_jsonc("{\"editor.rulers\": [80, 120]}")
+    assert arr.is_clean() && arr.prefs.rulers == [80u64, 120u64]
+
+    let objs = import_jsonc("{\"editor.rulers\": [{\"column\": 100, \"color\": \"#5a5a5a\"}, {\"column\": 80}, 120, {\"color\": \"#fff\"}]}")
+    assert objs.is_clean() && objs.prefs.rulers == [80u64, 100u64, 120u64]
+
+    let text = import_jsonc("{\"editor.rulers\": \"120, 80\"}")
+    assert text.is_clean() && text.prefs.rulers == [80u64, 120u64]
+
+    let empty_arr = import_jsonc("{\"editor.rulers\": []}")
+    assert empty_arr.is_clean() && empty_arr.prefs.rulers.is_empty()
+
+    let empty_str = import_jsonc("{\"editor.rulers\": \"\"}")
+    assert empty_str.is_clean() && empty_str.prefs.rulers.is_empty()
+
+    let filtered = import_jsonc("{\"editor.rulers\": [0, 1001, -5, 80, 80, \"bad\", 120.5, 40]}")
+    assert filtered.is_clean() && filtered.prefs.rulers == [40u64, 80u64]
+
+    let capped = import_jsonc("{\"editor.rulers\": [20,19,18,17,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1]}")
+    assert capped.is_clean() && capped.prefs.rulers.len() == 16u64
+    assert capped.prefs.rulers[0] == 1u64 && capped.prefs.rulers[15] == 16u64
+
+    let bad = import_jsonc("{\"editor.rulers\": [80, 120], \"editor.rulers\": true}")
+    assert bad.prefs.rulers == [80u64, 120u64]
+    assert bad.problems.len() == 1 && bad.problems[0].key == "editor.rulers"
 }
 
 test "imports a settings file from a temporary directory and never writes to it" {

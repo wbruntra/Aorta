@@ -1,0 +1,388 @@
+/// Comprehensive native test suite for `aorta.colselect`.
+namespace aorta.colselect
+
+priv fn needs_storable<T: std.Storable>() {}
+
+test "all exported types satisfy std.Storable" {
+    needs_storable<Config>()
+    needs_storable<BoxDirection>()
+    needs_storable<BoxSelection>()
+    needs_storable<LineSelection>()
+    needs_storable<CursorSpan>()
+    needs_storable<AlignEdit>()
+    needs_storable<AlignResult>()
+}
+
+test "config normalisation and BoxSelection geometry" {
+    assert DEFAULT_TAB_SIZE == 4u64
+    let d = Config {}
+    assert d.tab_size == 4u64
+    assert d.virtual_space
+    assert Config.new(0u64, false).tab_size == 1u64
+    assert !Config.new(0u64, false).virtual_space
+
+    let b = BoxSelection.new(5u64, 8u64, 2u64, 3u64)
+    assert b.top() == 2u64
+    assert b.bottom() == 5u64
+    assert b.left() == 3u64
+    assert b.right() == 8u64
+    assert b.line_count() == 4u64
+    assert b.width() == 5u64
+    assert !b.is_empty()
+
+    let c = BoxSelection.collapsed(1u64, 4u64)
+    assert c.is_empty()
+    assert c.line_count() == 1u64
+    assert c.width() == 0u64
+}
+
+test "basic rectangular column selection on ASCII lines" {
+    let text = "abcdef\n012345\nABCDEF"
+    let sel = BoxSelection.new(0u64, 2u64, 2u64, 5u64)
+    let rows = compute_box_selection(text, sel, Config {})
+    assert rows.len() == 3u64
+
+    assert rows[0].line == 0u64
+    assert text[rows[0].start_byte..rows[0].end_byte] == "cde"
+    assert rows[0].pad_spaces == 0u64
+    assert !rows[0].is_virtual
+
+    assert rows[1].line == 1u64
+    assert text[rows[1].start_byte..rows[1].end_byte] == "234"
+    assert rows[1].pad_spaces == 0u64
+
+    assert rows[2].line == 2u64
+    assert text[rows[2].start_byte..rows[2].end_byte] == "CDE"
+    assert rows[2].pad_spaces == 0u64
+
+    // Convenience coords helper produces identical result.
+    let rows2 = compute_box_selection_coords(text, 2u64, 5u64, 0u64, 2u64, 4u64, true)
+    assert rows2 == rows
+    assert extract_box_text(text, rows) == "cde\n234\nCDE"
+}
+
+test "tab expansion computes accurate visual columns" {
+    // Line 0: "\txyz" -> tab spans cols [0,4), x=4, y=5, z=6 (width 7)
+    // Line 1: "a\tbc" -> a=0, tab spans cols [1,4), b=4, c=5 (width 6)
+    // Line 2: "0123456" -> 0..6 (width 7)
+    let text = "\txyz\na\tbc\n0123456"
+    assert visual_width("\txyz", 4u64) == 7u64
+    assert visual_width("\txyz", 8u64) == 11u64
+    assert visual_width("a\tbc", 4u64) == 6u64
+    assert visual_col_of_byte("\txyz", 0u64, 4u64) == 0u64
+    assert visual_col_of_byte("\txyz", 1u64, 4u64) == 4u64
+    assert visual_col_of_byte("\txyz", 2u64, 4u64) == 5u64
+    assert visual_col_of_byte("a\tbc", 2u64, 4u64) == 4u64
+    assert byte_offset_for_col("\txyz", 4u64, 4u64) == 1u64
+    assert byte_offset_for_col("a\tbc", 5u64, 4u64) == 3u64
+    // Tab interior tie-break: tab at col 0..4 with target 2 picks byte 1 (tie rounds right).
+    assert byte_offset_for_col("\txyz", 2u64, 4u64) == 1u64
+    assert byte_offset_for_col("\txyz", 1u64, 4u64) == 0u64
+
+    let sel = BoxSelection.new(0u64, 4u64, 2u64, 6u64)
+    let rows = compute_box_selection(text, sel, Config.new(4u64, true))
+    assert extract_box_text(text, rows) == "xy\nbc\n45"
+
+    // Tab size 8 shifts tab columns to 8.
+    let sel8 = BoxSelection.new(0u64, 8u64, 1u64, 10u64)
+    let rows8 = compute_box_selection(text, sel8, Config.new(8u64, true))
+    assert text[rows8[0].start_byte..rows8[0].end_byte] == "xy"
+    assert text[rows8[1].start_byte..rows8[1].end_byte] == "bc"
+    assert rows8[0].pad_spaces == 0u64
+    assert rows8[1].pad_spaces == 0u64
+}
+
+test "virtual space padding on short lines vs clamped mode" {
+    let text = "longline\nhi\n\nend"
+    let sel = BoxSelection.new(0u64, 2u64, 3u64, 6u64)
+
+    let virt = compute_box_selection(text, sel, Config.new(4u64, true))
+    assert virt[0].pad_spaces == 0u64 && !virt[0].is_virtual
+    assert text[virt[0].start_byte..virt[0].end_byte] == "ngli"
+    // "hi" has width 2; right=6 -> 4 virtual spaces.
+    assert virt[1].pad_spaces == 4u64 && virt[1].is_virtual
+    assert virt[1].start_byte == virt[1].end_byte
+    // "" has width 0; right=6 -> 6 virtual spaces.
+    assert virt[2].pad_spaces == 6u64 && virt[2].is_virtual
+    // "end" has width 3; right=6 -> 3 virtual spaces, selects "d".
+    assert virt[3].pad_spaces == 3u64 && virt[3].is_virtual
+    assert text[virt[3].start_byte..virt[3].end_byte] == "d"
+
+    let lines_out = extract_box_lines(text, virt)
+    assert lines_out[0] == "ngli"
+    assert lines_out[1] == "    "
+    assert lines_out[2] == "      "
+    assert lines_out[3] == "d   "
+
+    // With virtual_space disabled, pad_spaces is always 0.
+    let clamped = compute_box_selection(text, sel, Config.new(4u64, false))
+    assert clamped[0].pad_spaces == 0u64 && !clamped[0].is_virtual
+    assert clamped[1].pad_spaces == 0u64 && !clamped[1].is_virtual
+    assert clamped[2].pad_spaces == 0u64 && !clamped[2].is_virtual
+    assert clamped[3].pad_spaces == 0u64 && !clamped[3].is_virtual
+    assert text[clamped[3].start_byte..clamped[3].end_byte] == "d"
+}
+
+test "UTF-8 wide graphemes and combining marks never split" {
+    // Line 0: "界a界b" (界=2 cols, 3 bytes; a=1; 界=2; b=1 -> width 6)
+    // Line 1: "e\u{0301}xyz" (é=1 col, 3 bytes; x=1; y=1; z=1 -> width 4)
+    // Line 2: "\u{1F600}ab" (emoji=2 cols, 4 bytes; a=1; b=1 -> width 4)
+    let text = "界a界b\ne\u{0301}xyz\n\u{1F600}ab"
+    assert visual_width("界a界b", 4u64) == 6u64
+    assert visual_width("e\u{0301}xyz", 4u64) == 4u64
+    assert visual_width("\u{1F600}ab", 4u64) == 4u64
+
+    // Rectangle [1, 3) intersects whole wide clusters on line 0 and line 2.
+    let sel = BoxSelection.new(0u64, 1u64, 2u64, 3u64)
+    let rows = compute_box_selection(text, sel, Config.new(4u64, true))
+    assert text[rows[0].start_byte..rows[0].end_byte] == "界a"
+    assert text[rows[1].start_byte..rows[1].end_byte] == "xy"
+    assert text[rows[2].start_byte..rows[2].end_byte] == "\u{1F600}a"
+    assert text.is_char_boundary(rows[0].start_byte)
+    assert text.is_char_boundary(rows[0].end_byte)
+    assert text.is_char_boundary(rows[1].start_byte)
+    assert text.is_char_boundary(rows[1].end_byte)
+    assert text.is_char_boundary(rows[2].start_byte)
+    assert text.is_char_boundary(rows[2].end_byte)
+
+    // Zero-width column caret snaps cleanly to grapheme boundaries.
+    let caret_sel = BoxSelection.new(0u64, 0u64, 2u64, 0u64)
+    let carets = compute_box_selection(text, caret_sel, Config.new(4u64, true))
+    assert carets[0].start_byte == 0u64 && carets[0].end_byte == 0u64
+    assert text[carets[1].start_byte..carets[1].start_byte + 3u64] == "e\u{0301}"
+    assert text[carets[2].start_byte..carets[2].start_byte + 4u64] == "\u{1F600}"
+}
+
+test "CRLF and lone CR line endings are handled safely" {
+    let text = "abcde\r\n12345\rXYZ12\r\n"
+    assert line_count(text) == 4u64
+    let sel = BoxSelection.new(0u64, 1u64, 3u64, 4u64)
+    let rows = compute_box_selection(text, sel, Config.new(4u64, true))
+    assert rows.len() == 4u64
+    assert text[rows[0].start_byte..rows[0].end_byte] == "bcd"
+    assert text[rows[1].start_byte..rows[1].end_byte] == "234"
+    assert text[rows[2].start_byte..rows[2].end_byte] == "YZ1"
+    // Trailing empty line after final CRLF.
+    assert rows[3].start_byte == text.len()
+    assert rows[3].end_byte == text.len()
+    assert rows[3].pad_spaces == 4u64
+    assert rows[3].is_virtual
+}
+
+test "Shift+Alt+Arrow incremental box expansion and contraction" {
+    let text = "row0\nrow1\nrow2\nrow3"
+    let s = BoxSelection.collapsed(1u64, 2u64)
+
+    // Expand right and down.
+    s = extend_box_selection_in_text(text, s, .Right, 1u64)
+    s = extend_box_selection_in_text(text, s, .Right, 1u64)
+    s = extend_box_selection_in_text(text, s, .Down, 1u64)
+    assert s == BoxSelection.new(1u64, 2u64, 2u64, 4u64)
+
+    // Contract left back across anchor (flips direction!).
+    s = step_box_selection(s, .Left, 3u64)
+    s = step_box_selection(s, .Left, 3u64)
+    s = step_box_selection(s, .Left, 3u64)
+    assert s == BoxSelection.new(1u64, 2u64, 2u64, 1u64)
+    assert s.left() == 1u64 && s.right() == 2u64
+
+    // Clamping at boundaries.
+    s = extend_box_selection_in_text(text, s, .Left, 99u64)
+    s = extend_box_selection_in_text(text, s, .Up, 99u64)
+    assert s.active_line == 0u64 && s.active_col == 0u64
+    s = extend_box_selection_in_text(text, s, .Down, 99u64)
+    assert s.active_line == 3u64
+}
+
+test "conversion into sorted multi-cursor spans preserves direction" {
+    let text = "aa11bb\ncc22dd\nee33ff"
+    // Forward selection (anchor_col < active_col)
+    let fwd = BoxSelection.new(2u64, 2u64, 0u64, 4u64)
+    let fspans = box_to_cursor_spans(text, fwd, Config {})
+    assert fspans.len() == 3u64
+    assert fspans[0].line == 0u64 && fspans[1].line == 1u64 && fspans[2].line == 2u64
+    assert fspans[0].start_byte < fspans[1].start_byte
+    assert fspans[1].start_byte < fspans[2].start_byte
+    assert text[fspans[0].start_byte..fspans[0].end_byte] == "11"
+    assert fspans[0].anchor_byte == fspans[0].start_byte
+    assert fspans[0].active_byte == fspans[0].end_byte
+
+    // Reversed column direction (anchor_col > active_col)
+    let rev = BoxSelection.new(0u64, 4u64, 2u64, 2u64)
+    let rspans = box_to_cursor_spans(text, rev, Config {})
+    assert rspans[0].anchor_byte == rspans[0].end_byte
+    assert rspans[0].active_byte == rspans[0].start_byte
+
+    // Out-of-order input to to_cursor_spans is sorted by byte offset.
+    let raw = compute_box_selection(text, fwd, Config {})
+    let scrambled: Vec<LineSelection> = [raw[2], raw[0], raw[1]]
+    let fixed = to_cursor_spans(fwd, scrambled)
+    assert fixed[0].line == 0u64 && fixed[1].line == 1u64 && fixed[2].line == 2u64
+}
+
+test "insert_sequence handles padding, steps, zero count, and negative values" {
+    assert insert_sequence(0u64, 1i64, 1i64, 2u64).len() == 0u64
+
+    let s1 = insert_sequence(4u64, 1i64, 1i64, 2u64)
+    assert s1.len() == 4u64
+    assert s1[0] == "01" && s1[1] == "02" && s1[2] == "03" && s1[3] == "04"
+
+    let s2 = insert_sequence(3u64, 10i64, 10i64, 0u64)
+    assert s2[0] == "10" && s2[1] == "20" && s2[2] == "30"
+
+    let s3 = insert_sequence(4u64, 98i64, 1i64, 2u64)
+    assert s3[0] == "98" && s3[1] == "99" && s3[2] == "100" && s3[3] == "101"
+
+    let s4 = insert_sequence(4u64, 2i64, -1i64, 3u64)
+    assert s4[0] == "002" && s4[1] == "001" && s4[2] == "000" && s4[3] == "-01"
+
+    let s5 = insert_sequence(3u64, -10i64, 5i64, 0u64)
+    assert s5[0] == "-10" && s5[1] == "-5" && s5[2] == "0"
+}
+
+test "align_cursors computes minimal space-padding edits" {
+    let empty = align_cursors([], [])
+    assert empty.target_col == 0u64 && empty.edits.len() == 0u64
+
+    // Unsorted lines; line 1 already at max column (10) -> omitted from minimal edits.
+    let res = align_cursors([2u64, 0u64, 1u64], [3u64, 7u64, 10u64])
+    assert res.target_col == 10u64
+    assert res.edits.len() == 2u64
+    assert res.edits[0] == AlignEdit { line: 0u64, col: 7u64, target_col: 10u64, insert_spaces: 3u64 }
+    assert res.edits[1] == AlignEdit { line: 2u64, col: 3u64, target_col: 10u64, insert_spaces: 7u64 }
+    assert spaces(res.edits[0].insert_spaces) == "   "
+
+    // Multiple cursors on the same line account for cumulative inserted padding.
+    let multi = align_cursors([0u64, 0u64, 1u64], [2u64, 5u64, 8u64])
+    assert multi.target_col == 8u64
+    assert multi.edits.len() == 1u64
+    assert multi.edits[0] == AlignEdit { line: 0u64, col: 2u64, target_col: 8u64, insert_spaces: 6u64 }
+}
+
+test "sort_lines_unique preserves CRLF/LF endings and handles dedupe/case" {
+    assert sort_lines_unique("", true, false, false) == ""
+    assert sort_lines_unique("only", true, false, true) == "only"
+
+    // LF ascending with dedupe
+    let lf = "cherry\napple\nbanana\napple\n"
+    assert sort_lines_unique(lf, true, false, false) == "apple\napple\nbanana\ncherry\n"
+    assert sort_lines_unique(lf, true, false, true) == "apple\nbanana\ncherry\n"
+    assert sort_lines_unique(lf, false, false, true) == "cherry\nbanana\napple\n"
+
+    // CRLF without trailing newline preserved
+    let crlf = "delta\r\nAlpha\r\nalpha\r\ncharlie"
+    assert sort_lines_unique(crlf, true, false, false) == "Alpha\r\nalpha\r\ncharlie\r\ndelta"
+    assert sort_lines_unique(crlf, true, true, true) == "Alpha\r\ncharlie\r\ndelta"
+    assert sort_lines_unique(crlf, false, true, true) == "delta\r\ncharlie\r\nAlpha"
+
+    // CRLF with trailing newline preserved
+    let crlf_nl = "b\r\na\r\nb\r\n"
+    assert sort_lines_unique(crlf_nl, true, false, true) == "a\r\nb\r\n"
+
+    // UTF-8 lines preserved intact under case-insensitive folding
+    let utf = "Zebra\nalpha\néclair\nALPHA\n"
+    assert sort_lines_unique(utf, true, true, true) == "alpha\nZebra\néclair\n"
+}
+
+test "reverse_lines preserves CRLF/LF/CR endings and trailing newline" {
+    assert reverse_lines("") == ""
+    assert reverse_lines("solo") == "solo"
+    assert reverse_lines("a\nb\nc") == "c\nb\na"
+    assert reverse_lines("a\nb\nc\n") == "c\nb\na\n"
+    assert reverse_lines("one\r\ntwo\r\nthree\r\n") == "three\r\ntwo\r\none\r\n"
+    assert reverse_lines("one\r\ntwo\r\nthree") == "three\r\ntwo\r\none"
+    assert reverse_lines("a\rb\rc\r") == "c\rb\ra\r"
+}
+
+test "transpose_selections swaps and rotates cleanly" {
+    let empty: Vec<str> = []
+    assert transpose_selections(empty).len() == 0u64
+
+    let one: Vec<str> = ["only"]
+    let one_t = transpose_selections(one)
+    assert one_t.len() == 1u64 && one_t[0] == "only"
+
+    let two: Vec<str> = ["left", "right"]
+    let two_t = transpose_selections(two)
+    assert two_t[0] == "right" && two_t[1] == "left"
+
+    let three: Vec<str> = ["first", "second", "third"]
+    let three_r = transpose_selections(three)
+    assert three_r[0] == "third" && three_r[1] == "first" && three_r[2] == "second"
+
+    let three_l = transpose_selections_left(["first", "second", "third"])
+    assert three_l[0] == "second" && three_l[1] == "third" && three_l[2] == "first"
+}
+
+test "empty document and out-of-bounds box selection stay safe" {
+    let empty = ""
+    assert line_count(empty) == 1u64
+    let sel = BoxSelection.new(5u64, 2u64, 10u64, 5u64)
+    let rows = compute_box_selection(empty, sel, Config.new(4u64, true))
+    assert rows.len() == 1u64
+    assert rows[0].line == 0u64
+    assert rows[0].start_byte == 0u64
+    assert rows[0].end_byte == 0u64
+    assert rows[0].pad_spaces == 5u64
+    assert rows[0].is_virtual
+}
+
+test "20,000-line column-select and sort performance regression" {
+    provide { std.sys.Clock.Live } {
+        let n: u64 = 20_000
+        // Pre-sized builder: 20,000 deterministic pseudo-shuffled lines with CRLF endings.
+        let b: std.text.Builder = std.text.Builder.with_capacity(n * 20u64)
+        let i: u64 = 0
+        while i < n {
+            // Coprime multiplier mod 20_000 visits every key exactly once in scrambled order.
+            let key = (i * 7919u64) % n
+            b.push_str("line_")
+            let digits = format_padded_i64(key.to_i64(), 5u64)
+            b.push_str(digits)
+            if (i % 10u64) == 0u64 {
+                b.push_str("\tval\r\n")
+            } else {
+                b.push_str("_val\r\n")
+            }
+            i += 1
+        }
+        let doc = b.finish()
+
+        // Column selection across all 20,000 lines.
+        let t0 = std.sys.Clock.now()
+        let sel = BoxSelection.new(0u64, 5u64, n - 1u64, 10u64)
+        let rows = compute_box_selection(doc, sel, Config.new(4u64, true))
+        let spans = to_cursor_spans(sel, rows)
+        let box_ns = std.sys.Clock.now().saturating_sub(t0)
+
+        assert rows.len() == n
+        assert spans.len() == n
+        assert doc[rows[0].start_byte..rows[0].end_byte] == "00000"
+        assert doc[rows[1].start_byte..rows[1].end_byte] == "07919"
+        assert spans[0].start_byte < spans[n - 1u64].start_byte
+        // Generous wall-clock budget (2s) so test stays rock-solid on loaded CI hosts.
+        assert box_ns < 2_000_000_000u64
+
+        // Sort + dedupe all 20,000 lines (CRLF preserved).
+        let t1 = std.sys.Clock.now()
+        let sorted = sort_lines_unique(doc, true, false, true)
+        let sort_ns = std.sys.Clock.now().saturating_sub(t1)
+
+        assert sorted.len() == doc.len()
+        assert sorted[0..10] == "line_00000"
+        assert sorted[sorted.len() - 16u64..sorted.len() - 6u64] == "line_19999"
+        assert sorted[sorted.len() - 2u64..sorted.len()] == "\r\n"
+        assert sort_ns < 3_000_000_000u64
+
+        // Reverse all 20,000 sorted lines.
+        let t2 = std.sys.Clock.now()
+        let rev = reverse_lines(sorted)
+        let rev_ns = std.sys.Clock.now().saturating_sub(t2)
+
+        assert rev.len() == doc.len()
+        assert rev[0..10] == "line_19999"
+        assert rev[rev.len() - 16u64..rev.len() - 6u64] == "line_00000"
+        assert rev[rev.len() - 2u64..rev.len()] == "\r\n"
+        assert rev_ns < 1_000_000_000u64
+    }
+}

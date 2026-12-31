@@ -1292,10 +1292,6 @@ priv fn draw_quickfix_menu(s: App, mut v: ui.View<Msg>) {
     let panel = v.open_col("panel", ui.Box { style: panel_st, w: .Fixed { pt: geo.w }, h: .Fixed { pt: geo.h } })
     v.scroll("qf-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("qf-content", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-            let header_st = v.style(ui.Style {
-                color: .Some(look.header_text), font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
-                pad: ui.Insets { left: aorta.quickfix.MENU_PAD_X, top: 0.0, right: 0.0, bottom: 0.0 }
-            })
             let rule_st = v.style(ui.Style { bg: .Some(look.header_rule) })
             let cur_y: f32 = aorta.quickfix.MENU_PAD_Y
             let si: u64 = 0
@@ -1307,12 +1303,17 @@ priv fn draw_quickfix_menu(s: App, mut v: ui.View<Msg>) {
                 let hh = aorta.quickfix.MENU_HEADER_H - aorta.quickfix.MENU_HEADER_RULE_GAP - aorta.quickfix.MENU_HEADER_RULE_H
                 v.col("qf-sec${si}", ui.Box { w: .Fill, h: .Fixed { pt: aorta.quickfix.MENU_HEADER_H } }) { mut v =>
                     let hpad = ui.Insets { left: aorta.quickfix.MENU_PAD_X, top: 0.0, right: aorta.quickfix.MENU_PAD_X, bottom: 0.0 }
+                    let sec_title_st = v.style(ui.Style {
+                        color: .Some(look.header_text), font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+                        pad: ui.Insets.zero()
+                    })
                     v.row("qf-sec-title", ui.Box { w: .Fill, h: .Fixed { pt: hh }, align: .End, pad: hpad }) { mut v =>
-                        v.text_box("t", sec.title.clone(), .Fill, .Fixed { pt: 16.0 }, header_st)
+                        v.text_box("t", sec.title.clone(), .Fill, .Fixed { pt: 16.0 }, sec_title_st)
                     }
-                    v.row("qf-sec-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, pad: hpad }) { mut v =>
-                        v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                    v.row("qf-sec-rule", ui.Box { w: .Fill, h: .Fixed { pt: aorta.quickfix.MENU_HEADER_RULE_H }, pad: hpad }) { mut v =>
+                        v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: aorta.quickfix.MENU_HEADER_RULE_H }, style: rule_st })
                     }
+                    v.spacer("qf-sec-gap", .Fill, .Fixed { pt: aorta.quickfix.MENU_HEADER_RULE_GAP })
                 }
                 cur_y += aorta.quickfix.MENU_HEADER_H
                 for k in 0..sec.count {
@@ -1326,37 +1327,49 @@ priv fn draw_quickfix_menu(s: App, mut v: ui.View<Msg>) {
                     let row_st = v.style(ui.Style {
                         bg: .Some(if focused { look.focus_bg } else { ui.Color.clear() })
                         hover_bg: .Some(if a.disabled { ui.Color.clear() } else if focused { look.focus_bg } else { look.focus_bg.with_alpha(0.45) })
-                        radius: aorta.quickfix.MENU_ROW_RADIUS, clip_children: true
+                        border: if focused { .Some(look.focus_ring.with_alpha(0.8)) } else { .None }
+                        border_w: if focused { aorta.quickfix.MENU_FOCUS_RING_W } else { 0.0 }
+                        radius: aorta.quickfix.MENU_FOCUS_RADIUS, clip_children: true
                     })
                     let title_ink = if a.disabled { look.disabled_text } else if focused { look.focus_text } else { look.text }
                     let title_st = v.style(ui.Style {
                         bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear())
                         color: .Some(title_ink), hover_color: .Some(title_ink)
                         font: ui.Font.sized(12.5, ui.FACE_REGULAR), text_align: .Some(.Left)
-                        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                        pad: ui.Insets.zero()
                     })
                     let badge_st = v.style(ui.Style {
                         bg: .Some(badge_cols.fill.with_alpha(if a.disabled { 0.45 } else { 1.0 }))
                         color: .Some(badge_cols.ink), radius: aorta.quickfix.MENU_BADGE_RADIUS
                         font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), text_align: .Some(.Center)
+                        pad: ui.Insets.zero()
                     })
                     let label = if a.disabled && !a.reason.is_empty() { "${a.title} - ${a.reason}" } else { a.title.clone() }
-                    let row_pad = ui.Insets { left: aorta.quickfix.MENU_PAD_X, top: 0.0, right: aorta.quickfix.MENU_PAD_X, bottom: 0.0 }
-                    v.row("qrow${a.id}", ui.Box { w: .Fill, h: .Fixed { pt: aorta.quickfix.MENU_ROW_H }, align: .Center, pad: row_pad, style: row_st }) { mut v =>
-                        v.spacer("bi", .Fixed { pt: aorta.quickfix.MENU_BADGE_INSET }, .Fixed { pt: 1.0 })
-                        let bsz = aorta.quickfix.MENU_BADGE_SIZE
-                        v.text_box("badge", badge_glyph, .Fixed { pt: bsz }, .Fixed { pt: bsz }, badge_st)
-                        v.spacer("gap", .Fixed { pt: aorta.quickfix.MENU_TITLE_GAP }, .Fixed { pt: 1.0 })
-                        v.button_box("qrow-btn${a.id}", label, .Fill, .Fixed { pt: aorta.quickfix.MENU_ROW_H - 4.0 }, title_st, .QuickFix { m: .Pick { id: a.id } })
-                        if a.preferred && !a.disabled {
-                            v.spacer("pgap", .Fixed { pt: aorta.quickfix.MENU_TITLE_GAP }, .Fixed { pt: 1.0 })
-                            let pill_st = v.style(ui.Style {
-                                bg: .Some(pref_cols.fill), color: .Some(pref_cols.ink)
-                                radius: aorta.quickfix.MENU_PREFERRED_PILL_RADIUS
-                                font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), text_align: .Some(.Center)
-                                pad: ui.Insets.xy(aorta.quickfix.MENU_PREFERRED_PILL_PAD, 0.0)
-                            })
-                            v.text_box("pref", pref_txt, .Fixed { pt: aorta.quickfix.MENU_PREFERRED_PILL_W - 12.0 }, .Fixed { pt: aorta.quickfix.MENU_PREFERRED_PILL_H }, pill_st)
+                    let outer_pad = ui.Insets {
+                        left: aorta.quickfix.MENU_PAD_X + aorta.quickfix.MENU_FOCUS_INSET_X
+                        top: aorta.quickfix.MENU_FOCUS_INSET_Y
+                        right: aorta.quickfix.MENU_PAD_X + aorta.quickfix.MENU_FOCUS_INSET_X
+                        bottom: aorta.quickfix.MENU_FOCUS_INSET_Y
+                    }
+                    let inner_pad_x = aorta.quickfix.MENU_BADGE_INSET - aorta.quickfix.MENU_FOCUS_INSET_X
+                    let inner_pad = ui.Insets.xy(inner_pad_x, 0.0)
+                    let pill_h = aorta.quickfix.MENU_ROW_H - aorta.quickfix.MENU_FOCUS_INSET_Y * 2.0
+                    v.row("qrow${a.id}", ui.Box { w: .Fill, h: .Fixed { pt: aorta.quickfix.MENU_ROW_H }, align: .Center, pad: outer_pad }) { mut v =>
+                        v.row("qpill${a.id}", ui.Box { w: .Fill, h: .Fixed { pt: pill_h }, align: .Center, pad: inner_pad, style: row_st }) { mut v =>
+                            let bsz = aorta.quickfix.MENU_BADGE_SIZE
+                            v.text_box("badge", badge_glyph, .Fixed { pt: bsz }, .Fixed { pt: bsz }, badge_st)
+                            v.spacer("gap", .Fixed { pt: aorta.quickfix.MENU_TITLE_GAP }, .Fixed { pt: 1.0 })
+                            v.button_box("qrow-btn${a.id}", label, .Fill, .Fixed { pt: pill_h - 2.0 }, title_st, .QuickFix { m: .Pick { id: a.id } })
+                            if a.preferred && !a.disabled {
+                                v.spacer("pgap", .Fixed { pt: aorta.quickfix.MENU_TITLE_GAP }, .Fixed { pt: 1.0 })
+                                let pill_st = v.style(ui.Style {
+                                    bg: .Some(pref_cols.fill), color: .Some(pref_cols.ink)
+                                    radius: aorta.quickfix.MENU_PREFERRED_PILL_RADIUS
+                                    font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), text_align: .Some(.Center)
+                                    pad: ui.Insets.xy(aorta.quickfix.MENU_PREFERRED_PILL_PAD, 0.0)
+                                })
+                                v.text_box("pref", pref_txt, .Fixed { pt: aorta.quickfix.MENU_PREFERRED_PILL_W }, .Fixed { pt: aorta.quickfix.MENU_PREFERRED_PILL_H }, pill_st)
+                            }
                         }
                     }
                     cur_y += aorta.quickfix.MENU_ROW_H
@@ -1377,6 +1390,131 @@ priv fn draw_quickfix_menu(s: App, mut v: ui.View<Msg>) {
 }
 
 /// Draw the LSP overlays above the editor.
+priv fn map_hover_severity(sev: aorta.problems.Severity) -> aorta.hover.EH_MarkerSeverity {
+    match sev {
+        .Error => .Error
+        .Warning => .Warning
+        .Info => .Info
+        .Hint => .Hint
+    }
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") { line[0..line.len() - 1u64].clone() } else { line.clone() }
+}
+
+priv fn is_fence_open(line: str) -> Option<str> {
+    let t = line.trim_start()
+    if t.starts_with("```") { return .Some("```".clone()) }
+    if t.starts_with("~~~") { return .Some("~~~".clone()) }
+    .None
+}
+
+priv fn is_hr_line(line: str) -> bool {
+    let t = line.trim()
+    if t == "---" || t == "***" || t == "___" { return true }
+    false
+}
+
+priv fn join_trimmed_lines(lines: Vec<str>) -> str {
+    let lo: u64 = 0
+    while lo < lines.len() && lines[lo].trim().is_empty() { lo += 1u64 }
+    let hi: u64 = lines.len()
+    while hi > lo && lines[hi - 1u64].trim().is_empty() { hi -= 1u64 }
+    let out = ""
+    for i in lo..hi {
+        if i > lo { out.push("\n") }
+        out.push(lines[i])
+    }
+    out
+}
+
+/// Collect diagnostics in the active buffer overlapping the hover byte span `lo..hi`.
+pub fn hover_diagnostics_at(s: App, lo: u64, hi: u64) -> Vec<aorta.problems.Diagnostic> {
+    let out: Vec<aorta.problems.Diagnostic> = []
+    if !s.has_file() { return out }
+    let b = s.bufs[s.active]
+    let .Some(path) = b.path.clone() else { return out }
+    let n = b.len()
+    let a = if lo < n { lo } else { n }
+    let c = if hi < n { hi } else { n }
+    let r0 = b.row_of(a)
+    let r1 = b.row_of(c)
+    let row_lo = if r0 <= r1 { r0 } else { r1 }
+    let row_hi = if r0 <= r1 { r1 } else { r0 }
+    for d in s.problems.filtered(aorta.problems.Filter.all()) {
+        if !aorta.locations.same_path(d.file, path) { continue }
+        let ds = d.range.start_line
+        let de = if d.range.end_line >= ds { d.range.end_line } else { ds }
+        if ds <= row_hi && de >= row_lo {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Split hover markdown and matching diagnostics into crisp popover sections:
+/// leading fenced code block -> `.Signature`, remaining prose -> `.Docs`, diagnostics -> `.Diagnostics`.
+pub fn hover_split_sections(text: str, diags: Vec<aorta.problems.Diagnostic>) -> Vec<aorta.hover.PopoverSection> {
+    let sections: Vec<aorta.hover.PopoverSection> = []
+    let raw_lines = text.split("\n")
+    let sig_lines: Vec<str> = []
+    let doc_lines: Vec<str> = []
+    let i: u64 = 0
+    while i < raw_lines.len() && strip_cr(raw_lines[i]).trim().is_empty() {
+        i += 1u64
+    }
+    if i < raw_lines.len() {
+        let first = strip_cr(raw_lines[i])
+        if is_fence_open(first) is .Some(fence) {
+            i += 1u64
+            while i < raw_lines.len() {
+                let ln = strip_cr(raw_lines[i])
+                if ln.trim_start().starts_with(fence) {
+                    i += 1u64
+                    break
+                }
+                sig_lines.push(ln)
+                i += 1u64
+            }
+            while i < raw_lines.len() {
+                let ln = strip_cr(raw_lines[i])
+                if ln.trim().is_empty() || is_hr_line(ln) {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    while i < raw_lines.len() {
+        doc_lines.push(strip_cr(raw_lines[i]))
+        i += 1u64
+    }
+    let sig_text = join_trimmed_lines(sig_lines)
+    let doc_text = join_trimmed_lines(doc_lines)
+    if !sig_text.is_empty() {
+        let sig_title = aorta.hover.popover_section_label(.Signature)
+        sections.push(aorta.hover.PopoverSection.new(.Signature, sig_title, sig_text))
+    }
+    if !doc_text.is_empty() {
+        let doc_title = aorta.hover.popover_section_label(.Docs)
+        sections.push(aorta.hover.PopoverSection.new(.Docs, doc_title, doc_text))
+    }
+    let diag_label = aorta.hover.popover_section_label(.Diagnostics)
+    for d in diags {
+        let dr = aorta.problems.diagnostic_row(d)
+        let title = if dr.has_tag {
+            "${diag_label} \u{00B7} ${dr.severity_label} \u{00B7} ${dr.tag}"
+        } else {
+            "${diag_label} \u{00B7} ${dr.severity_label}"
+        }
+        let body = "${dr.message} ${dr.location}"
+        sections.push(aorta.hover.PopoverSection.diagnostic(title, body, map_hover_severity(d.severity)))
+    }
+    sections
+}
+
 priv fn hover_popover_look(s: App) -> aorta.hover.PopoverLook {
     aorta.hover.PopoverLook {
         bg: col(s.pal.raised)
@@ -1390,6 +1528,10 @@ priv fn hover_popover_look(s: App) -> aorta.hover.PopoverLook {
         action_fg: col(s.pal.text)
         action_hover: col(s.pal.hover)
         action_border: col(s.pal.edge)
+        error: ui.Color.from_rgb(aorta.problems.severity_rgb(.Error, s.pal.dark), 1.0)
+        warning: ui.Color.from_rgb(aorta.problems.severity_rgb(.Warning, s.pal.dark), 1.0)
+        info: ui.Color.from_rgb(aorta.problems.severity_rgb(.Info, s.pal.dark), 1.0)
+        hint: ui.Color.from_rgb(aorta.problems.severity_rgb(.Hint, s.pal.dark), 1.0)
     }
 }
 
@@ -1405,8 +1547,9 @@ priv fn draw_hover_popup(s: App, mut v: ui.View<Msg>) {
     let span_w = if col1 > col0 { (col1 - col0).to_f32() * cell } else { cell }
     let anchor = aorta.hover.PopoverRect.new(ax, ay, span_w, s.row_h())
     let viewport = ui.Rect.new(0.0, 0.0, s.w, s.h)
-    let title = aorta.hover.popover_section_label(.Docs)
-    let sections: Vec<aorta.hover.PopoverSection> = [aorta.hover.PopoverSection.new(.Docs, title, s.lsp.hover_text.clone())]
+    let diags = hover_diagnostics_at(s, s.lsp.hover_lo, s.lsp.hover_hi)
+    let sections: Vec<aorta.hover.PopoverSection> = hover_split_sections(s.lsp.hover_text, diags)
+    if sections.is_empty() { return }
     let actions: Vec<aorta.hover.PopoverAction> = [aorta.hover.PopoverAction.new("dismiss".clone(), "Dismiss".clone())]
     let content = aorta.hover.PopoverContent.new(sections, actions)
     let look = hover_popover_look(s)
@@ -1727,4 +1870,124 @@ test "LSP reconfigure flushes stop before it drops the previous client" {
         let _ = s.lsp_poll(link, 101u64)
         assert !s.lsp.started && s.lsp.client.wait_ms() == 200u64
     }
+}
+
+priv fn draw_lsp_overlay_root(s: App, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        s.draw_lsp_overlay(mut v)
+    }
+}
+
+priv fn draw_sig_popup_root(s: App, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let anchor = aorta.signature.Anchor { x: 120.0, y: 80.0, line_h: 20.0 }
+        aorta.signature.popup_view(mut v, s.sig_help, anchor, aorta.signature.Look {}, |move action| .Signature { action: move action })
+    }
+}
+
+test "hover splits signature, docs and matching diagnostics into popover sections" {
+    let s = App {}
+    s.new_file()
+    s.bufs[0].path = .Some("C:\\proj\\demo.blood".clone())
+    s.bufs[0].insert("fn draw(x: u64) {}\nlet y = draw(1)\n")
+    let _ = s.problems.replace_all([
+        aorta.problems.Diagnostic {
+            file: "C:\\proj\\demo.blood".clone()
+            severity: .Error
+            message: "expected u64, found str".clone()
+            range: aorta.problems.Range.at(1u64, 13u64)
+            code: "E0308".clone()
+            source: "bloodc".clone()
+        }
+        aorta.problems.Diagnostic {
+            file: "C:\\proj\\other.blood".clone()
+            severity: .Warning
+            message: "unrelated warning".clone()
+            range: aorta.problems.Range.at(1u64, 0u64)
+        }
+    ])
+    let md = "```blood\nfn draw(x: u64) -> bool\n```\n---\nDraws the active widget.\n"
+    let diags = hover_diagnostics_at(s, 20u64, 28u64)
+    assert diags.len() == 1u64
+    let sections: Vec<aorta.hover.PopoverSection> = hover_split_sections(md, diags)
+    assert sections.len() == 3u64
+    assert sections[0].kind is .Signature && sections[0].title == "SIGNATURE" && sections[0].body == "fn draw(x: u64) -> bool"
+    assert sections[1].kind is .Docs && sections[1].title == "DOCS" && sections[1].body == "Draws the active widget."
+    assert sections[2].kind is .Diagnostics
+    assert sections[2].severity is .Some(.Error)
+    assert sections[2].title.contains("PROBLEMS") && sections[2].title.contains("bloodc (E0308)")
+    assert sections[2].body.contains("expected u64, found str") && sections[2].body.contains("[Ln 2, Col 14]")
+    // Plain prose without code fence stays a single Docs section (no trailing divider).
+    let plain_secs: Vec<aorta.hover.PopoverSection> = hover_split_sections("Simple doc line", [])
+    assert plain_secs.len() == 1u64 && plain_secs[0].kind is .Docs
+    let no_actions: Vec<aorta.hover.PopoverAction> = []
+    assert aorta.hover.popover_divider_count(aorta.hover.PopoverContent.new(sections, no_actions)) == 2u64
+    assert aorta.hover.popover_divider_count(aorta.hover.PopoverContent.new(plain_secs, no_actions)) == 0u64
+    // Headless render places card with all 3 sections and footer action.
+    s.w = 1000.0
+    s.h = 700.0
+    s.hover_show(md, 20u64, 28u64)
+    let scene = ui.Scene.open<Msg>(256u64, 1000.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_lsp_overlay_root)
+    let card_id = ui.key("root").child("hover-overlay").child("place").child("line").child("card")
+    assert scene.rect_of(card_id).is_some()
+}
+
+test "quickfix menu renders grouped headers, kind badges, preferred star pill and inset focus pill" {
+    let s = App {}
+    s.w = 1000.0
+    s.h = 700.0
+    s.new_file()
+    s.bufs[0].path = .Some("C:\\proj\\qf.blood".clone())
+    s.bufs[0].insert("let x = 1\n")
+    let rev = s.bufs[0].rev()
+    let ticket = s.quickfix_request("C:\\proj\\qf.blood", rev, 0u64, aorta.quickfix.Filter.all())
+    let result = std.json.Value.parse("""
+        [
+          {"title":"Add import", "kind":"quickfix", "isPreferred":true,
+           "edit":{"changes":{"file:///C:/proj/qf.blood":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"// fix"}]}}},
+          {"title":"Extract helper", "kind":"refactor.extract",
+           "edit":{"changes":{"file:///C:/proj/qf.blood":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"// ref"}]}}},
+          {"title":"Old fix", "kind":"quickfix", "disabled":{"reason":"unavailable"},
+           "edit":{"changes":{"file:///C:/proj/qf.blood":[]}}}
+        ]
+    """) ?? .Null
+    assert s.quickfix_reply_json(ticket, rev, result) is .Ready
+    let scene = ui.Scene.open<Msg>(256u64, 1000.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_lsp_overlay_root)
+    let content = ui.key("root").child("quickfix").child("qf-place").child("qf-line").child("panel").child("qf-scroll").child("qf-content")
+    assert scene.rect_of(content.child("qf-sec0")).is_some()
+    assert scene.rect_of(content.child("qf-sec1")).is_some()
+    assert scene.rect_of(content.child("qf-sec2")).is_some()
+    let .Some(row_r) = scene.rect_of(content.child("qrow1")) else { assert false; return }
+    let .Some(pill_r) = scene.rect_of(content.child("qrow1").child("qpill1")) else { assert false; return }
+    let .Some(pref_r) = scene.rect_of(content.child("qrow1").child("qpill1").child("pref")) else { assert false; return }
+    let .Some(badge_r) = scene.rect_of(content.child("qrow1").child("qpill1").child("badge")) else { assert false; return }
+    assert pill_r.h == aorta.quickfix.MENU_ROW_H - aorta.quickfix.MENU_FOCUS_INSET_Y * 2.0
+    assert row_r.h == aorta.quickfix.MENU_ROW_H
+    assert badge_r.w == aorta.quickfix.MENU_BADGE_SIZE && badge_r.h == aorta.quickfix.MENU_BADGE_SIZE
+    assert pref_r.w == aorta.quickfix.MENU_PREFERRED_PILL_W
+}
+
+test "signature popup draw path exposes active parameter accent and overload pill" {
+    let sigs = aorta.signature.parse("fn paint(a: u64) {}\nfn paint(a: u64, b: str) {}\n")
+    assert sigs.len() == 2u64
+    assert aorta.signature.overload_badge(0u64, sigs.len()) == "1 / 2"
+    assert aorta.signature.overload_badge(1u64, sigs.len()) == "2 / 2"
+    let sp = aorta.signature.active_span(sigs[1], 1u64, sigs[1].label.len())
+    assert sp is .Some(r) && sigs[1].label[r.start..r.end] == "b: str"
+    assert aorta.signature.parameter_doc(sigs[1], 1u64) == "b: str"
+
+    let s = App {}
+    s.sig_help.open = true
+    s.sig_help.overloads = sigs
+    s.sig_help.active = 0u64
+    s.sig_help.active_param = 1u64
+    let scene = ui.Scene.open<Msg>(256u64, 900.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_sig_popup_root)
+    let panel = aorta.signature.panel_id(ui.key("root"))
+    assert scene.rect_of(panel).is_some()
 }

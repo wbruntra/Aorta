@@ -1,0 +1,618 @@
+namespace aorta.codeindex
+
+priv fn check_storable<T: std.Storable>() {}
+
+priv fn is_strictly_sorted(xs: Vec<u32>) -> bool {
+    let i: u64 = 1
+    while i < xs.len() {
+        if xs[i] <= xs[i - 1u64] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn contains_u32(xs: Vec<u32>, target: u32) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn ascii_lower_copy(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn has_symbol(syms: Vec<SymbolEntry>, name: str, kind: SymbolKind) -> bool {
+    for s in syms {
+        if s.name == name && s.kind == kind { return true }
+    }
+    false
+}
+
+priv fn has_symbol_name(syms: Vec<SymbolEntry>, name: str) -> bool {
+    for s in syms {
+        if s.name == name { return true }
+    }
+    false
+}
+
+test "CodeIndex and public structs are std.Storable and start empty" {
+    check_storable<CodeIndex>()
+    check_storable<IndexConfig>()
+    check_storable<FileEntry>()
+    check_storable<SymbolEntry>()
+    check_storable<SymbolHit>()
+    check_storable<IndexStats>()
+
+    let idx = CodeIndex.new()
+    let st = idx.stats()
+    assert st.active_files == 0u64
+    assert st.total_slots == 0u64
+    assert st.unique_trigrams == 0u64
+    assert st.total_postings == 0u64
+    assert st.total_symbols == 0u64
+    assert st.capped_files == 0u64
+    assert idx.query_candidates("").is_empty()
+    assert idx.query_candidates("abc").is_empty()
+    assert idx.search_symbols("foo", 10u64).is_empty()
+}
+
+test "case-folded ASCII trigram packing and deduplicated extraction" {
+    let t_upper = pack_trigram(65u8, 66u8, 67u8) // "ABC"
+    let t_lower = pack_trigram(97u8, 98u8, 99u8) // "abc"
+    assert t_upper == t_lower
+    assert t_upper == ((97u32 << 16u32) | (98u32 << 8u32) | 99u32)
+
+    assert extract_trigrams("", 0u64).0.is_empty()
+    assert extract_trigrams("a", 0u64).0.is_empty()
+    assert extract_trigrams("ab", 0u64).0.is_empty()
+
+    let res = extract_trigrams("AbCabcABC", 0u64)
+    assert !res.1
+    // Unique case-folded trigrams in "abcabcabc": "abc", "bca", "cab"
+    assert res.0.len() == 3u64
+    assert is_strictly_sorted(res.0)
+    assert contains_u32(res.0, pack_trigram(97u8, 98u8, 99u8))
+    assert contains_u32(res.0, pack_trigram(98u8, 99u8, 97u8))
+    assert contains_u32(res.0, pack_trigram(99u8, 97u8, 98u8))
+}
+
+test "posting lists stay sorted and deduplicated across files" {
+    let idx = CodeIndex.new()
+    assert idx.index_file("a.blood", "pub fn alpha_beta() {}\n") == .Indexed
+    assert idx.index_file("b.blood", "pub fn alpha_gamma() {}\n") == .Indexed
+    assert idx.index_file("c.blood", "pub fn alpha_beta_again() {}\n") == .Indexed
+    assert idx.index_file("d.blood", "pub fn omega() {}\n") == .Indexed
+
+    let tri = pack_trigram(97u8, 108u8, 112u8) // "alp"
+    let plist = idx.posting_list(tri)
+    assert plist.len() == 3u64
+    assert is_strictly_sorted(plist)
+    assert plist == [0u32, 1u32, 2u32]
+
+    // Re-indexing file "b.blood" keeps posting list sorted & deduplicated.
+    assert idx.index_file("b.blood", "pub fn alpha_delta() {}\n") == .Indexed
+    let plist2 = idx.posting_list(tri)
+    assert plist2 == [0u32, 1u32, 2u32]
+    assert is_strictly_sorted(plist2)
+}
+
+test "incremental add, update, and remove maintains exact index state" {
+    let idx = CodeIndex.new()
+    assert idx.index_file("src/parser.blood", "pub fn parseTokens() {}\n") == .Indexed
+    assert idx.index_file("src/lexer.blood", "pub fn scanTokens() {}\n") == .Indexed
+
+    assert idx.contains_path("src/parser.blood")
+    assert idx.query_paths("parseTokens") == ["src/parser.blood"]
+    assert idx.query_paths("TOKENS").len() == 2u64
+    assert idx.search_symbols("parseTokens", 5u64).len() == 1u64
+
+    // Update parser.blood to rename symbol and drop old trigrams.
+    assert idx.index_file("src/parser.blood", "pub fn buildAstTree() {}\n") == .Indexed
+    assert idx.query_paths("parseTokens").is_empty()
+    assert idx.query_paths("buildAstTree") == ["src/parser.blood"]
+    assert idx.search_symbols("parseTokens", 5u64).is_empty()
+    assert idx.search_symbols("buildAstTree", 5u64).len() == 1u64
+
+    // Remove lexer.blood.
+    assert idx.remove_file("src/lexer.blood")
+    assert !idx.remove_file("src/lexer.blood")
+    assert !idx.contains_path("src/lexer.blood")
+    assert idx.query_paths("scanTokens").is_empty()
+    assert idx.search_symbols("scanTokens", 5u64).is_empty()
+    assert idx.stats().active_files == 1u64
+}
+
+test "binary files are skipped and clear prior entries on overwrite" {
+    let idx = CodeIndex.new()
+    assert idx.index_file("asset.dat", "hello\u{0000}world") == .SkippedBinary
+    assert !idx.contains_path("asset.dat")
+    assert idx.stats().active_files == 0u64
+    assert idx.query_candidates("hello").is_empty()
+
+    // Valid file later overwritten with binary content is removed from index.
+    assert idx.index_file("data.rs", "pub fn valid_data() {}") == .Indexed
+    assert idx.query_paths("valid_data") == ["data.rs"]
+    assert idx.index_file("data.rs", "PNG\u{0000}binary_blob") == .SkippedBinary
+    assert !idx.contains_path("data.rs")
+    assert idx.query_paths("valid_data").is_empty()
+    assert idx.search_symbols("valid_data", 10u64).is_empty()
+}
+
+test "oversized files are skipped by max_file_bytes" {
+    let cfg = IndexConfig { max_file_bytes: 64u64, max_trigrams_per_file: 128u64, extract_symbols: true }
+    let idx = CodeIndex.with_config(cfg)
+
+    assert idx.index_file("small.rs", "pub fn ok_small() {}") == .Indexed
+    assert idx.stats().active_files == 1u64
+
+    let big = std.text.repeat("abcdefghij", 10u64) // 100 bytes > 64
+    assert idx.index_file("huge.rs", big) == .SkippedTooLarge
+    assert !idx.contains_path("huge.rs")
+    assert idx.stats().active_files == 1u64
+
+    // Overwriting small.rs with > max_file_bytes removes it.
+    assert idx.index_file("small.rs", big) == .SkippedTooLarge
+    assert !idx.contains_path("small.rs")
+    assert idx.stats().active_files == 0u64
+}
+
+test "minified files obey max_trigrams_per_file cap" {
+    let cfg = IndexConfig { max_file_bytes: 1_048_576u64, max_trigrams_per_file: 64u64, extract_symbols: false }
+    let idx = CodeIndex.with_config(cfg)
+
+    // Generate > 35,000 bytes with thousands of distinct trigrams to exercise the chunked cap path.
+    let minified = ""
+    let k: u64 = 0
+    while k < 4000u64 {
+        let a = (97u64 + (k % 26u64)).to_u8()
+        let b = (97u64 + ((k / 26u64) % 26u64)).to_u8()
+        let c = (97u64 + ((k / 676u64) % 26u64)).to_u8()
+        minified.push_byte(a)
+        minified.push_byte(b)
+        minified.push_byte(c)
+        minified.push_byte(44u8) // ','
+        k += 1u64
+    }
+    assert idx.index_file("bundle.min.js", minified) == .Indexed
+    let st = idx.stats()
+    assert st.active_files == 1u64
+    assert st.capped_files == 1u64
+    let fid = idx.file_id("bundle.min.js") ?? 9999u32
+    let entry = idx.file_entry(fid)
+    assert entry is .Some(e) && e.trigrams_capped && e.trigram_count == 64u64
+}
+
+test "exact trigram intersection recall has zero false negatives" {
+    let idx = CodeIndex.new()
+    let docs: Vec<(str, str)> = [
+        ("f0.blood", "namespace aorta.alpha\npub fn computeHashValue(input: str) -> u64 { 42 }\n"),
+        ("f1.rs", "pub struct RingBuffer {\n    head: usize,\n    tail: usize,\n}\npub fn ring_push() {}\n"),
+        ("f2.ts", "export interface SearchOptions {\n  caseSensitive: boolean;\n}\nexport function runSearch() {}\n"),
+        ("f3.js", "const DEFAULT_TIMEOUT_MS = 5000;\nexport function debounceQuery(fn, ms) { return fn; }\n"),
+        ("f4.py", "MAX_WORKERS = 8\nasync def fetch_workspace_symbols(root: str):\n    return []\n"),
+        ("f5.go", "package index\ntype TrigramTable struct {\n    Slots []uint32\n}\nfunc (t *TrigramTable) Lookup() {}\n"),
+        ("f6.c", "#define PAGE_SIZE 4096\nstatic inline int align_up(int n) {\n    return (n + 7) & ~7;\n}\n"),
+        ("f7.cpp", "namespace engine {\n}\nclass FastScanner {\npublic:\n    void scan();\n};\n"),
+        ("f8.txt", "MixedCaseNeedle_123 and another line\nwith special::tokens->here\n"),
+        ("f9.rs", "const MAGIC_HEADER: u32 = 0xDEADBEEF;\npub enum TokenKind { Ident, Number }\n"),
+        ("f10.blood", "pub fn QuickOpen.matchPath(path: str, query: str) -> bool { true }\n"),
+        ("f11.ts", "export const buildCandidateSet = (needle: string) => [];\n"),
+    ]
+    for d in docs {
+        assert idx.index_file(d.0.clone(), d.1.clone()) == .Indexed
+    }
+
+    let needles: Vec<str> = [
+        "computeHashValue",
+        "COMPUTEHASH",
+        "RingBuffer",
+        "caseSensitive",
+        "DEFAULT_TIMEOUT_MS",
+        "fetch_workspace_symbols",
+        "TrigramTable",
+        "PAGE_SIZE",
+        "align_up",
+        "FastScanner",
+        "special::tokens",
+        "0xdeadbeef",
+        "QuickOpen.matchPath",
+        "buildCandidateSet",
+        "pub fn ",
+        "export ",
+        "namespace",
+        "xy",
+        "z",
+        "definitely_not_present_anywhere",
+    ]
+
+    for needle in needles {
+        let cands = idx.query_candidates(needle.clone())
+        let low_needle = ascii_lower_copy(needle.clone())
+        let fi: u64 = 0
+        while fi < docs.len() {
+            let low_doc = ascii_lower_copy(docs[fi].1.clone())
+            if low_doc.contains(low_needle) {
+                assert contains_u32(cands, fi.to_u32())
+            }
+            fi += 1u64
+        }
+    }
+    assert idx.query_candidates("definitely_not_present_anywhere").is_empty()
+}
+
+test "smallest-posting-list-first intersection narrows skewed matches" {
+    let idx = CodeIndex.new()
+    let i: u64 = 0
+    while i < 400u64 {
+        let body = if i == 17u64 || i == 293u64 {
+            "pub fn common_prefix_helper() {}\npub fn rare_xylophone_kernel() {}\n"
+        } else {
+            "pub fn common_prefix_helper() {}\npub fn standard_worker_loop() {}\n"
+        }
+        assert idx.index_file("m_${i}.blood", body) == .Indexed
+        i += 1u64
+    }
+
+    // "pub fn common_prefix" matches 400 files; "rare_xylophone_kernel" matches only 2.
+    let cands = idx.query_candidates("rare_xylophone_kernel")
+    assert cands == [17u32, 293u32]
+
+    // Query starting with common prefix and ending with rare trigram still returns exact 2.
+    let cands2 = idx.query_candidates("pub fn common_prefix_helper() {}\npub fn rare_xylophone")
+    assert cands2 == [17u32, 293u32]
+}
+
+test "multi-language symbol extractor handles Blood and Rust" {
+    let blood_code = std.text.join([
+        "namespace aorta.demo",
+        "pub const MAX_ITEMS: u64 = 256",
+        "pub struct IndexConfig {",
+        "    pub limit: u64",
+        "}",
+        "@derive(Copy, Eq)",
+        "pub enum SearchMode {",
+        "    Exact",
+        "    Fuzzy",
+        "}",
+        "pub trait Scorer {",
+        "    fn score(x: str) -> i64;",
+        "}",
+        "pub type DocId = u32",
+        "pub fn CodeIndex.lookup(idx: CodeIndex) -> bool {",
+        "    let local_helper = 1",
+        "    true",
+        "}",
+        "priv fn internal_helper() {}",
+    ], "\n")
+    let bsyms = extract_symbols("code.blood", blood_code)
+    assert has_symbol(bsyms, "aorta.demo", .Module)
+    assert has_symbol(bsyms, "MAX_ITEMS", .Constant)
+    assert has_symbol(bsyms, "IndexConfig", .Struct)
+    assert has_symbol(bsyms, "SearchMode", .Enum)
+    assert has_symbol(bsyms, "Scorer", .Trait)
+    assert has_symbol(bsyms, "DocId", .Type)
+    assert has_symbol(bsyms, "CodeIndex.lookup", .Function)
+    assert has_symbol(bsyms, "internal_helper", .Function)
+    assert !has_symbol_name(bsyms, "score")
+    assert !has_symbol_name(bsyms, "local_helper")
+
+    let rust_code = std.text.join([
+        "pub mod engine;",
+        "pub const VERSION: u32 = 1;",
+        "pub static GLOBAL_COUNT: usize = 0;",
+        "pub struct Token<'a> {",
+        "    slice: &'a str,",
+        "}",
+        "pub enum Kind { Fn, Struct }",
+        "pub trait Rankable {",
+        "    fn rank(&self) -> i64;",
+        "}",
+        "pub type SymbolMap = Vec<u32>;",
+        "pub async fn process_batch<'a>(input: &'a str) -> usize {",
+        "    const INNER_TMP: usize = 3;",
+        "    input.len()",
+        "}",
+    ], "\n")
+    let rsyms = extract_symbols("lib.rs", rust_code)
+    assert has_symbol(rsyms, "engine", .Module)
+    assert has_symbol(rsyms, "VERSION", .Constant)
+    assert has_symbol(rsyms, "GLOBAL_COUNT", .Constant)
+    assert has_symbol(rsyms, "Token", .Struct)
+    assert has_symbol(rsyms, "Kind", .Enum)
+    assert has_symbol(rsyms, "Rankable", .Trait)
+    assert has_symbol(rsyms, "SymbolMap", .Type)
+    assert has_symbol(rsyms, "process_batch", .Function)
+    assert !has_symbol_name(rsyms, "INNER_TMP")
+    assert !has_symbol_name(rsyms, "rank")
+}
+
+test "multi-language symbol extractor handles TypeScript and JavaScript" {
+    let ts_code = std.text.join([
+        "export interface SymbolResult {",
+        "  name: string;",
+        "}",
+        "export class WorkspaceIndex {",
+        "  clear() {}",
+        "}",
+        "export enum MatchTier {",
+        "  Exact,",
+        "}",
+        "export type Score = number;",
+        "export async function querySymbols(q: string): Promise<void> {",
+        "  const innerConst = 42;",
+        "}",
+        "export const fastFilter = (xs: string[]) => xs;",
+        "export const MAX_RESULTS = 100;",
+    ], "\n")
+    let tsyms = extract_symbols("search.ts", ts_code)
+    assert has_symbol(tsyms, "SymbolResult", .Interface)
+    assert has_symbol(tsyms, "WorkspaceIndex", .Class)
+    assert has_symbol(tsyms, "MatchTier", .Enum)
+    assert has_symbol(tsyms, "Score", .Type)
+    assert has_symbol(tsyms, "querySymbols", .Function)
+    assert has_symbol(tsyms, "fastFilter", .Function)
+    assert has_symbol(tsyms, "MAX_RESULTS", .Constant)
+    assert !has_symbol_name(tsyms, "innerConst")
+    assert !has_symbol_name(tsyms, "clear")
+
+    let js_code = std.text.join([
+        "export class EventBus {",
+        "  emit() {}",
+        "}",
+        "function legacyInit() {",
+        "  const localFlag = true;",
+        "}",
+        "const onMatch = (x) => x;",
+        "const DEFAULT_LIMIT = 50;",
+    ], "\n")
+    let jsyms = extract_symbols("bus.js", js_code)
+    assert has_symbol(jsyms, "EventBus", .Class)
+    assert has_symbol(jsyms, "legacyInit", .Function)
+    assert has_symbol(jsyms, "onMatch", .Function)
+    assert has_symbol(jsyms, "DEFAULT_LIMIT", .Constant)
+    assert !has_symbol_name(jsyms, "localFlag")
+}
+
+test "multi-language symbol extractor handles Python, Go, C, and C++" {
+    let py_code = std.text.join([
+        "\"\"\"",
+        "def fake_in_docstring():",
+        "\"\"\"",
+        "MAX_CACHE_SIZE = 1024",
+        "class SymbolScanner:",
+        "    def inner_method(self):",
+        "        pass",
+        "async def build_index(root: str):",
+        "    def nested():",
+        "        return 1",
+        "    return nested()",
+    ], "\n")
+    let psyms = extract_symbols("scanner.py", py_code)
+    assert has_symbol(psyms, "MAX_CACHE_SIZE", .Constant)
+    assert has_symbol(psyms, "SymbolScanner", .Class)
+    assert has_symbol(psyms, "build_index", .Function)
+    assert !has_symbol_name(psyms, "fake_in_docstring")
+    assert !has_symbol_name(psyms, "inner_method")
+    assert !has_symbol_name(psyms, "nested")
+
+    let go_code = std.text.join([
+        "package search",
+        "const (",
+        "    DefaultCap = 64",
+        "    MaxWorkers = 16",
+        ")",
+        "type PostingList struct {",
+        "    Docs []uint32",
+        "}",
+        "type Matcher interface {",
+        "    Match(s string) bool",
+        "}",
+        "type FileID uint32",
+        "func NewIndex() *PostingList { return nil }",
+        "func (p *PostingList) Intersect(other *PostingList) {",
+        "    const inner = 1",
+        "}",
+    ], "\n")
+    let gsyms = extract_symbols("index.go", go_code)
+    assert has_symbol(gsyms, "DefaultCap", .Constant)
+    assert has_symbol(gsyms, "MaxWorkers", .Constant)
+    assert has_symbol(gsyms, "PostingList", .Struct)
+    assert has_symbol(gsyms, "Matcher", .Interface)
+    assert has_symbol(gsyms, "FileID", .Type)
+    assert has_symbol(gsyms, "NewIndex", .Function)
+    assert has_symbol(gsyms, "Intersect", .Function)
+    assert !has_symbol_name(gsyms, "inner")
+
+    let cpp_code = std.text.join([
+        "#define TRIGRAM_BITS 24",
+        "static const int MAX_FILES = 10000;",
+        "int forward_decl(int x);",
+        "struct Span {",
+        "    int start;",
+        "};",
+        "enum class Status {",
+        "    Ok,",
+        "};",
+        "namespace core {",
+        "}",
+        "class FastMatcher {",
+        "public:",
+        "    int run();",
+        "};",
+        "static inline int compute_score(int a, int b) {",
+        "    int temp = a + b;",
+        "    return temp;",
+        "}",
+    ], "\n")
+    let csyms = extract_symbols("matcher.cpp", cpp_code)
+    assert has_symbol(csyms, "TRIGRAM_BITS", .Constant)
+    assert has_symbol(csyms, "MAX_FILES", .Constant)
+    assert has_symbol(csyms, "Span", .Struct)
+    assert has_symbol(csyms, "Status", .Enum)
+    assert has_symbol(csyms, "core", .Module)
+    assert has_symbol(csyms, "FastMatcher", .Class)
+    assert has_symbol(csyms, "compute_score", .Function)
+    assert !has_symbol_name(csyms, "forward_decl")
+    assert !has_symbol_name(csyms, "temp")
+}
+
+test "camelCase and snake_case boundary scoring ranks intuitive winners highest" {
+    // CamelCase initials and segment prefixes
+    assert score_symbol("gba", "getBufferAt") > 6_500i64
+    assert score_symbol("getBuf", "getBufferAt") > 6_500i64
+    assert score_symbol("fbb", "foo_bar_baz") > 6_500i64
+    assert score_symbol("htp", "HTTPParser") > 6_500i64
+
+    // Strict tier ordering: exact > exact-fold > prefix > camelCase > boundary substr > interior > subseq
+    let s_exact = score_symbol("CodeIndex", "CodeIndex")
+    let s_efold = score_symbol("codeindex", "CodeIndex")
+    let s_pref = score_symbol("Code", "CodeIndex")
+    let s_camel = score_symbol("ci", "CodeIndex")
+    let s_bsub = score_symbol("index", "code_index_map")
+    let s_isub = score_symbol("ode", "CodeIndex")
+    let s_subseq = score_symbol("cdx", "CodeIndex")
+    assert s_exact > s_efold
+    assert s_efold > s_pref
+    assert s_pref > s_camel
+    assert s_camel > s_bsub
+    assert s_bsub > s_isub
+    assert s_isub > s_subseq
+    assert s_subseq >= 1_000i64
+
+    // Non-matching query returns -1
+    assert score_symbol("xyz", "CodeIndex") == -1i64
+}
+
+test "bounded top-K symbol search returns highest-ranked results within limit" {
+    let idx = CodeIndex.new()
+    let lines = ""
+    let i: u64 = 0
+    while i < 100u64 {
+        lines.push("pub fn alpha_worker_${i}() {}\n")
+        i += 1u64
+    }
+    lines.push("pub fn getBufferAt() {}\n")
+    lines.push("pub fn getBinaryAsset() {}\n")
+    lines.push("pub fn get_buffer_address() {}\n")
+    lines.push("pub fn global_big_array() {}\n")
+    lines.push("pub fn gba() {}\n")
+    assert idx.index_file("symbols.blood", lines) == .Indexed
+
+    let hits = idx.search_symbols("gba", 3u64)
+    assert hits.len() == 3u64
+    assert hits[0].name == "gba"
+    assert hits[0].score >= hits[1].score
+    assert hits[1].score >= hits[2].score
+    assert hits[1].name == "getBufferAt" || hits[1].name == "getBinaryAsset" || hits[1].name == "get_buffer_address" || hits[1].name == "global_big_array"
+    let cased_hits = idx.search_symbols("gBA", 3u64)
+    assert cased_hits.len() == 3u64
+    assert cased_hits[0].name == "gba"
+    assert cased_hits[1].name == "getBufferAt"
+    assert cased_hits[2].name == "getBinaryAsset"
+    assert idx.search_symbols("gba", 0u64).is_empty()
+}
+
+test "comments, strings, char literals, and CRLF do not confuse brace tracking" {
+    let crlf_src = std.text.join([
+        "// fn comment_fake() {}\r",
+        "/*\r",
+        "pub struct BlockCommentFake {\r",
+        "}\r",
+        "*/\r",
+        "pub const BRACE_STR: str = \"struct FakeInStr { fn x() {} }\"\r",
+        "pub const OPEN_CHAR: u8 = '{'\r",
+        "pub fn real_after_literals() {\r",
+        "    let inner = \"}\"\r",
+        "}\r",
+        "pub struct RealStructAfter {}\r",
+    ], "\n")
+
+    let syms = extract_symbols("crlf.blood", crlf_src)
+    assert has_symbol(syms, "BRACE_STR", .Constant)
+    assert has_symbol(syms, "OPEN_CHAR", .Constant)
+    assert has_symbol(syms, "real_after_literals", .Function)
+    assert has_symbol(syms, "RealStructAfter", .Struct)
+    assert !has_symbol_name(syms, "comment_fake")
+    assert !has_symbol_name(syms, "BlockCommentFake")
+    assert !has_symbol_name(syms, "FakeInStr")
+}
+
+test "2,000-file indexing and sub-millisecond query benchmark" {
+    let idx = CodeIndex.new()
+    idx.reserve(2048u64, 8192u64)
+
+    let t_idx0 = std.perf.now_ns()
+    let i: u64 = 0
+    while i < 2000u64 {
+        let mod_tag = i % 10u64
+        let body = if i == 1337u64 {
+            "namespace aorta.bench_${i}\npub struct QuantumNeedleHolder {\n    pub slot: u64\n}\npub fn findQuantumNeedleFast(x: u64) -> u64 { x }\n"
+        } else if i % 4u64 == 0u64 {
+            "namespace aorta.mod_${mod_tag}\npub struct WorkerState_${i} {\n    pub count: u64\n}\npub fn processWorkspaceBatch_${i}(n: u64) -> u64 { n + 1u64 }\n"
+        } else if i % 4u64 == 1u64 {
+            "pub struct CacheEntry_${i} { val: u32 }\npub fn lookupCacheEntry_${i}(k: u32) -> u32 { k }\n"
+        } else if i % 4u64 == 2u64 {
+            "export class ViewPanel_${i} {\n  render() {}\n}\nexport function updateViewPanel_${i}() {}\n"
+        } else {
+            "type BufferRow_${i} struct {\n    Width int\n}\nfunc ComputeRowWidth_${i}(w int) int { return w }\n"
+        }
+        let path = if i % 4u64 == 0u64 {
+            "src/mod_${mod_tag}/file_${i}.blood"
+        } else if i % 4u64 == 1u64 {
+            "src/mod_${mod_tag}/file_${i}.rs"
+        } else if i % 4u64 == 2u64 {
+            "src/mod_${mod_tag}/file_${i}.ts"
+        } else {
+            "src/mod_${mod_tag}/file_${i}.go"
+        }
+        assert idx.index_file(path, body) == .Indexed
+        i += 1u64
+    }
+    let t_idx1 = std.perf.now_ns()
+    let index_ms = (t_idx1 - t_idx0) / 1_000_000u64
+    let st = idx.stats()
+    assert st.active_files == 2000u64
+    assert st.total_symbols >= 4000u64
+    // Indexing 2,000 files should complete well within 2 seconds even on a loaded host.
+    assert index_ms < 2_000u64
+
+    // Benchmark trigram candidate intersection across 2,000 files (20 runs, check best & avg).
+    let best_tri_ns: u64 = 1_000_000_000u64
+    let sum_tri_ns: u64 = 0
+    for _r in 0..20 {
+        let q0 = std.perf.now_ns()
+        let cands = idx.query_candidates("findQuantumNeedleFast")
+        let q1 = std.perf.now_ns()
+        assert cands == [1337u32]
+        let dt = q1 - q0
+        if dt < best_tri_ns { best_tri_ns = dt }
+        sum_tri_ns += dt
+    }
+    // Sub-millisecond trigram query (< 1_000_000 ns).
+    assert best_tri_ns < 1_000_000u64
+    assert (sum_tri_ns / 20u64) < 1_000_000u64
+
+    // Benchmark workspace symbol search across 4,000+ symbols in 2,000 files.
+    let best_sym_ns: u64 = 1_000_000_000u64
+    let sum_sym_ns: u64 = 0
+    for _r in 0..10 {
+        let s0 = std.perf.now_ns()
+        let hits = idx.search_symbols("fQNF", 10u64)
+        let s1 = std.perf.now_ns()
+        assert hits.len() == 1u64
+        assert hits[0].name == "findQuantumNeedleFast"
+        assert hits[0].path == "src/mod_7/file_1337.rs"
+        let dt = s1 - s0
+        if dt < best_sym_ns { best_sym_ns = dt }
+        sum_sym_ns += dt
+    }
+    assert best_sym_ns < 2_000_000u64
+}

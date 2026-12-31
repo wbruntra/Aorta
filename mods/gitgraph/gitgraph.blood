@@ -1,0 +1,1057 @@
+/// VS Code / RSCode visual Git commit graph and branch DAG swimlane layout engine.
+///
+/// Pure Blood with zero external dependencies; every exported type satisfies `std.Storable`.
+///
+/// Capabilities:
+/// 1. Fast NUL/record-delimited `git log` parser (`parse_git_log`, `parse_git_log_checked`)
+///    supporting both RS (`\x1e`) and newline record separators, ref-badge parsing
+///    (`HEAD`, local branches, remote branches, tags), root commits, merge commits, octopus
+///    merges, empty repositories, and safe skipping of malformed records.
+/// 2. Deterministic linear-time DAG swimlane layout engine (`layout_graph`) with an 8-color
+///    accessible palette, per-row incoming/outgoing/pass-through edges, merge detection, and
+///    dense interior lane compaction so graph width stays tight across complex histories.
+/// 3. Filtering (`GraphFilter`, `filter_commits`, `filter_row_indices`, `filter_rows`),
+///    O(1) zero-copy viewport slicing (`GraphLayout.visible_rows`), relative timestamp
+///    formatting (`format_relative_time`), and UTF-8-safe short-hash helpers (`short_hash`).
+namespace aorta.gitgraph
+
+// ---------------------------------------------------------------------------------------------
+// Constants & accessible branch palette
+
+/// Number of distinct accessible branch colors cycled by the swimlane layout engine.
+pub const COLOR_COUNT: u64 = 8u64
+
+/// Eight accessible, colorblind-friendly branch colors (Okabe-Ito inspired) cycled by
+/// `color_slot % COLOR_COUNT`.
+pub const BRANCH_COLORS: [str; 8] = [
+    "#0072B2"
+    "#E69F00"
+    "#009E73"
+    "#D55E00"
+    "#CC79A7"
+    "#56B4E9"
+    "#F0E442"
+    "#8C6BB1"
+]
+
+/// Default abbreviated commit hash width used by `short_hash`.
+pub const DEFAULT_SHORT_HASH_LEN: u64 = 7u64
+
+/// Recommended `git log --format=...` argument matching `parse_git_log`.
+/// Produces NUL-separated fields (`hash`, `parents`, `refs`, `author`, `timestamp_s`, `subject`)
+/// terminated by ASCII record separator (`\x1e`).
+pub const GIT_LOG_FORMAT: str = "%H%x00%P%x00%D%x00%an%x00%ct%x00%s%x1e"
+
+priv const BYTE_NUL: u8 = 0u8
+priv const BYTE_TAB: u8 = 9u8
+priv const BYTE_LF: u8 = 10u8
+priv const BYTE_CR: u8 = 13u8
+priv const BYTE_RS: u8 = 30u8
+priv const BYTE_SPACE: u8 = 32u8
+priv const BYTE_COMMA: u8 = 44u8
+priv const BYTE_SLASH: u8 = 47u8
+
+/// Returns the accessible hex color for a swimlane `color_slot`.
+pub fn branch_color(color_slot: u64) -> str {
+    BRANCH_COLORS[color_slot % COLOR_COUNT]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public data types (all std.Storable)
+
+/// Classification of a Git decoration badge attached to a commit.
+@derive(Copy, Eq, Show)
+pub enum RefKind {
+    Head
+    LocalBranch
+    RemoteBranch
+    Tag
+}
+
+pub fn RefKind.label(kind: RefKind) -> str {
+    match kind {
+        .Head => "HEAD"
+        .LocalBranch => "branch"
+        .RemoteBranch => "remote"
+        .Tag => "tag"
+    }
+}
+
+/// One parsed ref decoration attached to a commit (e.g. `HEAD`, `main`, `origin/main`, `v0.1.7`).
+@derive(Eq, Show)
+pub struct RefBadge {
+    pub kind: RefKind
+    pub name: str
+    /// True for `HEAD` itself and for the branch targeted by `HEAD -> <branch>`.
+    pub is_head_target: bool = false
+}
+
+/// Parsed commit node produced from NUL/record-delimited `git log` output.
+@derive(Eq, Show)
+pub struct CommitNode {
+    pub hash: str
+    pub parents: Vec<str> = []
+    pub refs: Vec<RefBadge> = []
+    pub author: str = ""
+    pub timestamp_s: i64 = 0
+    pub subject: str = ""
+}
+
+pub fn CommitNode.is_root(c: CommitNode) -> bool {
+    c.parents.len() == 0u64
+}
+
+pub fn CommitNode.is_merge(c: CommitNode) -> bool {
+    c.parents.len() >= 2u64
+}
+
+pub fn CommitNode.is_octopus_merge(c: CommitNode) -> bool {
+    c.parents.len() >= 3u64
+}
+
+pub fn CommitNode.is_head(c: CommitNode) -> bool {
+    for r in c.refs {
+        if r.kind == .Head || r.is_head_target { return true }
+    }
+    false
+}
+
+pub fn CommitNode.has_ref(c: CommitNode, name: str) -> bool {
+    for r in c.refs {
+        if r.name == name { return true }
+    }
+    false
+}
+
+pub fn CommitNode.short_hash(c: CommitNode) -> str {
+    short_hash(c.hash)
+}
+
+/// Result of `parse_git_log_checked`, reporting how many malformed records were skipped.
+@derive(Eq, Show)
+pub struct ParseResult {
+    pub commits: Vec<CommitNode> = []
+    pub skipped_records: u64 = 0
+}
+
+/// Directed segment connecting a commit row to a lane above (incoming) or below (outgoing).
+@derive(Eq, Show)
+pub struct GraphEdge {
+    pub from_lane: u64
+    pub to_lane: u64
+    pub color_slot: u64
+    pub target_hash: str
+    pub is_merge_edge: bool = false
+}
+
+/// Vertical (or compacting diagonal) lane passing past a commit row without stopping at it.
+@derive(Copy, Eq, Show)
+pub struct PassThroughLane {
+    /// Lane index entering this row from the row above.
+    pub lane_index: u64
+    /// Lane index leaving this row toward the row below (differs when compacted left).
+    pub to_lane: u64
+    pub color_slot: u64
+}
+
+/// Fully laid-out commit graph row ready for virtualized rendering.
+@derive(Eq, Show)
+pub struct LayoutRow {
+    pub row_index: u64
+    pub commit: CommitNode
+    pub lane_index: u64
+    pub color_slot: u64
+    pub incoming_edges: Vec<GraphEdge> = []
+    pub outgoing_edges: Vec<GraphEdge> = []
+    pub pass_through_lanes: Vec<PassThroughLane> = []
+    pub is_merge: bool = false
+    /// Maximum active lanes spanning this specific row (entering or leaving).
+    pub row_lanes: u64 = 0
+    /// Peak lane width across the entire graph (equals `GraphLayout.max_lanes`).
+    pub max_lanes: u64 = 0
+}
+
+/// Output of `layout_graph`, holding rows in input order and the peak graph width.
+@derive(Eq, Show)
+pub struct GraphLayout {
+    pub rows: Vec<LayoutRow> = []
+    pub max_lanes: u64 = 0
+}
+
+pub fn GraphLayout.len(layout: GraphLayout) -> u64 {
+    layout.rows.len()
+}
+
+pub fn GraphLayout.is_empty(layout: GraphLayout) -> bool {
+    layout.rows.len() == 0u64
+}
+
+/// O(1) zero-copy slice projection for virtualized commit-list rendering.
+/// Safely clamps `start` and `count` without integer overflow.
+pub fn GraphLayout.visible_rows(layout: GraphLayout, start: u64, count: u64) -> [LayoutRow] from { layout } {
+    let total = layout.rows.len()
+    if start >= total || count == 0u64 {
+        return layout.rows.view_of()[0u64..0u64]
+    }
+    let remaining = total - start
+    let take = if count < remaining { count } else { remaining }
+    layout.rows.view_of()[start..start + take]
+}
+
+/// Filter criteria for searching commits by ref/branch, author, or subject/hash.
+/// Non-empty fields combine with logical AND; all matching is ASCII/Unicode case-insensitive.
+@derive(Eq, Show)
+pub struct GraphFilter {
+    pub ref_query: str = ""
+    pub author_query: str = ""
+    pub text_query: str = ""
+    /// When true, `ref_query` must equal a badge name (case-insensitive) instead of substring.
+    pub exact_ref: bool = false
+}
+
+pub fn GraphFilter.is_empty(f: GraphFilter) -> bool {
+    f.ref_query.is_empty() && f.author_query.is_empty() && f.text_query.is_empty()
+}
+
+pub fn GraphFilter.by_ref(ref_name: str, exact: bool) -> GraphFilter {
+    GraphFilter { ref_query: ref_name.clone(), exact_ref: exact }
+}
+
+pub fn GraphFilter.by_author(author: str) -> GraphFilter {
+    GraphFilter { author_query: author.clone() }
+}
+
+pub fn GraphFilter.by_text(query: str) -> GraphFilter {
+    GraphFilter { text_query: query.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Byte & string helpers
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_CR || b == BYTE_LF
+}
+
+priv fn trim_bounds(s: str, start: u64, end: u64) -> (u64, u64) {
+    let lo = start
+    let hi = end
+    while lo < hi && is_ascii_ws(s.byte(lo)) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(s.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn trim_range_str(s: str, start: u64, end: u64) -> str {
+    let bounds = trim_bounds(s, start, end)
+    if bounds.0 >= bounds.1 { return "" }
+    s[bounds.0..bounds.1].clone()
+}
+
+priv fn has_ascii_ws(s: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        if is_ascii_ws(s.byte(i)) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_byte_range(s: str, start: u64, end: u64, needle: u8) -> Option<u64> {
+    let i = start
+    while i < end {
+        if s.byte(i) == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_arrow(s: str, start: u64, end: u64) -> Option<u64> {
+    // Searches for " -> " inside s[start..end].
+    if end - start < 4u64 { return .None }
+    let limit = end - 3u64
+    let i = start
+    while i < limit {
+        if s.byte(i) == BYTE_SPACE
+            && s.byte(i + 1u64) == 45u8 // '-'
+            && s.byte(i + 2u64) == 62u8 // '>'
+            && s.byte(i + 3u64) == BYTE_SPACE {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn slice_starts_with(s: str, start: u64, end: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if end - start < plen { return false }
+    let i: u64 = 0
+    while i < plen {
+        if s.byte(start + i) != prefix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn slice_eq(s: str, start: u64, end: u64, lit: str) -> bool {
+    if end - start != lit.len() { return false }
+    slice_starts_with(s, start, end, lit)
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) >= 128u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn contains_ignore_case_ascii(haystack: str, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    let hlen = haystack.len()
+    if nlen == 0u64 { return true }
+    if nlen > hlen { return false }
+    let last = hlen - nlen
+    let first = needle_lower.byte(0u64)
+    let i: u64 = 0
+    while i <= last {
+        if ascii_lower_byte(haystack.byte(i)) == first {
+            let j: u64 = 1
+            let ok = true
+            while j < nlen {
+                if ascii_lower_byte(haystack.byte(i + j)) != needle_lower.byte(j) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn eq_ignore_case_ascii(a: str, b_lower: str) -> bool {
+    let len = b_lower.len()
+    if a.len() != len { return false }
+    let i: u64 = 0
+    while i < len {
+        if ascii_lower_byte(a.byte(i)) != b_lower.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lower_ascii_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn contains_ignore_case(haystack: str, needle_lower: str, needle_is_ascii: bool) -> bool {
+    if needle_lower.is_empty() { return true }
+    if needle_is_ascii {
+        return contains_ignore_case_ascii(haystack, needle_lower)
+    }
+    haystack.lower().contains(needle_lower)
+}
+
+priv fn eq_ignore_case(a: str, b_lower: str, b_is_ascii: bool) -> bool {
+    if b_is_ascii {
+        return eq_ignore_case_ascii(a, b_lower)
+    }
+    a.lower() == b_lower
+}
+
+// ---------------------------------------------------------------------------------------------
+// Short-hash & relative timestamp helpers
+
+/// Returns an abbreviated commit hash up to `DEFAULT_SHORT_HASH_LEN` (7) characters,
+/// clamped safely on UTF-8 character boundaries.
+pub fn short_hash(hash: str) -> str {
+    short_hash_len(hash, DEFAULT_SHORT_HASH_LEN)
+}
+
+/// Returns an abbreviated commit hash up to `width` bytes/characters, clamped safely on
+/// UTF-8 character boundaries so it never panics or traps on short/Unicode inputs.
+pub fn short_hash_len(hash: str, width: u64) -> str {
+    if width == 0u64 || hash.is_empty() { return "" }
+    if hash.len() <= width { return hash.clone() }
+    let end = hash.floor_char_boundary(width)
+    if end == 0u64 { return hash.clone() }
+    hash[0u64..end].clone()
+}
+
+/// Formats a Unix commit timestamp relative to `now_s`.
+/// Future timestamps and clock skew return `"just now"`; extreme `i64` values saturate safely.
+pub fn format_relative_time(timestamp_s: i64, now_s: i64) -> str {
+    let age = std.i64.saturating_sub(now_s, timestamp_s)
+    if age < 60 { return "just now" }
+    if age < 3600 { return "${age / 60}m ago" }
+    if age < 86400 { return "${age / 3600}h ago" }
+    if age < 604800 { return "${age / 86400}d ago" }
+    if age < 2592000 { return "${age / 604800}w ago" }
+    if age < 31536000 { return "${age / 2592000}mo ago" }
+    "${age / 31536000}y ago"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ref-badge parser
+
+priv fn has_common_local_prefix(s: str, start: u64, end: u64) -> bool {
+    slice_starts_with(s, start, end, "feature/")
+        || slice_starts_with(s, start, end, "feat/")
+        || slice_starts_with(s, start, end, "fix/")
+        || slice_starts_with(s, start, end, "bugfix/")
+        || slice_starts_with(s, start, end, "hotfix/")
+        || slice_starts_with(s, start, end, "release/")
+        || slice_starts_with(s, start, end, "chore/")
+        || slice_starts_with(s, start, end, "docs/")
+        || slice_starts_with(s, start, end, "refactor/")
+        || slice_starts_with(s, start, end, "test/")
+        || slice_starts_with(s, start, end, "tests/")
+        || slice_starts_with(s, start, end, "perf/")
+        || slice_starts_with(s, start, end, "wip/")
+        || slice_starts_with(s, start, end, "topic/")
+        || slice_starts_with(s, start, end, "ci/")
+        || slice_starts_with(s, start, end, "build/")
+        || slice_starts_with(s, start, end, "style/")
+}
+
+priv fn matches_remote_prefix(s: str, start: u64, end: u64, remotes: [str]) -> bool {
+    for remote in remotes {
+        let rlen = remote.len()
+        if rlen == 0u64 { continue }
+        if end - start > rlen && slice_starts_with(s, start, end, remote) && s.byte(start + rlen) == BYTE_SLASH {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_unique_badge(mut badges: Vec<RefBadge>, move badge: RefBadge) {
+    for existing in badges {
+        if existing.kind == badge.kind && existing.name == badge.name {
+            return
+        }
+    }
+    badges.push(move badge)
+}
+
+priv fn parse_single_ref(raw: str, start: u64, end: u64, remotes: [str], has_remotes: bool, mut badges: Vec<RefBadge>) {
+    let bounds = trim_bounds(raw, start, end)
+    let a = bounds.0
+    let b = bounds.1
+    if a >= b { return }
+
+    // Detached HEAD.
+    if slice_eq(raw, a, b, "HEAD") {
+        push_unique_badge(mut badges, move RefBadge { kind: .Head, name: "HEAD", is_head_target: true })
+        return
+    }
+
+    // "tag: v0.1.7"
+    if slice_starts_with(raw, a, b, "tag: ") {
+        let name = trim_range_str(raw, a + 5u64, b)
+        if !name.is_empty() {
+            push_unique_badge(mut badges, move RefBadge { kind: .Tag, name })
+        }
+        return
+    }
+
+    // Symbolic refs: "HEAD -> main" or "origin/HEAD -> origin/main".
+    if find_arrow(raw, a, b) is .Some(arrow) {
+        let lhs_bounds = trim_bounds(raw, a, arrow)
+        let rhs_bounds = trim_bounds(raw, arrow + 4u64, b)
+        if slice_eq(raw, lhs_bounds.0, lhs_bounds.1, "HEAD") {
+            push_unique_badge(mut badges, move RefBadge { kind: .Head, name: "HEAD", is_head_target: true })
+            let target_start = if slice_starts_with(raw, rhs_bounds.0, rhs_bounds.1, "refs/heads/") {
+                rhs_bounds.0 + 11u64
+            } else {
+                rhs_bounds.0
+            }
+            let target = trim_range_str(raw, target_start, rhs_bounds.1)
+            if !target.is_empty() {
+                push_unique_badge(mut badges, move RefBadge { kind: .LocalBranch, name: target, is_head_target: true })
+            }
+            return
+        }
+        // Remote symbolic pointer (e.g. "origin/HEAD -> origin/main"): keep only the target ref.
+        let target_start = if slice_starts_with(raw, rhs_bounds.0, rhs_bounds.1, "refs/remotes/") {
+            rhs_bounds.0 + 13u64
+        } else {
+            rhs_bounds.0
+        }
+        let target = trim_range_str(raw, target_start, rhs_bounds.1)
+        if !target.is_empty() {
+            push_unique_badge(mut badges, move RefBadge { kind: .RemoteBranch, name: target })
+        }
+        return
+    }
+
+    // Explicit fully-qualified refs.
+    if slice_starts_with(raw, a, b, "refs/tags/") {
+        let name = trim_range_str(raw, a + 10u64, b)
+        if !name.is_empty() { push_unique_badge(mut badges, move RefBadge { kind: .Tag, name }) }
+        return
+    }
+    if slice_starts_with(raw, a, b, "refs/remotes/") {
+        let name = trim_range_str(raw, a + 13u64, b)
+        if !name.is_empty() { push_unique_badge(mut badges, move RefBadge { kind: .RemoteBranch, name }) }
+        return
+    }
+    if slice_starts_with(raw, a, b, "refs/heads/") {
+        let name = trim_range_str(raw, a + 11u64, b)
+        if !name.is_empty() { push_unique_badge(mut badges, move RefBadge { kind: .LocalBranch, name }) }
+        return
+    }
+
+    // Bare short decoration: distinguish local vs remote branches.
+    let name = raw[a..b].clone()
+    if find_byte_range(raw, a, b, BYTE_SLASH) is .Some(_) {
+        let is_remote = if has_remotes {
+            matches_remote_prefix(raw, a, b, remotes)
+        } else {
+            !has_common_local_prefix(raw, a, b)
+        }
+        let kind: RefKind = if is_remote { .RemoteBranch } else { .LocalBranch }
+        push_unique_badge(mut badges, move RefBadge { kind, name })
+    } else {
+        push_unique_badge(mut badges, move RefBadge { kind: .LocalBranch, name })
+    }
+}
+
+/// Parses Git's `%D` ref decoration list using explicit remote names to classify
+/// `<remote>/<branch>` badges accurately.
+pub fn parse_refs_with_remotes(raw: str, remotes: [str]) -> Vec<RefBadge> {
+    let badges: Vec<RefBadge> = []
+    let n = raw.len()
+    if n == 0u64 { return badges }
+    let has_remotes = remotes.len() > 0u64
+    let start: u64 = 0
+    while start < n {
+        let end = match find_byte_range(raw, start, n, BYTE_COMMA) {
+            .Some(pos) => pos
+            .None => n
+        }
+        parse_single_ref(raw, start, end, remotes, has_remotes, mut badges)
+        if end == n { break }
+        start = end + 1u64
+    }
+    badges
+}
+
+/// Parses Git's `%D` ref decoration list (e.g. `"HEAD -> main, tag: v0.1.7, origin/main"`).
+pub fn parse_refs(raw: str) -> Vec<RefBadge> {
+    let empty: Vec<str> = []
+    parse_refs_with_remotes(raw, empty)
+}
+
+// ---------------------------------------------------------------------------------------------
+// NUL / record-delimited commit log parser
+
+priv fn parse_parents(raw: str, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < end {
+        while i < end && is_ascii_ws(raw.byte(i)) { i += 1u64 }
+        let tok_start = i
+        while i < end && !is_ascii_ws(raw.byte(i)) { i += 1u64 }
+        if i > tok_start {
+            out.push(raw[tok_start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_record(raw: str, start: u64, end: u64) -> Option<CommitNode> {
+    // Trim leading/trailing newlines and whitespace around the record boundary.
+    let rb = trim_bounds(raw, start, end)
+    if rb.0 >= rb.1 { return .None }
+    let r_start = rb.0
+    let r_end = rb.1
+
+    // Field 0: hash
+    let .Some(n0) = find_byte_range(raw, r_start, r_end, BYTE_NUL) else { return .None }
+    // Field 1: parents
+    let .Some(n1) = find_byte_range(raw, n0 + 1u64, r_end, BYTE_NUL) else { return .None }
+    // Field 2: refs
+    let .Some(n2) = find_byte_range(raw, n1 + 1u64, r_end, BYTE_NUL) else { return .None }
+    // Field 3: author
+    let .Some(n3) = find_byte_range(raw, n2 + 1u64, r_end, BYTE_NUL) else { return .None }
+    // Field 4: timestamp_s (Field 5: subject runs to r_end, or up to an optional trailing NUL)
+    let .Some(n4) = find_byte_range(raw, n3 + 1u64, r_end, BYTE_NUL) else { return .None }
+
+    let hb = trim_bounds(raw, r_start, n0)
+    if hb.0 >= hb.1 || has_ascii_ws(raw, hb.0, hb.1) { return .None }
+    let hash = raw[hb.0..hb.1].clone()
+
+    let ts_str = trim_range_str(raw, n3 + 1u64, n4)
+    if ts_str.is_empty() { return .None }
+    let timestamp_s: i64 = std.num.parse_i64(ts_str) catch { _ => return .None }
+
+    let parents = parse_parents(raw, n0 + 1u64, n1)
+    let refs_raw = trim_range_str(raw, n1 + 1u64, n2)
+    let refs = parse_refs(refs_raw)
+    let author = trim_range_str(raw, n2 + 1u64, n3)
+
+    // Subject runs from n4 + 1 to either the next NUL (if extra fields exist) or r_end.
+    let subj_end = match find_byte_range(raw, n4 + 1u64, r_end, BYTE_NUL) {
+        .Some(pos) => pos
+        .None => r_end
+    }
+    let subj_bounds = trim_bounds(raw, n4 + 1u64, subj_end)
+    let subject = if subj_bounds.0 >= subj_bounds.1 { "" } else { raw[subj_bounds.0..subj_bounds.1].clone() }
+
+    .Some(CommitNode {
+        hash
+        parents
+        refs
+        author
+        timestamp_s
+        subject
+    })
+}
+
+/// Parses NUL-field, RS (`\x1e`) or newline record-delimited `git log` output into `CommitNode`s
+/// and reports how many malformed non-empty records were skipped.
+pub fn parse_git_log_checked(raw: str) -> ParseResult {
+    let n = raw.len()
+    if n == 0u64 { return ParseResult {} }
+
+    let use_rs = find_byte_range(raw, 0u64, n, BYTE_RS).is_some()
+    let sep: u8 = if use_rs { BYTE_RS } else { BYTE_LF }
+
+    let commits: Vec<CommitNode> = []
+    let skipped: u64 = 0
+    let start: u64 = 0
+    while start < n {
+        let end = match find_byte_range(raw, start, n, sep) {
+            .Some(pos) => pos
+            .None => n
+        }
+        let rb = trim_bounds(raw, start, end)
+        if rb.0 < rb.1 {
+            match parse_record(raw, rb.0, rb.1) {
+                .Some(node) => commits.push(node)
+                .None => skipped += 1u64
+            }
+        }
+        if end == n { break }
+        start = end + 1u64
+    }
+    ParseResult { commits, skipped_records: skipped }
+}
+
+/// Parses NUL/record-delimited `git log` output (`hash\0parents\0refs\0author\0timestamp_s\0subject`).
+/// Records are separated by ASCII RS (`\x1e`) when present, or by `\n` / `\r\n` otherwise.
+/// Empty inputs return an empty vector; malformed records are safely skipped.
+pub fn parse_git_log(raw: str) -> Vec<CommitNode> {
+    parse_git_log_checked(raw).commits
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic linear-time DAG swimlane layout engine with lane compaction
+
+priv struct LaneSlot {
+    occupied: bool = false
+    hash: str = ""
+    color_slot: u64 = 0
+}
+
+priv fn find_first_free_lane(slots: [LaneSlot]) -> Option<u64> {
+    let i: u64 = 0
+    let n = slots.len()
+    while i < n {
+        if !slots[i].occupied { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn compact_lanes(
+    mut slots: Vec<LaneSlot>,
+    mut lane_by_hash: Map<str, u64>,
+    mut pass_through: Vec<PassThroughLane>,
+    mut outgoing: Vec<GraphEdge>,
+) {
+    let n = slots.len()
+    if n == 0u64 { return }
+
+    // Check quickly if any interior or trailing gap exists; skip work when already dense.
+    let first_gap: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if !slots[i].occupied {
+            first_gap = i
+            break
+        }
+        i += 1u64
+    }
+    if first_gap == n { return }
+
+    // Build old->new lane remap while compacting occupied lanes left into dense [0..write).
+    let remap: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let write: u64 = first_gap
+    let read: u64 = first_gap + 1u64
+    while read < n {
+        if slots[read].occupied {
+            let moved_hash = slots[read].hash.clone()
+            let moved_color = slots[read].color_slot
+            remap[read] = write
+            slots[write] = LaneSlot { occupied: true, hash: moved_hash.clone(), color_slot: moved_color }
+            slots[read] = LaneSlot {}
+            lane_by_hash.insert(moved_hash, write)
+            write += 1u64
+        }
+        read += 1u64
+    }
+    // Preserve identity mapping for untouched lanes before the first gap.
+    let k: u64 = 0
+    while k < first_gap {
+        remap[k] = k
+        k += 1u64
+    }
+
+    // Drop trailing unused slots so `slots.len()` is always the exact active lane count.
+    slots.truncate(write)
+
+    // Rewrite compacted destination lane indices on pass-through and outgoing edges.
+    let p: u64 = 0
+    while p < pass_through.len() {
+        let old_to = pass_through[p].to_lane
+        if old_to < n {
+            pass_through[p].to_lane = remap[old_to]
+        }
+        p += 1u64
+    }
+    let e: u64 = 0
+    while e < outgoing.len() {
+        let old_to = outgoing[e].to_lane
+        if old_to < n {
+            outgoing[e].to_lane = remap[old_to]
+        }
+        e += 1u64
+    }
+}
+
+/// Computes a deterministic, linear-time swimlane DAG layout for commits ordered newest-first
+/// (topological / `git log --topo-order` order).
+///
+/// Invariant: between rows, `active_lanes` is strictly dense (`0..k`) with every active commit
+/// hash mapped to at most one lane. Freed slots are reused and interior gaps are compacted left
+/// after every row so `max_lanes` stays tight even across complex branch/merge histories.
+pub fn layout_graph(commits: [CommitNode]) -> GraphLayout {
+    let total = commits.len()
+    if total == 0u64 {
+        return GraphLayout {}
+    }
+
+    let rows: Vec<LayoutRow> = Vec.with_capacity<LayoutRow>(total)
+    let slots: Vec<LaneSlot> = []
+    let lane_by_hash: Map<str, u64> = Map.new()
+    let next_color: u64 = 0
+    let max_lanes: u64 = 0
+
+    let row_index: u64 = 0
+    while row_index < total {
+        let commit = commits[row_index].clone()
+        let entering_lanes = slots.len()
+        let incoming_edges: Vec<GraphEdge> = []
+        let outgoing_edges: Vec<GraphEdge> = []
+        let pass_through: Vec<PassThroughLane> = []
+
+        // Locate this commit's lane in O(1), or open a new lane at the lowest free index.
+        let existing_lane = lane_by_hash.lookup_str(commit.hash)
+        let my_lane: u64 = 0
+        let my_color: u64 = 0
+        match existing_lane {
+            .Some(idx) => {
+                my_lane = idx
+                my_color = slots[idx].color_slot
+                incoming_edges.push(GraphEdge {
+                    from_lane: idx
+                    to_lane: idx
+                    color_slot: my_color
+                    target_hash: commit.hash.clone()
+                    is_merge_edge: false
+                })
+                let _ = lane_by_hash.remove(commit.hash)
+            }
+            .None => {
+                match find_first_free_lane(slots) {
+                    .Some(free_idx) => {
+                        my_lane = free_idx
+                    }
+                    .None => {
+                        my_lane = slots.len()
+                        slots.push(LaneSlot {})
+                    }
+                }
+                my_color = next_color % COLOR_COUNT
+                next_color = (next_color + 1u64) % COLOR_COUNT
+                slots[my_lane] = LaneSlot {
+                    occupied: true
+                    hash: commit.hash.clone()
+                    color_slot: my_color
+                }
+            }
+        }
+
+        // Every other occupied lane passes straight through this row (possibly compacted later).
+        let l: u64 = 0
+        let scan_len = slots.len()
+        while l < scan_len {
+            if l != my_lane && slots[l].occupied {
+                pass_through.push(PassThroughLane {
+                    lane_index: l
+                    to_lane: l
+                    color_slot: slots[l].color_slot
+                })
+            }
+            l += 1u64
+        }
+
+        // Release `my_lane` before placing parents so a converging first parent frees the slot
+        // for immediate reuse by a secondary parent on the same row.
+        slots[my_lane] = LaneSlot {}
+
+        // Assign outgoing edges for every valid, non-self, non-duplicate parent.
+        let seen_parents: Set<str> = Set.new()
+        let parent_count = commit.parents.len()
+        let p_idx: u64 = 0
+        while p_idx < parent_count {
+            let parent_hash = commit.parents[p_idx].clone()
+            if parent_hash.is_empty() || parent_hash == commit.hash {
+                p_idx += 1u64
+                continue
+            }
+            if !seen_parents.insert(parent_hash.clone()) {
+                p_idx += 1u64
+                continue
+            }
+
+            let is_first = p_idx == 0u64
+            match lane_by_hash.lookup_str(parent_hash) {
+                .Some(target_lane) => {
+                    // Parent already owns an active lane: connect into it without duplicating.
+                    let edge_color = if is_first { my_color } else { slots[target_lane].color_slot }
+                    outgoing_edges.push(GraphEdge {
+                        from_lane: my_lane
+                        to_lane: target_lane
+                        color_slot: edge_color
+                        target_hash: parent_hash
+                        is_merge_edge: !is_first
+                    })
+                }
+                .None => {
+                    let target_lane: u64 = 0
+                    let target_color: u64 = 0
+                    if is_first {
+                        // First parent inherits this commit's lane and color.
+                        target_lane = my_lane
+                        target_color = my_color
+                    } else {
+                        // Additional parents (merge / octopus merge) reuse the lowest free slot.
+                        match find_first_free_lane(slots) {
+                            .Some(free_idx) => target_lane = free_idx
+                            .None => {
+                                target_lane = slots.len()
+                                slots.push(LaneSlot {})
+                            }
+                        }
+                        target_color = next_color % COLOR_COUNT
+                        next_color = (next_color + 1u64) % COLOR_COUNT
+                    }
+                    slots[target_lane] = LaneSlot {
+                        occupied: true
+                        hash: parent_hash.clone()
+                        color_slot: target_color
+                    }
+                    lane_by_hash.insert(parent_hash.clone(), target_lane)
+                    outgoing_edges.push(GraphEdge {
+                        from_lane: my_lane
+                        to_lane: target_lane
+                        color_slot: target_color
+                        target_hash: parent_hash
+                        is_merge_edge: !is_first
+                    })
+                }
+            }
+            p_idx += 1u64
+        }
+
+        // Peak width observed on this row before compacting freed slots.
+        let before_compact_len = slots.len()
+        let row_lanes = if entering_lanes > before_compact_len { entering_lanes } else { before_compact_len }
+        let row_lanes_final = if my_lane + 1u64 > row_lanes { my_lane + 1u64 } else { row_lanes }
+        if row_lanes_final > max_lanes {
+            max_lanes = row_lanes_final
+        }
+
+        compact_lanes(mut slots, mut lane_by_hash, mut pass_through, mut outgoing_edges)
+
+        let is_merge = commit.is_merge()
+        rows.push(LayoutRow {
+            row_index
+            commit
+            lane_index: my_lane
+            color_slot: my_color
+            incoming_edges
+            outgoing_edges
+            pass_through_lanes: pass_through
+            is_merge
+            row_lanes: row_lanes_final
+            max_lanes: 0u64
+        })
+        row_index += 1u64
+    }
+
+    // Stamp final graph-wide `max_lanes` onto every row for convenience.
+    let i: u64 = 0
+    while i < rows.len() {
+        rows[i].max_lanes = max_lanes
+        i += 1u64
+    }
+
+    GraphLayout { rows, max_lanes }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filtering & search
+
+priv struct PreparedFilter {
+    ref_lower: str
+    ref_ascii: bool
+    exact_ref: bool
+    author_lower: str
+    author_ascii: bool
+    text_lower: str
+    text_ascii: bool
+}
+
+priv fn prepare_filter(f: GraphFilter) -> PreparedFilter {
+    let ref_ascii = is_ascii_str(f.ref_query)
+    let author_ascii = is_ascii_str(f.author_query)
+    let text_ascii = is_ascii_str(f.text_query)
+    PreparedFilter {
+        ref_lower: if ref_ascii { lower_ascii_str(f.ref_query) } else { f.ref_query.lower() }
+        ref_ascii
+        exact_ref: f.exact_ref
+        author_lower: if author_ascii { lower_ascii_str(f.author_query) } else { f.author_query.lower() }
+        author_ascii
+        text_lower: if text_ascii { lower_ascii_str(f.text_query) } else { f.text_query.lower() }
+        text_ascii
+    }
+}
+
+priv fn matches_prepared(commit: CommitNode, pf: PreparedFilter) -> bool {
+    if !pf.ref_lower.is_empty() {
+        let ref_hit = false
+        for badge in commit.refs {
+            let hit = if pf.exact_ref {
+                eq_ignore_case(badge.name, pf.ref_lower, pf.ref_ascii)
+            } else {
+                contains_ignore_case(badge.name, pf.ref_lower, pf.ref_ascii)
+            }
+            if hit {
+                ref_hit = true
+                break
+            }
+        }
+        if !ref_hit { return false }
+    }
+
+    if !pf.author_lower.is_empty() {
+        if !contains_ignore_case(commit.author, pf.author_lower, pf.author_ascii) {
+            return false
+        }
+    }
+
+    if !pf.text_lower.is_empty() {
+        let msg_hit = contains_ignore_case(commit.subject, pf.text_lower, pf.text_ascii)
+        if !msg_hit && !contains_ignore_case(commit.hash, pf.text_lower, pf.text_ascii) {
+            return false
+        }
+    }
+
+    true
+}
+
+/// Returns true if `commit` matches every active field of `filter`.
+pub fn commit_matches_filter(commit: CommitNode, filter: GraphFilter) -> bool {
+    if filter.is_empty() { return true }
+    let pf = prepare_filter(filter)
+    matches_prepared(commit, pf)
+}
+
+/// Filters a slice of `CommitNode`s by branch/ref, author, and/or case-insensitive subject/hash.
+pub fn filter_commits(commits: [CommitNode], filter: GraphFilter) -> Vec<CommitNode> {
+    let out: Vec<CommitNode> = []
+    if filter.is_empty() {
+        for c in commits { out.push(c.clone()) }
+        return out
+    }
+    let pf = prepare_filter(filter)
+    for c in commits {
+        if matches_prepared(c, pf) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Returns matching row indices within `layout` (useful for virtualized filtered lists
+/// without cloning `LayoutRow` structs).
+pub fn filter_row_indices(layout: GraphLayout, filter: GraphFilter) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let n = layout.rows.len()
+    if filter.is_empty() {
+        let i: u64 = 0
+        while i < n {
+            indices.push(i)
+            i += 1u64
+        }
+        return indices
+    }
+    let pf = prepare_filter(filter)
+    let i: u64 = 0
+    while i < n {
+        if matches_prepared(layout.rows[i].commit, pf) {
+            indices.push(i)
+        }
+        i += 1u64
+    }
+    indices
+}
+
+/// Returns clones of all `LayoutRow`s matching `filter`, preserving their original row metadata.
+pub fn filter_rows(layout: GraphLayout, filter: GraphFilter) -> Vec<LayoutRow> {
+    let out: Vec<LayoutRow> = []
+    if filter.is_empty() {
+        for row in layout.rows { out.push(row.clone()) }
+        return out
+    }
+    let pf = prepare_filter(filter)
+    for row in layout.rows {
+        if matches_prepared(row.commit, pf) {
+            out.push(row.clone())
+        }
+    }
+    out
+}

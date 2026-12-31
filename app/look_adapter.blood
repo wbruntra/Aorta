@@ -194,6 +194,9 @@ pub struct StatusBarKey {
     pub notes_unread: u64 = 0u64
     pub notes_hidden_prog: u64 = 0u64
     pub debugging: bool = false
+    pub vim_enabled: bool = false
+    pub vim_label: str = ""
+    pub remote_badge: str = ""
 }
 
 @derive(Eq)
@@ -385,6 +388,11 @@ priv fn status_bar_key_now(s: App) -> StatusBarKey {
         update_label: update_pill_label(s.updater)
         update_tooltip: update_pill_tooltip(s.updater)
         debugging: !(s.debug.state is .Idle)
+        remote_badge: s.workspace_pro.remote_badge.clone()
+    }
+    if s.vim.status_item() is .Some(item) {
+        k.vim_enabled = true
+        k.vim_label = item.label
     }
     if has_file {
         let b = s.bufs[s.active]
@@ -438,8 +446,15 @@ pub fn status_bar_cache_hit(s: App) -> bool {
         || k.notes_hidden_prog != s.look.notes.hidden_progress()
         || k.update_label != update_pill_label(s.updater)
         || k.update_tooltip != update_pill_tooltip(s.updater)
-        || k.debugging != !(s.debug.state is .Idle) {
+        || k.debugging != !(s.debug.state is .Idle)
+        || k.vim_enabled != s.vim.enabled
+        || k.remote_badge != s.workspace_pro.remote_badge {
         return false
+    }
+    if s.vim.enabled {
+        if s.vim.status_item() is .Some(item) {
+            if k.vim_label != item.label { return false }
+        }
     }
     if !has_file { return true }
     let b = s.bufs[s.active]
@@ -868,13 +883,29 @@ priv fn apply_theme_surfaces(mut c: aorta.chrome.Colors, sf: aorta.themes.ThemeS
     c.crumb_hover_bg = wash
     c.quick_hover_bg = wash
     c.welcome_row_hover = wash
-    c.command_hover_bg = wash
+    // The title-bar renderer uses these for the rounded Search pill and its hover outline.
+    c.command_bg = aorta.chrome.mix(c.command_bg, popover, 0.30)
+    c.command_hover_bg = aorta.chrome.mix(c.command_bg, wash, 0.75)
+    c.command_fg = aorta.chrome.readable_on_both(c.command_fg, c.command_bg, c.command_hover_bg, 4.5)
+    c.command_border = aorta.chrome.mix(hairline, c.command_fg, 0.16)
     c.row_selected_focus = pill
     c.quick_focus_bg = pill
     c.quick_focus_fg = aorta.chrome.readable(c.quick_focus_fg, pill, 4.5)
     c.input_border = hairline
     c.quick_border = hairline
     c
+}
+
+/// The logical-to-window zoom range accepted by the native shell.
+pub fn chrome_window_zoom(scale: aorta.scale.Scale) -> f32 {
+    let zoom = scale.level()
+    if zoom < 0.75 { 0.75 } else if zoom > 1.60 { 1.60 } else { zoom }
+}
+
+/// Paint the top edge of the code viewport where it meets the breadcrumb row.
+pub fn breadcrumb_divider(mut v: ui.View<Msg>, width: f32, pal: aorta.themes.Palette, zoom: f32) {
+    let rect = aorta.scale.snap_rect(ui.Rect.new(0.0, 0.0, width, aorta.scale.hairline_px(zoom)), zoom)
+    let _ = v.paint_rect(ui.PaintRect { at: rect, fill: surface_color(surfaces_for_palette(pal).hairline) })
 }
 
 priv fn side_view_id(view: SideView) -> str {
@@ -1262,12 +1293,25 @@ pub fn status_bar(s: App) -> aorta.chrome.StatusBar {
     let counts = s.problems.counts(aorta.problems.Filter.all())
     bar.left.push(aorta.chrome.StatusItem { id: "errors", label: "${counts.errors}", name: "Errors", tooltip: "Errors", icon: .Error })
     bar.left.push(aorta.chrome.StatusItem { id: "warnings", label: "${counts.warnings}", name: "Warnings", tooltip: "Warnings", icon: .Warning })
+    if !s.workspace_pro.remote_badge.is_empty() {
+        bar.left.push(aorta.chrome.StatusItem {
+            id: "remoteAuthority"
+            label: s.workspace_pro.remote_badge.clone()
+            name: "Remote Authority"
+            tooltip: s.workspace_pro.remote_uri.clone()
+            icon: .Remote
+            tone: .Prominent
+        })
+    }
     let note = if !s.keymap.pending.is_empty() {
         keymap_waiting_text(s)
     } else if s.sig_help.open && !s.bad {
         "${s.sig_help.callee} \u{B7} argument ${s.sig_help.active_param + 1}"
     } else { "" }
     if !note.is_empty() { bar.left.push(aorta.chrome.StatusItem { id: "notice", label: note, tone: if s.bad { .Error } else { .Normal } }) }
+    if s.vim.status_item() is .Some(item) {
+        bar.left.push(move item)
+    }
     if s.has_file() && s.bufs[s.active].media.preview { media_status(s.bufs[s.active].media, mut bar) }
     else if s.has_file() && !s.is_welcome_active() && !s.is_trust_active() {
         bar.right.reserve(6u64)
@@ -2567,6 +2611,28 @@ test "chrome colors wire ThemeSurfaces into dark and light chrome tables" {
         assert aorta.chrome.contrast(c.focus, c.tooltip_bg) >= 3.0
         // Tooltip ink remains readable on the elevated popover.
         assert aorta.chrome.contrast(c.tooltip_fg, c.tooltip_bg) >= 4.5
+    }
+}
+
+test "tab chrome uses a readable command pill and a crisp breadcrumb divider" {
+    for pal in [aorta.themes.dark_2026(), aorta.themes.light_2026(), aorta.themes.dark_modern(), aorta.themes.light_modern()] {
+        let c = chrome_colors(pal)
+        assert c.command_bg != c.command_hover_bg
+        assert aorta.chrome.contrast(c.command_fg, c.command_bg) >= 4.5
+        assert aorta.chrome.contrast(c.command_fg, c.command_hover_bg) >= 4.5
+        assert aorta.chrome.command_border_color(c, false) == c.command_border
+        assert aorta.chrome.command_border_color(c, true) != c.command_border
+
+        let test_view = ui.View.new<Msg>(32, 201.3, 44.0)
+        let zoom = chrome_window_zoom(aorta.scale.Scale { percent: 125u64 })
+        test_view.col("code", ui.Box { h: .Fill }) { mut v =>
+            breadcrumb_divider(mut v, 201.3, pal, zoom)
+        }
+        assert test_view.decl.paints.len() == 1u64
+        let mark = test_view.decl.paints[0].mark
+        assert (mark.at.h * zoom - 1.0).abs() < 0.001
+        assert (mark.at.right() * zoom - 252.0).abs() < 0.001
+        assert mark.fill == surface_color(surfaces_for_palette(pal).hairline)
     }
 }
 

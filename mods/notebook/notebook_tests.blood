@@ -1,0 +1,315 @@
+namespace aorta.notebook
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn at(n: Notebook, index: u64) -> Cell {
+    let .Some(cell) = n.cell_at(index) else { assert false }
+    cell
+}
+
+priv fn two_cells() -> Notebook {
+    let n = Notebook.new()
+    assert n.insert_cell(0u64, Cell.new(.Code, "first"))
+    assert n.insert_cell(1u64, Cell.new(.Markdown, "second"))
+    n.mark_saved()
+    n
+}
+
+test "notebook and model types are storable" {
+    needs_storable<Notebook>()
+    needs_storable<Cell>()
+    needs_storable<Output>()
+    needs_storable<MultilineText>()
+}
+
+test "v4 round trip retains extension fields, attachments and exact numbers" {
+    let text = "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{\"nested\":{\"n\":1e400,\"ok\":false}},\"cells\":[{\"cell_type\":\"markdown\",\"id\":\"intro\",\"source\":[\"# Welcome\\r\\n\",\"![x](attachment:figure.png)\"],\"metadata\":{\"tags\":[\"intro\"]},\"attachments\":{\"figure.png\":{\"image/png\":\"AA==\"}}},{\"cell_type\":\"code\",\"id\":\"execute\",\"source\":\"print(1)\",\"metadata\":{},\"execution_count\":123456789012345678901234567890,\"outputs\":[{\"output_type\":\"display_data\",\"data\":{\"application/json\":{\"n\":1.100}},\"metadata\":{\"x\":null},\"extension\":[0,false,null]}]}],\"root_extension\":{\"x\":[]}}"
+    let n = Notebook.parse(text)?
+    assert n.nbformat() == 4u64 && n.nbformat_minor() == 5u64
+    assert !n.dirty()
+    assert at(n, 0u64).id == .Some("intro")
+    let original = std.json.Value.parse(text)?
+    let saved = std.json.Value.parse(n.serialize())?
+    assert saved == original
+}
+
+test "sources keep both nbformat encodings and exact line boundaries" {
+    let n = Notebook.parse("{\"cells\":[{\"cell_type\":\"raw\",\"source\":\"a\\r\\nb\"},{\"cell_type\":\"markdown\",\"source\":[\"a\\r\\n\",\"\",\"b\"]},{\"source\":[]}]}")?
+    let s = at(n, 0u64).source
+    assert s == .String("a\r\nb")
+    let lines = at(n, 1u64).source
+    assert lines == .Lines(["a\r\n", "", "b"])
+    assert lines.text() == s.text()
+    let parsed = Notebook.parse(n.serialize())?
+    assert at(parsed, 0u64).source == s
+    assert at(parsed, 1u64).source == lines
+    assert at(parsed, 2u64).source == .Lines([])
+}
+
+test "code cells expose all four output types and raw payloads" {
+    let n = Notebook.parse("{\"cells\":[{\"cell_type\":\"code\",\"execution_count\":null,\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stderr\",\"text\":[\"one\\n\",\"two\"]},{\"output_type\":\"display_data\",\"data\":{\"text/html\":\"<b>x</b>\"},\"metadata\":{}},{\"output_type\":\"execute_result\",\"execution_count\":7,\"data\":{\"text/plain\":\"42\"},\"metadata\":{}},{\"output_type\":\"error\",\"ename\":\"KeyError\",\"evalue\":\"x\",\"traceback\":[\"line 1\",\"line 2\"]}]}]}")?
+    let c = at(n, 0u64)
+    assert c.execution_count is .None
+    assert c.outputs.len() == 4u64
+    assert c.outputs[0u64] is .Stream
+    assert c.outputs[0u64].stream_name() == .Some("stderr")
+    assert c.outputs[0u64].stream_text() == .Some(.Lines(["one\n", "two"]))
+    assert c.outputs[1u64] is .DisplayData
+    assert c.outputs[2u64] is .ExecuteResult
+    assert c.outputs[2u64].execution_count() is .Some(count) && count.text == "7"
+    assert c.outputs[3u64] is .Error
+    assert c.outputs[3u64].ename() == .Some("KeyError")
+    assert c.outputs[3u64].evalue() == .Some("x")
+    assert c.outputs[3u64].traceback() == .Some(["line 1", "line 2"])
+    assert at(Notebook.parse(n.serialize())?, 0u64).outputs == c.outputs
+}
+
+test "unknown cell and output types survive a round trip" {
+    let n = Notebook.parse("{\"nbformat\":4,\"nbformat_minor\":8,\"cells\":[{\"cell_type\":\"future\",\"source\":\"value\",\"outputs\":{\"custom\":true},\"metadata\":{}},{\"cell_type\":\"code\",\"outputs\":[{\"output_type\":\"future\",\"custom\":[1,2,3]}]}]}")?
+    let reopened = Notebook.parse(n.serialize())?
+    assert reopened.nbformat_minor() == 8u64
+    assert at(reopened, 0u64) == at(n, 0u64)
+    assert at(reopened, 0u64).cell_type == .Unknown("future")
+    assert at(reopened, 1u64).outputs == at(n, 1u64).outputs
+    assert at(reopened, 1u64).outputs[0u64] is .Unknown
+}
+
+test "insert and delete index checks preserve history and generate unique cell IDs" {
+    let n = Notebook.new()
+    assert !n.insert_cell(1u64, Cell.new(.Raw, "invalid"))
+    assert !n.delete_cell(0u64)
+    assert !n.dirty()
+    let a = Cell { id: .Some("aorta-2"), cell_type: .Raw }
+    assert n.insert_cell(0u64, a)
+    assert n.insert_cell(0u64, a)
+    let generated = at(n, 0u64).id
+    assert generated is .Some && generated != a.id
+    assert at(n, 1u64).id == a.id
+    assert n.delete_cell(0u64)
+    assert n.cell_count() == 1u64
+    assert n.undo()
+    assert at(n, 0u64).id == generated
+    assert n.redo()
+    assert n.cell_count() == 1u64
+}
+
+test "pre-4.5 notebooks can be edited without creating IDs" {
+    let n = Notebook.parse("{\"nbformat\":4,\"nbformat_minor\":4,\"cells\":[]}")?
+    assert n.insert_cell(0u64, Cell.new(.Code, "ab"))
+    assert n.split_cell_at(0u64, 1u64)
+    let reopened = Notebook.parse(n.serialize())?
+    assert at(reopened, 0u64).id is .None
+    assert at(reopened, 1u64).id is .None
+}
+
+test "move up and down preserve cell identity and undo in order" {
+    let n = two_cells()
+    let a = at(n, 0u64)
+    let b = at(n, 1u64)
+    assert !n.move_cell_up(0u64)
+    assert !n.move_cell_down(1u64)
+    assert !n.move_cell_down(18446744073709551615u64)
+    assert n.move_cell_up(1u64)
+    assert at(n, 0u64) == b
+    assert n.move_cell_down(0u64)
+    assert at(n, 0u64) == a
+    assert n.undo()
+    assert at(n, 0u64) == b
+    assert n.undo()
+    assert at(n, 0u64) == a
+    assert !n.dirty()
+    assert n.redo()
+    assert at(n, 0u64) == b
+}
+
+test "changing type drops code-only state until undo restores it" {
+    let n = Notebook.parse("{\"cells\":[{\"cell_type\":\"code\",\"id\":\"code-1\",\"source\":\"x\",\"metadata\":{\"keep\":true},\"execution_count\":9,\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"ok\"}]}]}")?
+    let original = at(n, 0u64)
+    assert !n.change_cell_type(0u64, .Code)
+    assert n.change_cell_type(0u64, .Markdown)
+    let markdown = at(n, 0u64)
+    assert markdown.cell_type == .Markdown
+    assert markdown.source == original.source && markdown.id == original.id
+    assert markdown.metadata == original.metadata
+    assert markdown.execution_count is .None && markdown.outputs.is_empty()
+    let cell_json_value = std.json.Value.parse(n.serialize())?.get("cells")?.at(0u64)?
+    assert (try cell_json_value.get("outputs")) is .Err
+    assert (try cell_json_value.get("execution_count")) is .Err
+    assert n.undo()
+    assert at(n, 0u64) == original
+    assert n.redo()
+    assert n.change_cell_type(0u64, .Code)
+    assert at(n, 0u64).outputs.is_empty()
+}
+
+test "split rejects UTF-8 continuation offsets and allocates a second ID" {
+    let n = Notebook.new()
+    assert n.insert_cell(0u64, Cell.new(.Code, "a🙂éz"))
+    n.mark_saved()
+    assert !n.split_cell_at(0u64, 2u64)
+    assert !n.split_cell_at(0u64, 6u64)
+    assert !n.split_cell_at(0u64, 9u64)
+    assert !n.split_cell_at(2u64, 0u64)
+    assert !n.dirty()
+    let original = at(n, 0u64)
+    assert n.split_cell_at(0u64, 5u64)
+    let left = at(n, 0u64)
+    let right = at(n, 1u64)
+    assert left.source.text() == "a🙂"
+    assert right.source.text() == "éz"
+    assert left.id == original.id && right.id is .Some && right.id != left.id
+    assert n.undo() && n.cell_count() == 1u64
+    assert at(n, 0u64) == original
+    assert n.redo() && at(n, 1u64) == right
+}
+
+test "split at start or end accepts empty halves" {
+    let n = two_cells()
+    assert n.split_cell_at(0u64, 0u64)
+    assert at(n, 0u64).source.text() == ""
+    assert at(n, 1u64).source.text() == "first"
+    assert n.split_cell_at(1u64, 5u64)
+    assert at(n, 1u64).source.text() == "first"
+    assert at(n, 2u64).source.text() == ""
+}
+
+test "join concatenates source and undo restores both cells" {
+    let n = two_cells()
+    let a = at(n, 0u64)
+    let b = at(n, 1u64)
+    assert !n.join_with_next(1u64)
+    assert n.join_with_next(0u64)
+    assert n.cell_count() == 1u64
+    let joined = at(n, 0u64)
+    assert joined.source.text() == "firstsecond"
+    assert joined.cell_type == a.cell_type && joined.id == a.id
+    assert n.undo() && n.cell_count() == 2u64
+    assert at(n, 0u64) == a && at(n, 1u64) == b
+    assert n.redo() && at(n, 0u64) == joined
+}
+
+test "source edits retain line-array form and undo restores original segmentation" {
+    let n = Notebook.parse("{\"cells\":[{\"source\":[\"a\",\"b\"]}]}")?
+    assert !n.set_source(0u64, "ab")
+    assert !n.set_source(9u64, "skip")
+    assert n.undo_len() == 0u64
+    assert n.set_source(0u64, "new\r\ntext\n")
+    assert at(n, 0u64).source == .Lines(["new\r\n", "text\n"])
+    assert n.undo()
+    assert at(n, 0u64).source == .Lines(["a", "b"])
+    assert !n.dirty()
+}
+
+test "dirty tracks the saved revision through history and branching" {
+    let n = two_cells()
+    assert n.set_source(0u64, "save me")
+    assert n.dirty()
+    n.mark_saved()
+    assert !n.dirty()
+    assert n.undo()
+    assert n.dirty() && n.redo_len() == 1u64
+    assert !n.set_source(0u64, "first")
+    assert n.redo()
+    assert !n.dirty()
+    assert n.undo()
+    assert n.set_source(0u64, "new branch")
+    assert n.dirty()
+    assert !n.redo()
+}
+
+test "undo and redo are bounded to 128 edits" {
+    let n = two_cells()
+    for i in 0u64..(MAX_UNDO + 2u64) { assert n.set_source(0u64, "line ${i}") }
+    assert n.undo_len() == 128u64
+    for _ in 0u64..MAX_UNDO { assert n.undo() }
+    assert at(n, 0u64).source.text() == "line 1"
+    assert !n.undo() && n.redo_len() == 128u64
+    for _ in 0u64..MAX_UNDO { assert n.redo() }
+    assert at(n, 0u64).source.text() == "line 129"
+    assert !n.redo()
+}
+
+test "set and clear outputs are restricted to code and preserve undo state" {
+    let n = two_cells()
+    let output = Output.from_json(std.json.Value.parse("{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"ok\"}")?)?
+    assert !n.set_outputs(1u64, [output.clone()])
+    assert n.set_outputs(0u64, [output.clone()])
+    assert !n.set_outputs(0u64, [output.clone()])
+    assert n.clear_outputs(0u64)
+    assert !n.clear_outputs(0u64)
+    assert n.undo() && at(n, 0u64).outputs == [output.clone()]
+    assert n.undo() && at(n, 0u64).outputs.is_empty()
+    assert !n.dirty()
+}
+
+test "clear all resets code outputs and counts as one edit" {
+    let n = Notebook.parse("{\"cells\":[{\"cell_type\":\"code\",\"execution_count\":1,\"outputs\":[{\"output_type\":\"stream\",\"text\":\"ok\"}]},{\"cell_type\":\"markdown\",\"source\":\"keep\"},{\"cell_type\":\"code\",\"execution_count\":2,\"outputs\":[]}]}")?
+    let a = at(n, 0u64)
+    let b = at(n, 1u64)
+    let c = at(n, 2u64)
+    assert n.clear_all_outputs()
+    assert n.undo_len() == 1u64
+    assert at(n, 0u64).outputs.is_empty()
+    assert at(n, 0u64).execution_count is .None && at(n, 2u64).execution_count is .None
+    assert at(n, 1u64) == b
+    assert !n.clear_all_outputs()
+    assert n.undo() && at(n, 0u64) == a && at(n, 2u64) == c
+    assert n.redo() && at(n, 0u64).outputs.is_empty()
+}
+
+test "MIME priority is independent of key order" {
+    assert pick_mime(std.json.Value.parse("{\"text/plain\":\"p\",\"text/markdown\":\"m\",\"text/html\":\"h\",\"image/png\":\"i\"}")?) == .Some("image/png")
+    assert pick_mime(std.json.Value.parse("{\"text/markdown\":\"m\",\"text/plain\":\"p\",\"text/html\":\"h\"}")?) == .Some("text/html")
+    assert pick_mime(std.json.Value.parse("{\"text/plain\":\"p\",\"text/markdown\":\"m\"}")?) == .Some("text/markdown")
+    assert pick_mime(std.json.Value.parse("{\"application/json\":{},\"text/plain\":[\"p\"]}")?) == .Some("text/plain")
+    assert pick_mime(std.json.Value.parse("{\"application/json\":{}}")?) is .None
+    let out = Output.from_json(std.json.Value.parse("{\"output_type\":\"display_data\",\"data\":{\"image/png\":\"i\"}}")?)?
+    assert out.preferred_mime() == .Some("image/png")
+}
+
+test "ANSI stripping handles CSI, hyperlinks, short escapes and Unicode" {
+    assert strip_ansi("π\u{1b}[31m🙂\u{1b}[0m\nhello") == "π🙂\nhello"
+    assert strip_ansi("\u{1b}]8;;https://example.test\u{1b}\\label\u{1b}]8;;\u{7}!") == "label!"
+    assert strip_ansi("a\u{1b}(Bb\u{9b}2Kc") == "abc"
+    assert strip_ansi("a\u{1b}[31") == "a"
+    assert strip_ansi("a\u{1b}[31\nb") == "a\nb"
+    assert strip_ansi("printable 🧪") == "printable 🧪"
+}
+
+test "presentation strips output without altering raw JSON or stream line fragments" {
+    let n = Notebook.parse("{\"cells\":[{\"cell_type\":\"code\",\"outputs\":[{\"output_type\":\"stream\",\"text\":[\"\\u001b[\",\"31mred\\u001b[0m\"]},{\"output_type\":\"error\",\"ename\":\"X\",\"evalue\":\"failure\",\"traceback\":[\"\\u001b[1mfirst\\u001b[0m\",\"second\"]}]}]}")?
+    let raw = at(n, 0u64).outputs
+    assert raw[0u64].plain_stream() == .Some("red")
+    assert raw[1u64].plain_traceback() == .Some(["first", "second"])
+    assert raw[0u64].stream_text() == .Some(.Lines(["\u{1b}[", "31mred\u{1b}[0m"]))
+    assert raw[1u64].traceback() == .Some(["\u{1b}[1mfirst\u{1b}[0m", "second"])
+    assert at(Notebook.parse(n.serialize())?, 0u64).outputs == raw
+}
+
+test "partial document and cells get safe defaults" {
+    let empty = Notebook.parse("{}")?
+    assert empty.cell_count() == 0u64 && !empty.dirty()
+    let n = Notebook.parse("{\"cells\":[{}, {\"cell_type\":\"code\"}]}")?
+    assert at(n, 0u64).cell_type == .Raw
+    assert at(n, 0u64).source.text() == ""
+    assert at(n, 1u64).execution_count is .None
+    assert at(n, 1u64).outputs.is_empty()
+    assert Notebook.parse(n.serialize())?.cell_count() == 2u64
+}
+
+priv fn parse_fails(text: str) -> bool {
+    let parsed: Option<Notebook> = try { .Some(Notebook.parse(text)?) } catch { _ => .None }
+    parsed is .None
+}
+
+test "malformed syntax and incompatible schema produce diagnostics" {
+    assert parse_fails("")
+    assert parse_fails("{\"cells\":[")
+    assert parse_fails("{}{}")
+    assert parse_fails("[]")
+    assert parse_fails("{\"nbformat\":3}")
+    assert parse_fails("{\"cells\":{}}")
+    assert parse_fails("{\"cells\":[null]}")
+    assert parse_fails("{\"cells\":[{\"source\":[\"ok\",3]}]}")
+    assert parse_fails("{\"cells\":[{\"cell_type\":\"code\",\"outputs\":[{\"output_type\":\"error\",\"traceback\":false}]}]}")
+}

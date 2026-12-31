@@ -66,7 +66,7 @@ test "launch --help and --version print clean stdout and request an early exit" 
         let code = launch_info(["--version"])
         assert code == .Some(0u8)
         let vout = std.sys.Stdio.Capture.stdout_text()?
-        assert vout == "Aorta ${aorta.cli.VERSION}\n" && vout == aorta.cli.version_text() && vout == "Aorta 0.1.6\n"
+        assert vout == "Aorta ${aorta.cli.VERSION}\n" && vout == aorta.cli.version_text() && vout == "Aorta 0.1.7\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         std.sys.Stdio.Capture.clear_stdout()
 

@@ -1,0 +1,388 @@
+/// Native unit tests for `aorta.portsync`.
+namespace aorta.portsync
+
+priv fn needs_storable<T: std.Storable>() {}
+
+test "portsync state types satisfy std.Storable" {
+    needs_storable<PortRegistry>()
+    needs_storable<PortEntry>()
+    needs_storable<DetectedPort>()
+    needs_storable<PanelRow>()
+    needs_storable<SyncBundle>()
+    needs_storable<SyncConflict>()
+    needs_storable<MergeResult>()
+    needs_storable<SyncError>()
+    needs_storable<RedactionReport>()
+}
+
+test "scan_terminal_ports detects ANSI-colored Vite dev server logs with inline bold port" {
+    let vite_log = "\x1b[32m  VITE v5.4.11\x1b[39m  \x1b[2mready in \x1b[22m\x1b[1m142\x1b[22m ms\r\n\r\n  \x1b[32m➜\x1b[39m  \x1b[1mLocal\x1b[22m:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m\r\n  \x1b[32m➜\x1b[39m  \x1b[1mNetwork\x1b[22m: \x1b[2muse --host to expose\x1b[22m\r\n"
+    let ports = scan_terminal_ports(vite_log)
+    assert ports.len() == 1
+    assert ports[0].port == 5173u16
+    assert ports[0].protocol == .Http
+    assert ports[0].host == "localhost"
+    assert ports[0].local_url == "http://localhost:5173"
+}
+
+test "scan_terminal_ports detects ANSI-colored Next.js logs and skips version numbers" {
+    let next_log = "\x1b[1m\x1b[35m   ▲ Next.js 15.1.0\x1b[39m\x1b[22m\n   - Local:        \x1b[36mhttps://localhost:3000\x1b[39m\n   - Experiments (use with caution):\n     · turbo v2.3.4\n"
+    let ports = scan_terminal_ports(next_log)
+    assert ports.len() == 1
+    assert ports[0].port == 3000u16
+    assert ports[0].protocol == .Https
+    assert ports[0].local_url == "https://localhost:3000"
+}
+
+test "scan_terminal_ports detects Cargo and Rust server logs" {
+    let cargo_log = "\x1b[32m    Finished\x1b[0m `dev` profile [unoptimized + debuginfo] target(s) in 1.24s\n\x1b[32m     Running\x1b[0m `target\\debug\\server.exe`\n[2026-12-29T10:00:00Z INFO  server] listening on 127.0.0.1:8080\n[2026-12-29T10:00:00Z INFO  metrics] binding http://0.0.0.0:9100/metrics\n"
+    let ports = scan_terminal_ports(cargo_log)
+    assert ports.len() == 2
+    assert ports[0].port == 8080u16
+    assert ports[0].protocol == .Tcp
+    assert ports[0].local_url == "127.0.0.1:8080"
+    assert ports[1].port == 9100u16
+    assert ports[1].protocol == .Http
+    assert ports[1].local_url == "http://localhost:9100"
+}
+
+test "scan_terminal_ports detects Python http.server logs and deduplicates same port" {
+    let py_log = "Serving HTTP on 0.0.0.0 port 8000 (http://0.0.0.0:8000/) ...\nServing HTTP on :: port 8081 (http://[::]:8081/) ...\n"
+    let ports = scan_terminal_ports(py_log)
+    assert ports.len() == 2
+    assert ports[0].port == 8000u16
+    assert ports[0].protocol == .Http
+    assert ports[0].local_url == "http://localhost:8000"
+    assert ports[1].port == 8081u16
+    assert ports[1].protocol == .Http
+    assert ports[1].local_url == "http://localhost:8081"
+}
+
+test "scan_terminal_ports detects IPv6 [::]:PORT and [::1]:8080" {
+    let log = "API bound at [::1]:8080\nTLS gateway at https://[::1]:8443\nWildcard at [::]:4000\n"
+    let ports = scan_terminal_ports(log)
+    assert ports.len() == 3
+    assert ports[0].port == 8080u16
+    assert ports[0].protocol == .Tcp
+    assert ports[0].local_url == "[::1]:8080"
+    assert ports[1].port == 8443u16
+    assert ports[1].protocol == .Https
+    assert ports[1].local_url == "https://[::1]:8443"
+    assert ports[2].port == 4000u16
+    assert ports[2].protocol == .Tcp
+    assert ports[2].local_url == "localhost:4000"
+}
+
+test "scan_terminal_ports detects listening on port phrases and OSC-8 hyperlinks" {
+    let log = "Express app Listening on port 4200\nWorker listening on port: 6379\n\x1b]8;;http://localhost:4321\x07http://localhost:4321\x1b]8;;\x07\n"
+    let ports = scan_terminal_ports(log)
+    assert ports.len() == 3
+    assert ports[0].port == 4200u16 && ports[0].protocol == .Tcp
+    assert ports[1].port == 6379u16 && ports[1].protocol == .Tcp
+    assert ports[2].port == 4321u16 && ports[2].protocol == .Http
+}
+
+test "scan_terminal_ports rejects invalid ports and false positives" {
+    let noisy = "v1.2.3 release 2026.12.29\nhttp://localhost:0/bad\nhttp://localhost:65536/too-big\n127.0.0.1:99999\n0.0.0.0:08080\nlocalhost:1.2.3\nlocalhost:8080abc\n192.168.127.0.0.1:8080\nlistening on port 0\nlistening on port 70000\nhttp://localhost:65535/max-ok\nhttp://localhost:1/min-ok\n"
+    let ports = scan_terminal_ports(noisy)
+    assert ports.len() == 2
+    assert ports[0].port == 65535u16
+    assert ports[1].port == 1u16
+}
+
+test "PortRegistry deduplicates, upgrades protocols, preserves pins, and formats panel rows" {
+    let reg = PortRegistry.new()
+    let first = reg.ingest_output(1u64, "Server listening on port 3000\nAPI on [::1]:8080\n")
+    assert first.len() == 2
+    assert reg.len() == 2
+
+    assert reg.set_label(3000u16, "Web App")
+    assert reg.set_pinned(8080u16, true)
+
+    // Re-detecting port 3000 with https:// upgrades protocol and URL while preserving label & pin state.
+    let second = reg.ingest_output(1u64, "Ready at https://localhost:3000/\n")
+    assert second.len() == 1
+    assert reg.len() == 2
+
+    let p3000 = reg.get(3000u16) ?? PortEntry { port: 0u16, protocol: .Tcp, local_url: "" }
+    assert p3000.port == 3000u16
+    assert p3000.protocol == .Https
+    assert p3000.label == "Web App"
+    assert p3000.local_url == "https://localhost:3000"
+    assert p3000.open_in_browser_url() == "https://localhost:3000"
+    assert !p3000.pinned
+
+    let p8080 = reg.get(8080u16) ?? PortEntry { port: 0u16, protocol: .Tcp, local_url: "" }
+    assert p8080.pinned
+    assert p8080.open_in_browser_url() == "http://[::1]:8080"
+
+    // Pinned entries sort ahead of unpinned entries in panel_rows.
+    let rows = reg.panel_rows()
+    assert rows.len() == 2
+    assert rows[0].port == 8080u16 && rows[0].pinned
+    assert rows[0].browser_url == "http://[::1]:8080"
+    assert rows[0].display_line.starts_with("* :8080")
+    assert rows[1].port == 3000u16 && !rows[1].pinned
+    assert rows[1].display_line.contains("[Web App]")
+    assert rows[1].display_line.contains("(term #1)")
+
+    // Closing terminal #1 removes unpinned auto-detected port 3000, but keeps pinned port 8080.
+    let removed = reg.remove_terminal(1u64)
+    assert removed == 1
+    assert reg.len() == 1
+    assert reg.get(8080u16) is .Some(_)
+    assert reg.get(3000u16) is .None
+}
+
+test "PortRegistry manual port forwarding and explicit removal" {
+    let reg = PortRegistry.new()
+    assert reg.add_manual(5432u16, .Tcp, "Postgres")
+    assert !reg.add_manual(0u16, .Tcp, "Invalid")
+    assert reg.len() == 1
+    let e = reg.get(5432u16) ?? PortEntry { port: 0u16, protocol: .Http, local_url: "" }
+    assert !e.auto_detected
+    assert e.label == "Postgres"
+    assert e.open_in_browser_url() == "http://localhost:5432"
+    assert reg.remove(5432u16)
+    assert reg.is_empty()
+}
+
+test "merge_settings_three_way auto-merges disjoint changes and preserves convergent changes" {
+    let base = "{\"editor.fontSize\":14,\"editor.tabSize\":4,\"files.eol\":\"auto\"}"
+    let local = "{\"editor.fontSize\":16,\"editor.tabSize\":2,\"files.eol\":\"auto\",\"editor.wordWrap\":\"on\"}"
+    let remote = "{\"editor.fontSize\":16,\"editor.tabSize\":4,\"files.eol\":\"lf\",\"workbench.colorTheme\":\"Aorta Dark\"}"
+
+    let res = merge_settings_three_way(base, local, remote)?
+    assert res.is_clean()
+    assert res.conflict_count() == 0
+
+    let merged = res.merged
+    assert (merged.get("editor.fontSize")?).as_u64() == .Some(16u64)
+    assert (merged.get("editor.tabSize")?).as_u64() == .Some(2u64)
+    assert (merged.get("files.eol")?).as_str() == .Some("lf")
+    assert (merged.get("editor.wordWrap")?).as_str() == .Some("on")
+    assert (merged.get("workbench.colorTheme")?).as_str() == .Some("Aorta Dark")
+}
+
+test "merge_settings_three_way treats reordered nested objects as convergent without conflict" {
+    let base = "{\"workbench.colorCustomizations\":{\"a\":\"#111\"}}"
+    let local = "{\"workbench.colorCustomizations\":{\"a\":\"#111\",\"b\":\"#222\",\"c\":\"#333\"}}"
+    let remote = "{\"workbench.colorCustomizations\":{\"c\":\"#333\",\"b\":\"#222\",\"a\":\"#111\"}}"
+
+    let res = merge_settings_three_way(base, local, remote)?
+    assert res.is_clean()
+}
+
+test "merge_settings_three_way recurses into nested objects and isolates nested conflicts" {
+    let base = "{\"[rust]\":{\"editor.tabSize\":4,\"editor.formatOnSave\":false}}"
+    let local = "{\"[rust]\":{\"editor.tabSize\":2,\"editor.formatOnSave\":true,\"editor.rulers\":[100]}}"
+    let remote = "{\"[rust]\":{\"editor.tabSize\":8,\"editor.formatOnSave\":true,\"editor.insertSpaces\":true}}"
+
+    let res = merge_settings_three_way(base, local, remote)?
+    assert res.has_conflicts()
+    assert res.conflict_count() == 1
+    let c = res.find_conflict("[rust].editor.tabSize") ?? SyncConflict { key: "" }
+    assert c.key == "[rust].editor.tabSize"
+    assert (c.base ?? .Null).as_u64() == .Some(4u64)
+    assert (c.local ?? .Null).as_u64() == .Some(2u64)
+    assert (c.remote ?? .Null).as_u64() == .Some(8u64)
+
+    assert res.resolve("[rust].editor.tabSize", .KeepRemote)
+    assert res.is_clean()
+
+    let rust_obj = res.merged.get("[rust]")?
+    assert (rust_obj.get("editor.tabSize")?).as_u64() == .Some(8u64)
+    assert (rust_obj.get("editor.formatOnSave")?).as_bool() == .Some(true)
+    assert (rust_obj.get("editor.insertSpaces")?).as_bool() == .Some(true)
+    assert rust_obj.get("editor.rulers")?.is_array()
+}
+
+test "merge_settings_three_way reports conflicts on flat dotted keys and resolves KeepLocal / KeepRemote" {
+    let base = "{\"editor.fontSize\":14,\"files.autoSave\":\"off\",\"keep.me\":true}"
+    let local = "{\"editor.fontSize\":15,\"keep.me\":true,\"new.key\":\"local-val\"}"
+    let remote = "{\"editor.fontSize\":18,\"files.autoSave\":\"afterDelay\",\"keep.me\":true,\"new.key\":\"remote-val\"}"
+
+    let res = merge_settings_three_way(base, local, remote)?
+    assert res.conflict_count() == 3
+
+    // Verify conflict details: modify-modify, delete-modify, add-add
+    let c_font = res.find_conflict("editor.fontSize") ?? SyncConflict { key: "" }
+    assert (c_font.local ?? .Null).as_u64() == .Some(15u64)
+    assert (c_font.remote ?? .Null).as_u64() == .Some(18u64)
+
+    let c_save = res.find_conflict("files.autoSave") ?? SyncConflict { key: "" }
+    assert c_save.local is .None
+    assert (c_save.remote ?? .Null).as_str() == .Some("afterDelay")
+
+    let c_new = res.find_conflict("new.key") ?? SyncConflict { key: "" }
+    assert c_new.base is .None
+
+    assert res.resolve("editor.fontSize", .KeepLocal)
+    assert res.resolve("files.autoSave", .KeepRemote)
+    assert res.resolve("new.key", .KeepRemote)
+    assert res.is_clean()
+
+    let final_obj = std.json.Value.parse(res.to_json())?
+    assert (final_obj.get("editor.fontSize")?).as_u64() == .Some(15u64)
+    assert (final_obj.get("files.autoSave")?).as_str() == .Some("afterDelay")
+    assert (final_obj.get("new.key")?).as_str() == .Some("remote-val")
+    assert (final_obj.get("keep.me")?).as_bool() == .Some(true)
+}
+
+test "merge_settings_three_way supports delete-vs-keep-local removal on resolve" {
+    let base = "{\"legacy.flag\":true,\"editor.tabSize\":4}"
+    let local = "{\"editor.tabSize\":4}"
+    let remote = "{\"legacy.flag\":false,\"editor.tabSize\":4}"
+
+    let res = merge_settings_three_way(base, local, remote)?
+    assert res.conflict_count() == 1
+    assert res.resolve("legacy.flag", .KeepLocal)
+    assert res.is_clean()
+    let reparsed = std.json.Value.parse(res.to_json())?
+    assert reparsed.get_view("legacy.flag") is .None
+    assert (reparsed.get("editor.tabSize")?).as_u64() == .Some(4u64)
+}
+
+test "merge_settings_three_way keeps large competing numbers exact" {
+    let result = merge_settings_three_way(
+        "{\"size\":9007199254740991}",
+        "{\"size\":9007199254740992}",
+        "{\"size\":9007199254740993}",
+    )?
+    assert result.conflict_count() == 1
+    assert result.resolve("size", .KeepRemote)
+    assert (result.merged.get("size")?).as_u64() == .Some(9007199254740993u64)
+}
+
+test "merge_settings_three_way distinguishes null from a deleted member" {
+    let result = merge_settings_three_way("{\"mode\":true}", "{}", "{\"mode\":null}")?
+    assert result.conflict_count() == 1
+    assert result.resolve("mode", .KeepRemote)
+    assert result.merged.get_view("mode") is .Some(.Null)
+}
+
+test "MergeResult can resolve nested and literal dotted keys independently" {
+    let result = merge_settings_three_way(
+        "{\"a.b\":0,\"a\":{\"b\":0}}",
+        "{\"a.b\":1,\"a\":{\"b\":1}}",
+        "{\"a.b\":2,\"a\":{\"b\":2}}",
+    )?
+    assert result.conflict_count() == 2
+    assert result.conflicts[0].path.len() == 1
+    assert result.conflicts[1].path.len() == 2
+    assert result.resolve_at(1, .KeepRemote)
+    assert result.resolve("a.b", .KeepLocal)
+    assert result.is_clean()
+    assert (result.merged.get("a.b")?).as_u64() == .Some(1u64)
+    let nested = result.merged.get("a")?
+    assert (nested.get("b")?).as_u64() == .Some(2u64)
+}
+
+test "merge_settings_three_way rejects invalid JSON and non-object roots" {
+    let bad_json: Result<MergeResult, SyncError> = try {
+        .Ok(merge_settings_three_way("{not valid", "{}", "{}")?)
+    } catch { e => .Err(e) }
+    assert bad_json is .Err(_)
+    let .Err(e1) = bad_json else { return }
+    assert e1.kind is .InvalidJson && e1.field == "base"
+
+    let bad_root: Result<MergeResult, SyncError> = try {
+        .Ok(merge_settings_three_way("{}", "[1, 2, 3]", "{}")?)
+    } catch { e => .Err(e) }
+    assert bad_root is .Err(_)
+    let .Err(e2) = bad_root else { return }
+    assert e2.kind is .InvalidRoot && e2.field == "local"
+}
+
+test "redact_settings_with_report strips secrets, tokens, apiKeys, and OS terminal profiles" {
+    let raw = "{\"editor.fontSize\":14,\"github.copilot.token\":\"ghp_secret_abc\",\"openai.apiKey\":\"sk-live-999\",\"auth\":{\"clientSecret\":\"s3cr3t\",\"endpoint\":\"https://api.example.com\"},\"terminal.integrated.defaultProfile.windows\":\"PowerShell\",\"terminal.integrated.defaultProfile.linux\":\"zsh\",\"git.path\":\"C:\\\\Program Files\\\\Git\\\\cmd\\\\git.exe\",\"editor.autoIndent\":\"full\"}"
+    let ignored = default_ignored_keys()
+    let report = redact_settings_with_report(raw, ignored.view_of())?
+
+    assert !report.sanitized_json.contains("ghp_secret_abc")
+    assert !report.sanitized_json.contains("sk-live-999")
+    assert !report.sanitized_json.contains("s3cr3t")
+    assert !report.sanitized_json.contains("PowerShell")
+    assert !report.sanitized_json.contains("git.exe")
+
+    let parsed = std.json.Value.parse(report.sanitized_json)?
+    assert (parsed.get("editor.fontSize")?).as_u64() == .Some(14u64)
+    assert (parsed.get("editor.autoIndent")?).as_str() == .Some("full")
+    assert parsed.get_view("github.copilot.token") is .None
+    assert parsed.get_view("openai.apiKey") is .None
+    assert parsed.get_view("terminal.integrated.defaultProfile.windows") is .None
+    assert parsed.get_view("terminal.integrated.defaultProfile.linux") is .None
+    assert parsed.get_view("git.path") is .None
+
+    // Non-secret sibling inside `auth` survives redaction.
+    let auth = parsed.get("auth")?
+    assert auth.get_view("clientSecret") is .None
+    assert (auth.get("endpoint")?).as_str() == .Some("https://api.example.com")
+    assert report.redacted_keys.len() == 6
+}
+
+test "SyncBundle export_sanitized prevents credential leakage and round-trips through JSON" {
+    let raw_settings = "{\"editor.tabSize\":2,\"my.secretToken\":\"top-secret-val\",\"terminal.integrated.defaultProfile.osx\":\"zsh\"}"
+    let keybindings = "[{\"key\":\"ctrl+k ctrl+b\",\"command\":\"workbench.action.toggleSidebarVisibility\"}]"
+    let snippets = "{\"blood\":{\"fn\":{\"prefix\":\"fn\",\"body\":[\"fn $1() {}\"]}}}"
+    let profiles = "[{\"name\":\"Work\",\"theme\":\"Aorta Dark\"}]"
+
+    let bundle = SyncBundle.export_sanitized(
+        1735497600u64,
+        raw_settings,
+        keybindings,
+        snippets,
+        profiles,
+        default_ignored_keys().view_of(),
+    )?
+
+    let wire = bundle.to_json()
+    assert !wire.contains("top-secret-val")
+    assert !wire.contains("secretToken")
+    assert !wire.contains("terminal.integrated.defaultProfile.osx")
+
+    let decoded = SyncBundle.from_json(wire)?
+    assert decoded == bundle
+    assert decoded.schema_version == SYNC_SCHEMA_VERSION
+    assert decoded.updated_at_s == 1735497600u64
+    assert decoded.keybindings_json == keybindings
+    assert decoded.snippets_json == snippets
+    assert decoded.profiles_json == profiles
+
+    let decoded_settings = std.json.Value.parse(decoded.settings_json)?
+    assert (decoded_settings.get("editor.tabSize")?).as_u64() == .Some(2u64)
+    assert decoded_settings.get_view("my.secretToken") is .None
+}
+
+test "redact_settings_with_report walks nested arrays without removing their elements" {
+    let ignored = default_ignored_keys()
+    let report = redact_settings_with_report(
+        "{\"services\":[{\"apiKey\":\"hidden\",\"url\":\"local\"},[{\"password\":\"hidden\"}],null]}",
+        ignored.view_of(),
+    )?
+    assert report.sanitized_json == "{\"services\":[{\"url\":\"local\"},[{}],null]}"
+    assert report.redacted_keys.len() == 2
+}
+
+test "SyncBundle.from_json accepts UTF-8 BOM and rejects unsupported schema versions" {
+    let bundle = SyncBundle {
+        schema_version: 1u64,
+        updated_at_s: 42u64,
+        settings_json: "{\"editor.fontSize\":15}",
+        keybindings_json: "[]",
+        snippets_json: "{}",
+        profiles_json: "[]",
+    }
+    let with_bom = "\u{FEFF}${bundle.to_pretty_json()?}"
+    let parsed = SyncBundle.from_json(with_bom)?
+    assert parsed == bundle
+
+    let future = "{\"schema_version\":99,\"updated_at_s\":1,\"settings_json\":\"{}\",\"keybindings_json\":\"[]\",\"snippets_json\":\"{}\",\"profiles_json\":\"[]\"}"
+    let refused: Result<SyncBundle, SyncError> = try {
+        .Ok(SyncBundle.from_json(future)?)
+    } catch { e => .Err(e) }
+    assert refused is .Err(_)
+    let .Err(err) = refused else { return }
+    assert err.kind is .UnsupportedVersion
+    assert err.field == "schema_version"
+}

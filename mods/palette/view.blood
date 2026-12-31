@@ -110,7 +110,7 @@ priv fn end_shell<M>(mut v: ui.View<M>, move s: Shell) {
     v.end(move center)
     v.end(move cover)
 }
-/// Text of the mode badge shown at the left of the input: `Quick Open`, `>`, `:`, `@`, `#`, `?`.
+/// Provider badge shown to the left of the query.
 pub fn mode_badge(p: Palette) -> str {
     match p.mode() {
         .Files => "Quick Open"
@@ -119,6 +119,9 @@ pub fn mode_badge(p: Palette) -> str {
         .WorkspaceSymbols => "#"
         .Line => ":"
         .Help => "?"
+        .Views => "view"
+        .Editors => "edt"
+        .Terminals => "term"
     }
 }
 
@@ -249,7 +252,7 @@ priv fn end_row<M>(mut v: ui.View<M>, move g: ui.Group, name: str, selected: boo
     let over = v.style(ui.Style {
         radius: 4.0, color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear())
         hover_bg: .Some(look.text.with_alpha(0.05)), pressed_bg: .Some(look.text.with_alpha(0.08))
-        pad: ui.Insets.zero()
+        pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
     })
     v.button_box("pick", name, .Fill, .Fill, over, move msg)
     v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
@@ -311,8 +314,11 @@ pub fn palette_view<M: std.Clone>(mut v: ui.View<M>, p: Palette, look: Look, sen
     let hint = match p.mode() {
         .Commands => if p.language_picker { "Select Language Mode" } else { "Type the name of a command to run." }
         .Symbols => "Type the name of a symbol to go to."
-        .WorkspaceSymbols => "Type the name of a symbol to open."
-        .Help => "Type '?' to get help on the actions you can take from here."
+        .WorkspaceSymbols => "Type the name of a workspace symbol to open."
+        .Help => "Filter Quick Access by prefix or description."
+        .Views => "Type the name of a view to open."
+        .Editors => "Type the name of an open editor to switch to."
+        .Terminals => "Type the name of a terminal to switch to."
         .Line => "Type the line number and optional column to go to (e.g. :42:5 for line 42, column 5)."
         .Files => "Search files by name (append : to go to line or @ to go to symbol), or paste a link"
     }
@@ -419,8 +425,8 @@ priv fn hit_row<M>(mut v: ui.View<M>, p: Palette, r: u64, w: f32, look: Look, mo
             paint_file(mut v, p, r, p.files[i], term.replace(" ", ""), x, w - x, look, selected)
             end_row(mut v, move g, p.files[i], selected, look, move msg)
         }
-        .Commands => {
-            let c = p.commands[i]
+        .Commands | .Views | .Editors | .Terminals => {
+            let c = p.command_rows(p.mode())[i]
             paint_command(mut v, p, r, c, x, w - x, look)
             end_row(mut v, move g, c.title, selected, look, move msg)
         }
@@ -560,4 +566,27 @@ test "counts are grouped and rows follow the window height" {
     assert grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000" && grouped(1234567) == "1,234,567"
     // The panel sits 6 points from the top (RSCode TOP), so 200 points hold 4 rows.
     assert row_room(1000.0) == MAX_ROWS && row_room(0.0) == 1 && row_room(200.0) == 4
+}
+
+test "quick access badges and empty notes match their modes and never hijack language picker" {
+    let p = Palette.new()
+    p.show("view ")
+    assert mode_badge(p) == "view" && !p.language_picker && p.note() == "No views available."
+    p.set_views([Command { id: "one", title: "One" }])
+    p.show("view zzz")
+    assert mode_badge(p) == "view" && p.note() == "No view matches \"zzz\"."
+    p.show("edt ")
+    assert mode_badge(p) == "edt" && !p.language_picker && p.note() == "No open editors."
+    p.set_editors([Command { id: "one", title: "One" }])
+    p.show("edt zzz")
+    assert mode_badge(p) == "edt" && p.note() == "No open editor matches \"zzz\"."
+    p.show("term ")
+    assert mode_badge(p) == "term" && !p.language_picker && p.note() == "No active terminals."
+    p.set_terminals([Command { id: "one", title: "One" }])
+    p.show("term zzz")
+    assert mode_badge(p) == "term" && p.note() == "No terminal matches \"zzz\"."
+    p.show("#")
+    assert mode_badge(p) == "#" && !p.language_picker && p.note() == "No workspace symbols."
+    p.show("?")
+    assert mode_badge(p) == "?" && !p.language_picker && p.note() == "No help entries."
 }

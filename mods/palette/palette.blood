@@ -5,9 +5,8 @@
 /// commandsQuickAccess.ts settle the details (category-prefixed command labels, "recently opened"
 /// before ranked "file results", VS Code fuzzy scoring with highlights).
 ///
-/// The first character of the query picks the provider: none for files, `>` commands, `@` symbols
-/// in the editor, `@:` or `#` symbols in the workspace, `:` a line, `?` help. Files accept a
-/// trailing `:line:column` target ("file:line:col"). Everything here is plain data.
+/// Prefixes select files (default), commands (>), editor symbols (@), workspace symbols
+/// (# or @:), a line (:), help (?), views (view ), editors (edt ) or terminals (term ).
 namespace aorta.palette
 
 /// Rows kept for one query. `total` still counts every match.
@@ -16,7 +15,7 @@ pub const MAX_HITS: u64 = 200
 pub const MAX_RECENT: u64 = 50
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Files, Commands, Symbols, WorkspaceSymbols, Line, Help }
+pub enum Mode { Files, Commands, Symbols, WorkspaceSymbols, Line, Help, Views, Editors, Terminals }
 
 pub struct Command {
     pub id: str
@@ -77,6 +76,9 @@ pub struct Palette {
     pub open: bool = false
     pub query: str = ""
     pub commands: Vec<Command> = []
+    pub views: Vec<Command> = []
+    pub editors: Vec<Command> = []
+    pub terminals: Vec<Command> = []
     pub symbols: Vec<Symbol> = []
     pub workspace_symbols: Vec<WorkspaceSymbol> = []
     pub help: Vec<HelpEntry> = []
@@ -130,6 +132,8 @@ pub struct Palette {
     priv cmd_labels: Vec<str> = []
     priv cmd_masks: Vec<u64> = []
     priv symbol_masks: Vec<u64> = []
+    /// Workbench providers still waiting for their first query in this session.
+    priv deferred: Vec<Mode> = []
 }
 
 /// A closed palette with nothing listed.
@@ -201,14 +205,20 @@ pub fn mode_of(query: str) -> Mode {
         return .Symbols
     }
     if c == 58u8 { return .Line }
+    if query.starts_with("view ") { return .Views }
+    if query.starts_with("edt ") { return .Editors }
+    if query.starts_with("term ") { return .Terminals }
     .Files
 }
 
-/// Bytes of the mode prefix: 0, 1, or 2 for `@:`.
+/// Bytes of the mode prefix: 0, 1, 2 for `@:`, 4 for `edt `, or 5 for `view ` / `term `.
 priv fn prefix_len(query: str) -> u64 {
     match mode_of(query) {
         .Files => 0
         .WorkspaceSymbols => if query.len() >= 2 && query.byte(0) == 64u8 { 2 } else { 1 }
+        .Views => 5
+        .Editors => 4
+        .Terminals => 5
         _ => 1
     }
 }
@@ -259,6 +269,16 @@ pub fn file_line_target(query: str) -> Option<(str, u64, u64)> {
 }
 
 pub fn Palette.mode(p: Palette) -> Mode { if p.language_picker { .Commands } else { mode_of(p.query) } }
+/// These providers share scoring and rendering. Only Commands uses the catalog cache and MRU.
+fn Palette.command_rows(p: Palette, mode: Mode) -> [Command] {
+    match mode {
+        .Views => p.views.view_of()
+        .Editors => p.editors.view_of()
+        .Terminals => p.terminals.view_of()
+        _ => p.commands.view_of()
+    }
+}
+
 pub fn Palette.file_count(p: Palette) -> u64 { p.files.len() }
 pub fn Palette.file(p: Palette, index: u64) -> view str { p.files[index] }
 
@@ -296,10 +316,11 @@ pub fn Palette.row_spans(p: Palette, r: u64) -> (Vec<Span>, Vec<Span>) {
             let s = score_item(label, desc, p.files[i], q, true)
             (s.label, s.desc)
         }
-        .Commands => {
-            if i >= p.commands.len() { return none }
+        .Commands | .Views | .Editors | .Terminals => {
+            let rows = p.command_rows(p.mode())
+            if i >= rows.len() { return none }
             let q = prepare_query(compact_command_term(term))
-            let s = score_item(command_label(p.commands[i]), "", "", q, true)
+            let s = score_item(command_label(rows[i]), "", "", q, true)
             (s.label, [])
         }
         .Symbols => {
@@ -312,15 +333,41 @@ pub fn Palette.row_spans(p: Palette, r: u64) -> (Vec<Span>, Vec<Span>) {
     }
 }
 
-/// Open with `prefix` as the starting query: `""`, `">"`, `"@"`, `"@:"`, `"#"`, `":"` or `"?"`.
+/// Open with the initial query, including any provider prefix.
 /// Then focus [[field_id]] so typing goes into the field.
 pub fn Palette.show(mut p: Palette, prefix: str) {
+    p.deferred.clear()
     p.open = true
     p.language_picker = false
     p.search(prefix.clone())
 }
 
+/// The app supplies dynamic providers on first use. Standalone palettes use show()
+/// with preloaded lists and never emit a request to the host.
+pub fn Palette.show_workbench(mut p: Palette, prefix: str) {
+    p.editors.clear()
+    p.terminals.clear()
+    p.workspace_symbols.clear()
+    p.symbols.clear()
+    p.symbol_masks.clear()
+    p.set_line_texts([])
+    p.show(prefix)
+    p.deferred = [.Files, .Editors, .Terminals, .WorkspaceSymbols, .Symbols, .Line]
+}
+
+pub fn Palette.take_deferred(mut p: Palette) -> bool {
+    let mode = p.mode()
+    for i in 0u64..p.deferred.len() {
+        if p.deferred[i] == mode {
+            let _ = p.deferred.remove(i) ?? mode
+            return true
+        }
+    }
+    false
+}
+
 pub fn Palette.close(mut p: Palette) {
+    p.deferred.clear()
     p.open = false
     p.language_picker = false
     p.search("")
@@ -449,6 +496,24 @@ pub fn Palette.set_commands(mut p: Palette, move commands: Vec<Command>) {
     if p.mode() is .Commands { p.refresh(key) }
 }
 
+pub fn Palette.set_views(mut p: Palette, move views: Vec<Command>) {
+    let key = if p.mode() is .Views { p.selected_key() } else { SelKey.None }
+    p.views = move views
+    if p.mode() is .Views { p.refresh(key) }
+}
+
+pub fn Palette.set_editors(mut p: Palette, move editors: Vec<Command>) {
+    let key = if p.mode() is .Editors { p.selected_key() } else { SelKey.None }
+    p.editors = move editors
+    if p.mode() is .Editors { p.refresh(key) }
+}
+
+pub fn Palette.set_terminals(mut p: Palette, move terminals: Vec<Command>) {
+    let key = if p.mode() is .Terminals { p.selected_key() } else { SelKey.None }
+    p.terminals = move terminals
+    if p.mode() is .Terminals { p.refresh(key) }
+}
+
 pub fn Palette.set_symbols(mut p: Palette, move symbols: Vec<Symbol>) {
     let key = if p.mode() is .Symbols { p.selected_key() } else { SelKey.None }
     p.symbols = move symbols
@@ -564,7 +629,10 @@ priv fn Palette.selected_key(p: Palette) -> SelKey {
     let i = p.hits[p.sel].index
     match p.mode() {
         .Files => if i < p.files.len() { .File { path: p.files[i].clone() } } else { .None }
-        .Commands => if i < p.commands.len() { .Command { id: p.commands[i].id.clone() } } else { .None }
+        .Commands | .Views | .Editors | .Terminals => {
+            let rows = p.command_rows(p.mode())
+            if i < rows.len() { .Command { id: rows[i].id.clone() } } else { .None }
+        }
         .Symbols => if i < p.symbols.len() { .Symbol { name: p.symbols[i].name.clone(), line: p.symbols[i].line } } else { .None }
         .WorkspaceSymbols => if i < p.workspace_symbols.len() {
             let s = p.workspace_symbols[i]
@@ -583,7 +651,8 @@ priv fn Palette.find_selected(p: Palette, key: SelKey) -> Option<u64> {
             .None
         }
         .Command { id } => {
-            for r in 0u64..p.hits.len() { if p.commands[p.hits[r].index].id == id { return .Some(r) } }
+            let rows = p.command_rows(p.mode())
+            for r in 0u64..p.hits.len() { if rows[p.hits[r].index].id == id { return .Some(r) } }
             .None
         }
         .Symbol { name, line } => {
@@ -627,7 +696,7 @@ priv fn Palette.find(mut p: Palette) {
     let term = term_of(p.query)
     match p.mode() {
         .Files => p.find_files(term)
-        .Commands => if p.language_picker { p.find_commands(p.query.trim()) } else { p.find_commands(term) }
+        .Commands | .Views | .Editors | .Terminals => p.find_commands(if p.language_picker { p.query.trim() } else { term })
         .Symbols => p.find_symbols(term)
         .WorkspaceSymbols => p.find_workspace_symbols(term)
         .Help => p.find_help(term)
@@ -885,12 +954,16 @@ priv fn compact_command_term(term: str) -> str {
 priv fn Palette.find_commands(mut p: Palette, term: str) {
     let compact = compact_command_term(term)
     let empty = compact.is_empty()
-    let has_recents = !p.recent_commands.is_empty()
+    let mode = p.mode()
+    let n = p.command_rows(mode).len()
+    let catalog = mode is .Commands
+    let has_recents = catalog && !p.recent_commands.is_empty()
     if empty {
-        for i in 0u64..p.commands.len() {
-            let c = p.commands[i]
+        for i in 0u64..n {
+            let c = p.command_rows(mode)[i]
             let rank = if has_recents { recent_rank(p.recent_commands, c.id) } else { 0 }
-            keep(mut p.hits, i, if c.enabled { 2 } else { 1 }, rank, Key {})
+            let group: u8 = if c.enabled { 2 } else { 1 }
+            keep(mut p.hits, i, group, rank, Key {})
             p.total += 1
         }
         return
@@ -898,17 +971,17 @@ priv fn Palette.find_commands(mut p: Palette, term: str) {
     let q = prepare_query(compact)
     if q.normalized.is_empty() { return }
     let need = letter_mask(q.normalized)
-    let have_cache = p.cmd_labels.len() == p.commands.len() && p.cmd_masks.len() == p.commands.len()
-    for i in 0u64..p.commands.len() {
-        let c = p.commands[i]
+    let have_cache = catalog && p.cmd_labels.len() == n && p.cmd_masks.len() == n
+    for i in 0u64..n {
         if have_cache && p.cmd_masks[i] & need != need { continue }
         let key = if have_cache {
             fast_label_key(mut p.scratch, p.cmd_labels[i], q, true)
         } else {
-            let tmp = command_label(c)
+            let tmp = command_label(p.command_rows(mode)[i])
             fast_label_key(mut p.scratch, tmp, q, true)
         }
         if key.tier == 0 { continue }
+        let c = p.command_rows(mode)[i]
         let rank = if has_recents { recent_rank(p.recent_commands, c.id) } else { 0 }
         let group: u8 = if c.enabled { 2 } else { 1 }
         p.total += 1
@@ -1028,8 +1101,17 @@ pub fn Palette.update(mut p: Palette, move m: Msg) -> Outcome {
             }
             .Closed
         }
-        .None => if p.open { p.preview_outcome() } else { .None }
-        .Help { .. } | .GoToWorkspaceSymbol { .. } => .None
+        .None => if !p.open { .None }
+            else if p.take_deferred() { .Run { id: "qa.sync" } }
+            else { p.preview_outcome() }
+        .Help { prefix, command } => {
+            if !command.is_empty() && prefix.is_empty() {
+                .Run { id: command }
+            } else {
+                .Run { id: "qa.prefix.${prefix}" }
+            }
+        }
+        .GoToWorkspaceSymbol { index, .. } => .Run { id: "qa.wsym.${index}" }
         .OpenFile { path } => .OpenFile { path }
         .OpenFileAt { path, .. } => .OpenFile { path }
         .Run { id } => .Run { id }
@@ -1040,7 +1122,7 @@ pub fn Palette.update(mut p: Palette, move m: Msg) -> Outcome {
 
 /// Outcome for the current preview selection: a valid line target, the selected symbol, or a
 /// restore when the query leaves line/symbol mode after having moved the editor.
-priv fn Palette.preview_outcome(mut p: Palette) -> Outcome {
+pub fn Palette.preview_outcome(mut p: Palette) -> Outcome {
     if !p.preview || p.restoring { return .None }
     match p.mode() {
         .Line => if p.goto_target() is .Some(at) {
@@ -1117,10 +1199,11 @@ priv fn Palette.accept(mut p: Palette) -> Action {
             if target { return .OpenFileAt { path, line, column } }
             .OpenFile { path }
         }
-        .Commands => {
-            if i >= p.commands.len() || !p.commands[i].enabled { return .None }
-            let id = p.commands[i].id.clone()
-            if !p.language_picker { p.used_command(id.clone()) }
+        .Commands | .Views | .Editors | .Terminals => {
+            let rows = p.command_rows(p.mode())
+            if i >= rows.len() || !rows[i].enabled { return .None }
+            let id = rows[i].id.clone()
+            if mode is .Commands && !p.language_picker { p.used_command(id.clone()) }
             p.close()
             .Run { id }
         }
@@ -1164,6 +1247,9 @@ pub fn Palette.note(p: Palette) -> str {
         .Symbols => if p.symbols.is_empty() { "No symbols found in this file." } else { "No symbol matches \"${term}\"." }
         .WorkspaceSymbols => if p.workspace_symbols.is_empty() { "No workspace symbols." } else { "No workspace symbol matches \"${term}\"." }
         .Help => if p.help.is_empty() { "No help entries." } else { "No help matches \"${term}\"." }
+        .Views => if p.views.is_empty() { "No views available." } else { "No view matches \"${term}\"." }
+        .Editors => if p.editors.is_empty() { "No open editors." } else { "No open editor matches \"${term}\"." }
+        .Terminals => if p.terminals.is_empty() { "No active terminals." } else { "No terminal matches \"${term}\"." }
         .Line => {
             if p.lines == 0 { return "Open a file to go to a line." }
             if !p.line_texts.is_empty() {
@@ -1452,4 +1538,83 @@ test "symbol search uses cached letter masks and stays correct when the list is 
     assert p.total == 1 && p.hits.len() == 1 && p.symbols[p.hits[0].index].line == 4
     let _ = p.update(.Query { text: "@handler" })
     assert p.total == 0 && p.hits.is_empty()
+}
+
+test "live Quick Access prefixes switch modes, preserve query prefix and clear back cleanly" {
+    let p = sample()
+    p.set_views([
+        Command { id: "qa.view.explorer", title: "Explorer", group: "View", shortcut: "Sidebar" }
+        Command { id: "qa.view.problems", title: "Problems", group: "View", shortcut: "Panel" }
+    ])
+    p.set_editors([
+        Command { id: "qa.edt.1", title: "alpha.blood", group: "src", shortcut: "Active" }
+        Command { id: "qa.edt.2", title: "beta.blood", group: "src", shortcut: "Dirty" }
+    ])
+    p.set_terminals([
+        Command { id: "qa.term.1", title: "build-watch", group: "Terminal", shortcut: "Active" }
+        Command { id: "qa.term.new", title: "Create New Terminal", group: "Terminal", shortcut: "New" }
+    ])
+    p.set_workspace_symbols([
+        WorkspaceSymbol { name: "disk_sym", detail: "fn", path: "src/disk.blood", line: 2, column: 0 }
+    ])
+    p.set_help(default_help())
+
+    p.show("")
+    assert p.mode() is .Files && !p.language_picker
+
+    let _ = p.update(.Query { text: "view " })
+    assert p.mode() is .Views && !p.language_picker && p.query == "view " && p.hits.len() == 2
+    let _ = p.update(.Query { text: "view prob" })
+    assert p.mode() is .Views && p.hits.len() == 1 && p.row_spans(0).0.len() >= 1
+    assert p.update(.Accept) is .Run { id } && id == "qa.view.problems"
+
+    p.show("")
+    let _ = p.update(.Query { text: "edt " })
+    assert p.mode() is .Editors && !p.language_picker && p.hits.len() == 2
+    let _ = p.update(.Query { text: "edt zzz" })
+    assert p.hits.is_empty() && p.note() == "No open editor matches \"zzz\"."
+    let _ = p.update(.Query { text: "edt beta" })
+    assert p.hits.len() == 1 && p.update(.Accept) is .Run { id } && id == "qa.edt.2"
+
+    p.show("")
+    let _ = p.update(.Query { text: "term " })
+    assert p.mode() is .Terminals && !p.language_picker && p.hits.len() == 2
+    let _ = p.update(.Query { text: "term zzz" })
+    assert p.hits.is_empty() && p.note() == "No terminal matches \"zzz\"."
+    let _ = p.update(.Query { text: "term build" })
+    assert p.hits.len() == 1 && p.update(.Accept) is .Run { id } && id == "qa.term.1"
+
+    // Live `#` and `?` return actionable `.Run` outcomes from `Palette.update`.
+    p.show("")
+    let _ = p.update(.Query { text: "#disk" })
+    assert p.mode() is .WorkspaceSymbols && !p.language_picker && p.hits.len() == 1
+    assert p.update(.Accept) is .Run { id } && id == "qa.wsym.0"
+
+    p.show("")
+    let _ = p.update(.Query { text: "?" })
+    assert p.mode() is .Help && !p.language_picker && p.hits.len() == 7
+    assert p.update(.Accept) is .Run { id } && id == "go.file"
+    p.show("?:")
+    assert p.mode() is .Help && p.hits.len() >= 1
+    assert p.update(.Accept) is .Run { id } && id == "qa.prefix.:"
+
+    // Clearing the query switches back to Files mode cleanly.
+    p.show("view ")
+    assert p.mode() is .Views
+    let _ = p.update(.Query { text: "" })
+    assert p.mode() is .Files && p.query == "" && p.hits.len() == 4
+}
+
+test "quick access requests each deferred provider once, including empty results" {
+    let p = sample()
+    p.show_workbench("")
+    assert p.take_deferred()
+    assert p.update(.Query { text: "main" }) is .None
+    assert p.update(.Query { text: "#" }) is .Run { id } && id == "qa.sync"
+    assert p.update(.Query { text: "#foo" }) is .None
+    assert p.update(.Query { text: "edt " }) is .Run { id } && id == "qa.sync"
+    assert p.update(.Query { text: "@:" }) is .None
+    assert p.update(.Query { text: "" }) is .None
+    p.show_workbench(">")
+    assert p.update(.Query { text: "@:" }) is .Run { id } && id == "qa.sync"
 }

@@ -1,0 +1,993 @@
+/// VS Code / DAP "pro" debugging model: rich breakpoints (conditional, hit-count and
+/// logpoint), exception breakpoint filters, inline variable values for the stopped
+/// frame, and a disassembly view model interleaving source headers with assembly rows.
+/// All state is plain owned data (`std.Storable`); the app owns the DAP transport and
+/// evaluates `condition` expressions on the adapter. Line numbers stored here are
+/// 0-based (like buffer rows); DAP JSON builders emit `line + 1`.
+namespace aorta.debugpro
+
+/// What kind of breakpoint a record behaves as, by priority: a logpoint never stops,
+/// then a hit-count gate, then a plain condition, then a standard breakpoint.
+@derive(Copy, Eq)
+pub enum BreakpointKind {
+    Standard
+    Conditional
+    HitCount
+    Logpoint
+}
+
+/// Comparison in a parsed hit condition such as `>= 10` or `% 5`.
+@derive(Copy, Eq)
+pub enum HitOp {
+    Eq
+    Ne
+    Gt
+    Ge
+    Lt
+    Le
+    Mod
+}
+
+/// A parsed hit condition. `valid` is false for text that is not `<op> <number>`
+/// (or a bare number, meaning `==`); an invalid condition never fires.
+pub struct HitCondition {
+    pub op: HitOp
+    pub value: u64
+    pub valid: bool
+    pub raw: str
+}
+
+/// One rich breakpoint. `condition`, `hit_condition` and `log_message` are mutually
+/// combinable exactly as in DAP; `kind_of` reports the dominant behaviour.
+/// `hit_count` is a local counter advanced by `record_hit`.
+pub struct ProBreakpoint {
+    pub path: str
+    pub line: u64
+    pub enabled: bool
+    pub condition: Option<str> = .None
+    pub hit_condition: Option<str> = .None
+    pub log_message: Option<str> = .None
+    pub hit_count: u64 = 0u64
+}
+
+/// One exception breakpoint filter toggle (`all`, `uncaught`, `userUnhandled`, ...).
+pub struct ExceptionFilter {
+    pub name: str
+    pub enabled: bool
+    pub condition: Option<str> = .None
+}
+
+/// The rich breakpoint store: every file's breakpoints plus exception filters.
+/// Plain owned data, so it fits the `S` type of `ui.app.Runner.next`.
+pub struct BreakpointProStore {
+    entries: Vec<ProBreakpoint> = []
+    exception_filters: Vec<ExceptionFilter> = []
+}
+
+/// A stopped-frame variable as reported by the DAP `variables` request.
+pub struct Variable {
+    pub name: str
+    pub value: str
+    pub type_name: str
+}
+
+/// A variable constructor (`type_name` is the DAP `type` field; empty when absent).
+pub fn Variable.new(name: str, value: str, type_name: str) -> Variable {
+    Variable { name: name.clone(), value: value.clone(), type_name: type_name.clone() }
+}
+
+/// Outcome of a local hit: found? how many hits so far? should execution stop
+/// (standard / conditional / satisfied hit-count), or log (logpoint)?
+pub struct HitOutcome {
+    pub found: bool
+    pub hits: u64
+    pub should_stop: bool
+    pub should_log: bool
+    pub message: str
+}
+
+/// One piece of a parsed logpoint template: literal text or a `{expr}` hole.
+pub struct LogPart {
+    pub is_expr: bool
+    pub text: str
+}
+
+/// End-of-line inline values for one visible line: deduplicated `name = value`
+/// pairs in first-appearance order, `text` joined with `, ` and capped.
+pub struct InlineBadge {
+    pub line: u64
+    pub text: str
+    pub names: Vec<str>
+}
+
+/// One DAP `DisassemblyInstruction`: `address` is the string form adapters send,
+/// `line` is 1-based as in DAP (`0` = unknown), `symbol` is the enclosing symbol.
+pub struct DisassemblyInstruction {
+    pub address: str
+    pub instruction_bytes: str
+    pub instruction: str
+    pub symbol: Option<str> = .None
+    pub location_path: str = ""
+    pub line: u64 = 0u64
+    pub column: u64 = 0u64
+}
+
+/// A row of the disassembly view: a source/symbol header or one instruction.
+@derive(Copy, Eq)
+pub enum DisasmRowKind {
+    Header
+    Instruction
+}
+
+pub struct DisasmRow {
+    pub kind: DisasmRowKind
+    pub text: str
+    pub address: str
+    pub line: u64
+    pub is_current: bool
+}
+
+/// The disassembly view model: parsed instructions, interleaved rows, the current
+/// instruction pointer (`pc_address`) and where it landed in both lists.
+pub struct DisassemblyView {
+    pub instructions: Vec<DisassemblyInstruction>
+    pub rows: Vec<DisasmRow>
+    pub pc_address: str
+    pub current_index: Option<u64> = .None
+    pub current_row: Option<u64> = .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small text helpers (byte based; identifiers and DAP fields here are ASCII-shaped)
+
+priv fn is_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 }
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_char(b: u8) -> bool { is_ident_start(b) || is_digit(b) }
+
+priv fn trim(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end && is_space(s.byte(start)) { start += 1 }
+    while end > start && is_space(s.byte(end - 1)) { end -= 1 }
+    if start == 0u64 && end == s.len() { s.clone() } else { s[start..end].clone() }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !is_digit(b) { return .None }
+        let d = (b - 48u8).to_u64()
+        if v > (u64.MAX - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn has_prefix(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// `s` truncated to at most `max` bytes, backed off to a UTF-8 boundary.
+priv fn truncate_bytes(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = max
+    let c = cut
+    while c > 0u64 && c < s.len() && (s.byte(c) & 192u8) == 128u8 { c -= 1 }
+    s[0..c].clone()
+}
+
+priv fn text_of(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn non_empty_opt(opt: Option<str>) -> bool {
+    match opt {
+        .Some(s) => !s.is_empty(),
+        .None => false,
+    }
+}
+
+/// Normalise an optional breakpoint text: `.None` and empty/whitespace-only clear it,
+/// anything else is stored verbatim (surrounding spaces preserved).
+priv fn norm_text(text: Option<str>) -> Option<str> {
+    match text {
+        .Some(s) => {
+            if trim(s).is_empty() { .None } else { .Some(s.clone()) }
+        }
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hit conditions: parse and evaluate locally (`== N`, `>= N`, `% N`, bare `N`, ...)
+
+/// Parse a DAP hit condition. Supported forms, with optional spaces: `== N`, `= N`,
+/// `!= N`, `> N`, `>= N`, `< N`, `<= N`, `% N` (fires when `hits % N == 0`, `N != 0`)
+/// and a bare `N` (same as `== N`). Anything else yields `valid: false`.
+pub fn parse_hit_condition(text: str) -> HitCondition {
+    let raw = text.clone()
+    let t = trim(text)
+    if t.is_empty() { return HitCondition { op: .Eq, value: 0u64, valid: false, raw } }
+    let (op, op_len): (HitOp, u64) = if has_prefix(t.clone(), "==") {
+        (.Eq, 2u64)
+    } else if has_prefix(t.clone(), ">=") {
+        (.Ge, 2u64)
+    } else if has_prefix(t.clone(), "<=") {
+        (.Le, 2u64)
+    } else if has_prefix(t.clone(), "!=") {
+        (.Ne, 2u64)
+    } else if has_prefix(t.clone(), "%") {
+        (.Mod, 1u64)
+    } else if has_prefix(t.clone(), ">") {
+        (.Gt, 1u64)
+    } else if has_prefix(t.clone(), "<") {
+        (.Lt, 1u64)
+    } else if has_prefix(t.clone(), "=") {
+        (.Eq, 1u64)
+    } else {
+        (.Eq, 0u64)
+    }
+    let num = trim(t[op_len..t.len()].clone())
+    match parse_u64_opt(num) {
+        .Some(v) => HitCondition { op, value: v, valid: true, raw },
+        .None => HitCondition { op: .Eq, value: 0u64, valid: false, raw },
+    }
+}
+
+/// Evaluate a parsed hit condition against a hit count (1-based: the first hit is 1).
+pub fn eval_hit_condition(cond: HitCondition, hits: u64) -> bool {
+    if !cond.valid { return false }
+    match cond.op {
+        .Eq => hits == cond.value,
+        .Ne => hits != cond.value,
+        .Gt => hits > cond.value,
+        .Ge => hits >= cond.value,
+        .Lt => hits < cond.value,
+        .Le => hits <= cond.value,
+        .Mod => cond.value != 0u64 && hits % cond.value == 0u64,
+    }
+}
+
+/// Parse + evaluate in one call: `eval_hit(">= 3", hits)`.
+pub fn eval_hit(text: str, hits: u64) -> bool {
+    eval_hit_condition(parse_hit_condition(text), hits)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Logpoint templates: `{expr}` holes, `{{` / `}}` escapes
+
+/// Parse a logpoint template into literal / expression parts. `{{` and `}}` are
+/// escapes for literal braces; a lone unmatched `{` makes the rest literal; an
+/// unmatched `}` is literal. Expression text is trimmed.
+pub fn parse_log_message(template: str) -> Vec<LogPart> {
+    let parts: Vec<LogPart> = []
+    let lit = ""
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    let n = template.len()
+    while i < n {
+        let b = template.byte(i)
+        if b == 123u8 {
+            if i + 1u64 < n && template.byte(i + 1u64) == 123u8 {
+                if i > seg_start { lit.push(template[seg_start..i].clone()) }
+                lit.push("{")
+                i += 2u64
+                seg_start = i
+                continue
+            }
+            // find the closing brace
+            let j = i + 1u64
+            let close: u64 = n
+            while j < n {
+                if template.byte(j) == 125u8 { close = j; break }
+                j += 1u64
+            }
+            if close == n {
+                break
+            }
+            if i > seg_start { lit.push(template[seg_start..i].clone()) }
+            if !lit.is_empty() {
+                parts.push(LogPart { is_expr: false, text: lit.clone() })
+                lit = ""
+            }
+            parts.push(LogPart { is_expr: true, text: trim(template[i + 1u64..close].clone()) })
+            i = close + 1u64
+            seg_start = i
+            continue
+        }
+        if b == 125u8 && i + 1u64 < n && template.byte(i + 1u64) == 125u8 {
+            if i > seg_start { lit.push(template[seg_start..i].clone()) }
+            lit.push("}")
+            i += 2u64
+            seg_start = i
+            continue
+        }
+        i += 1u64
+    }
+    if n > seg_start { lit.push(template[seg_start..n].clone()) }
+    if !lit.is_empty() { parts.push(LogPart { is_expr: false, text: lit }) }
+    parts
+}
+
+/// The `{expr}` holes of a logpoint template, in order.
+pub fn log_expressions(template: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in parse_log_message(template) {
+        if part.is_expr { out.push(part.text.clone()) }
+    }
+    out
+}
+
+priv fn variable_value(vars: Vec<Variable>, name: str) -> Option<str> {
+    for v in vars {
+        if v.name == name { return .Some(v.value.clone()) }
+    }
+    .None
+}
+
+/// Format parsed logpoint parts with frame variables. An expression with no
+/// matching variable is left verbatim as `{expr}` so the gap stays visible.
+pub fn format_log_parts(parts: Vec<LogPart>, vars: Vec<Variable>) -> str {
+    let out = ""
+    for part in parts {
+        if part.is_expr {
+            match variable_value(vars.clone(), part.text.clone()) {
+                .Some(v) => out.push(v),
+                .None => {
+                    out.push("{")
+                    out.push(part.text)
+                    out.push("}")
+                }
+            }
+        } else {
+            out.push(part.text)
+        }
+    }
+    out
+}
+
+/// Parse + format a logpoint template in one call.
+pub fn format_log_message(template: str, vars: Vec<Variable>) -> str {
+    format_log_parts(parse_log_message(template), vars)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The store
+
+/// A fresh store; exception filters `all` / `uncaught` / `userUnhandled` start disabled.
+pub fn BreakpointProStore.new() -> BreakpointProStore {
+    BreakpointProStore {
+        entries: []
+        exception_filters: [
+            ExceptionFilter { name: "all", enabled: false, condition: .None },
+            ExceptionFilter { name: "uncaught", enabled: false, condition: .None },
+            ExceptionFilter { name: "userUnhandled", enabled: false, condition: .None },
+        ]
+    }
+}
+
+/// Dominant kind of a breakpoint record.
+pub fn kind_of(bp: ProBreakpoint) -> BreakpointKind {
+    if non_empty_opt(bp.log_message.clone()) {
+        .Logpoint
+    } else if non_empty_opt(bp.hit_condition.clone()) {
+        .HitCount
+    } else if non_empty_opt(bp.condition.clone()) {
+        .Conditional
+    } else {
+        .Standard
+    }
+}
+
+priv fn index_of(s: BreakpointProStore, path: str, line: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.entries.len() {
+        let e = s.entries[i]
+        if e.path == path && e.line == line { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn add_entry(mut s: BreakpointProStore, move bp: ProBreakpoint) -> bool {
+    if index_of(s.clone(), bp.path.clone(), bp.line).is_some() { return false }
+    s.entries.push(move bp)
+    true
+}
+
+/// Total breakpoints across all files.
+pub fn len(s: BreakpointProStore) -> u64 { s.entries.len() }
+
+/// Number of breakpoints in `path`.
+pub fn file_len(s: BreakpointProStore, path: str) -> u64 {
+    let n: u64 = 0
+    for e in s.entries {
+        if e.path == path { n += 1 }
+    }
+    n
+}
+
+/// The breakpoint on `line` (0-based) of `path`, if any.
+pub fn breakpoint_at(s: BreakpointProStore, path: str, line: u64) -> Option<ProBreakpoint> {
+    match index_of(s, path, line) {
+        .Some(i) => .Some(s.entries[i].clone()),
+        .None => .None,
+    }
+}
+
+/// True when `path`:`line` has a breakpoint (enabled or not).
+pub fn exists(s: BreakpointProStore, path: str, line: u64) -> bool {
+    index_of(s, path, line).is_some()
+}
+
+/// All breakpoints of `path`, ascending by line.
+pub fn list(s: BreakpointProStore, path: str) -> Vec<ProBreakpoint> {
+    let out: Vec<ProBreakpoint> = []
+    for e in s.entries {
+        if e.path == path { out.push(e.clone()) }
+    }
+    // insertion sort by line (lists are short)
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].line > key.line {
+            out[j] = out[j - 1u64].clone()
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    out
+}
+
+/// Add an enabled standard breakpoint. False (unchanged) when one already exists there.
+pub fn add_standard(mut s: BreakpointProStore, path: str, line: u64) -> bool {
+    add_entry(mut s, ProBreakpoint { path: path.clone(), line, enabled: true })
+}
+
+/// Add an enabled conditional breakpoint (`condition` stored verbatim; empty = plain).
+pub fn add_conditional(mut s: BreakpointProStore, path: str, line: u64, condition: str) -> bool {
+    add_entry(mut s, ProBreakpoint { path: path.clone(), line, enabled: true, condition: norm_text(.Some(condition.clone())) })
+}
+
+/// Add an enabled hit-count breakpoint.
+pub fn add_hit_count(mut s: BreakpointProStore, path: str, line: u64, hit_condition: str) -> bool {
+    add_entry(mut s, ProBreakpoint { path: path.clone(), line, enabled: true, hit_condition: norm_text(.Some(hit_condition.clone())) })
+}
+
+/// Add an enabled logpoint (logs on every hit, never stops).
+pub fn add_logpoint(mut s: BreakpointProStore, path: str, line: u64, log_message: str) -> bool {
+    add_entry(mut s, ProBreakpoint { path: path.clone(), line, enabled: true, log_message: norm_text(.Some(log_message.clone())) })
+}
+
+/// Remove the breakpoint on `path`:`line`. Returns whether one existed.
+pub fn remove(mut s: BreakpointProStore, path: str, line: u64) -> bool {
+    match index_of(s.clone(), path, line) {
+        .Some(k) => {
+            let next: Vec<ProBreakpoint> = []
+            let i: u64 = 0
+            while i < s.entries.len() {
+                if i != k { next.push(s.entries[i].clone()) }
+                i += 1
+            }
+            s.entries = move next
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Set the enabled flag. Returns whether the breakpoint exists.
+pub fn set_enabled(mut s: BreakpointProStore, path: str, line: u64, on: bool) -> bool {
+    match index_of(s.clone(), path.clone(), line) {
+        .Some(i) => {
+            s.entries[i].enabled = on
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn set_text(mut s: BreakpointProStore, path: str, line: u64, which: u64, text: Option<str>) -> bool {
+    match index_of(s.clone(), path.clone(), line) {
+        .Some(i) => {
+            let v = norm_text(text)
+            if which == 0u64 {
+                s.entries[i].condition = v
+            } else if which == 1u64 {
+                s.entries[i].hit_condition = v
+            } else {
+                s.entries[i].log_message = v
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Set/clear (`.None` or empty) the condition on `path`:`line`.
+pub fn set_condition(mut s: BreakpointProStore, path: str, line: u64, text: Option<str>) -> bool {
+    set_text(mut s, path, line, 0u64, text)
+}
+
+/// Set/clear the hit condition on `path`:`line`.
+pub fn set_hit_condition(mut s: BreakpointProStore, path: str, line: u64, text: Option<str>) -> bool {
+    set_text(mut s, path, line, 1u64, text)
+}
+
+/// Set/clear the log message on `path`:`line`.
+pub fn set_log_message(mut s: BreakpointProStore, path: str, line: u64, text: Option<str>) -> bool {
+    set_text(mut s, path, line, 2u64, text)
+}
+
+/// Current local hit count of `path`:`line` (0 when absent).
+pub fn hits_at(s: BreakpointProStore, path: str, line: u64) -> u64 {
+    match index_of(s, path, line) {
+        .Some(i) => s.entries[i].hit_count,
+        .None => 0u64,
+    }
+}
+
+/// Record a local execution hit on `path`:`line`: bump its counter, then decide.
+/// A disabled breakpoint counts but never stops or logs. A logpoint logs (message
+/// formatted with `vars`) and never stops. A hit-count gate stops only when the
+/// parsed condition holds for the new count. Anything else enabled stops; a
+/// `condition` is left for the adapter to evaluate.
+pub fn record_hit_with_vars(mut s: BreakpointProStore, path: str, line: u64, vars: Vec<Variable>) -> HitOutcome {
+    match index_of(s.clone(), path.clone(), line) {
+        .Some(i) => {
+            s.entries[i].hit_count += 1u64
+            let bp = s.entries[i].clone()
+            let hits = bp.hit_count
+            if !bp.enabled {
+                return HitOutcome { found: true, hits, should_stop: false, should_log: false, message: "" }
+            }
+            if non_empty_opt(bp.log_message.clone()) {
+                let msg = format_log_message(text_of(bp.log_message.clone()), vars)
+                return HitOutcome { found: true, hits, should_stop: false, should_log: true, message: msg }
+            }
+            if non_empty_opt(bp.hit_condition.clone()) {
+                let stop = eval_hit(text_of(bp.hit_condition.clone()), hits)
+                return HitOutcome { found: true, hits, should_stop: stop, should_log: false, message: "" }
+            }
+            HitOutcome { found: true, hits, should_stop: true, should_log: false, message: "" }
+        }
+        .None => HitOutcome { found: false, hits: 0u64, should_stop: false, should_log: false, message: "" },
+    }
+}
+
+/// `record_hit_with_vars` with no frame variables (log messages keep `{expr}` holes).
+pub fn record_hit(mut s: BreakpointProStore, path: str, line: u64) -> HitOutcome {
+    record_hit_with_vars(mut s, path, line, [])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exception breakpoint filters
+
+/// The filter names VS Code defines by convention. Adapters may advertise more;
+/// this store only accepts these three so typos fail loudly instead of silently.
+pub fn is_known_exception_filter(name: str) -> bool {
+    name == "all" || name == "uncaught" || name == "userUnhandled"
+}
+
+priv fn exception_index(s: BreakpointProStore, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.exception_filters.len() {
+        if s.exception_filters[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// All exception filters (seeded three first), in store order.
+pub fn exception_filters(s: BreakpointProStore) -> Vec<ExceptionFilter> {
+    s.exception_filters.clone()
+}
+
+/// Enable/disable a known exception filter. False for an unknown name.
+pub fn set_exception_filter(mut s: BreakpointProStore, name: str, on: bool) -> bool {
+    if !is_known_exception_filter(name.clone()) { return false }
+    match exception_index(s.clone(), name) {
+        .Some(i) => {
+            s.exception_filters[i].enabled = on
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Set/clear (`.None` or empty) a filter's optional condition. False for unknown names.
+pub fn set_exception_condition(mut s: BreakpointProStore, name: str, text: Option<str>) -> bool {
+    if !is_known_exception_filter(name.clone()) { return false }
+    match exception_index(s.clone(), name) {
+        .Some(i) => {
+            s.exception_filters[i].condition = norm_text(text)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Whether a known filter is on (false for unknown names and unset filters).
+pub fn exception_filter_enabled(s: BreakpointProStore, name: str) -> bool {
+    match exception_index(s, name) {
+        .Some(i) => s.exception_filters[i].enabled,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DAP JSON request builders
+
+/// Build a DAP `setBreakpoints` request body (arguments object as JSON text) for
+/// `path`, from the given breakpoints. Only enabled ones are sent (DAP has no
+/// per-breakpoint enabled flag); `line` is emitted 1-based. `condition`,
+/// `hitCondition` and `logMessage` appear only when set.
+pub fn set_breakpoints_json(path: str, bps: Vec<ProBreakpoint>) -> str {
+    let out = "{\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":"
+    out.push(std.json.encode(path))
+    out.push("},\"breakpoints\":[")
+    let first = true
+    let lines = ""
+    let first_line = true
+    for bp in bps {
+        if !bp.enabled { continue }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"line\":${bp.line + 1u64}")
+        if bp.condition is .Some(c) { out.push(",\"condition\":${std.json.encode(c)}") }
+        if bp.hit_condition is .Some(h) { out.push(",\"hitCondition\":${std.json.encode(h)}") }
+        if bp.log_message is .Some(m) { out.push(",\"logMessage\":${std.json.encode(m)}") }
+        out.push("}")
+        if !first_line { lines.push(",") }
+        first_line = false
+        lines.push("${bp.line + 1u64}")
+    }
+    out.push("],\"lines\":[")
+    out.push(lines)
+    out.push("]}}")
+    out
+}
+
+/// `setBreakpoints` for every enabled breakpoint of `path` in the store.
+pub fn BreakpointProStore.set_breakpoints_json(s: BreakpointProStore, path: str) -> str {
+    set_breakpoints_json(path, list(s, path))
+}
+
+/// Build a DAP `setExceptionBreakpoints` request from explicit filters: enabled
+/// names go in `filters`; enabled filters carrying a condition also appear in
+/// `filterOptions` as `{"filterId": ..., "condition": ...}`.
+pub fn set_exception_breakpoints_json(filters: Vec<ExceptionFilter>) -> str {
+    let out = "{\"command\":\"setExceptionBreakpoints\",\"arguments\":{\"filters\":["
+    let first = true
+    let opts = ""
+    let first_opt = true
+    for f in filters {
+        if !f.enabled { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(f.name.clone()))
+        if f.condition is .Some(c) {
+            if !first_opt { opts.push(",") }
+            first_opt = false
+            opts.push("{\"filterId\":${std.json.encode(f.name.clone())},\"condition\":${std.json.encode(c)}}")
+        }
+    }
+    out.push("],\"filterOptions\":[")
+    out.push(opts)
+    out.push("]}}")
+    out
+}
+
+/// `setExceptionBreakpoints` from the store's current filter toggles.
+pub fn BreakpointProStore.set_exception_breakpoints_json(s: BreakpointProStore) -> str {
+    set_exception_breakpoints_json(s.exception_filters.clone())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inline variable values
+
+/// Identifiers on one line, outside strings (`"..."`, `'...'`) and comments
+/// (`// ...`, `/* ... */` opened and closed on this line). A block comment left
+/// open at end of line swallows the rest of the line only.
+pub fn line_identifiers(line: str) -> Vec<str> {
+    let in_block = false
+    identifiers_with_block(line, mut in_block)
+}
+
+priv fn badge_contains(badge: InlineBadge, name: str) -> bool {
+    for n in badge.names.clone() {
+        if n == name { return true }
+    }
+    false
+}
+
+/// Project inline values onto visible lines. Lines are scanned in order up to and
+/// including `stopped_line` (a 0-based index into `lines`, clamped to the buffer);
+/// each line's badge lists its variables in first-appearance order, deduplicated,
+/// as `name = value` joined with `, `. The badge text never exceeds `max_chars`
+/// bytes: whole pairs are dropped from the end first, and a single oversized pair
+/// is hard-truncated. `max_chars == 0` disables badges entirely.
+pub fn inline_badges(lines: Vec<str>, stopped_line: u64, vars: Vec<Variable>, max_chars: u64) -> Vec<InlineBadge> {
+    let out: Vec<InlineBadge> = []
+    if max_chars == 0u64 || lines.is_empty() { return out }
+    let last = if stopped_line >= lines.len() { lines.len() - 1u64 } else { stopped_line }
+    let in_block = false
+    let li: u64 = 0
+    while li <= last {
+        // scan this line, carrying block-comment state across lines
+        let line = lines[li].clone()
+        let names_here = identifiers_with_block(line, mut in_block)
+        let badge = InlineBadge { line: li, text: "", names: [] }
+        for name in names_here {
+            if badge_contains(badge.clone(), name.clone()) { continue }
+            match variable_value(vars.clone(), name.clone()) {
+                .Some(val) => {
+                    let part = "${name} = ${val}"
+                    let candidate = if badge.text.is_empty() { part.clone() } else { "${badge.text}, ${part}" }
+                    if candidate.len() <= max_chars {
+                        badge.text = candidate
+                        badge.names.push(name.clone())
+                    } else if badge.names.is_empty() {
+                        badge.text = truncate_bytes(part, max_chars)
+                        badge.names.push(name.clone())
+                        break
+                    } else {
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !badge.names.is_empty() { out.push(badge) }
+        li += 1
+    }
+    out
+}
+
+priv fn identifiers_with_block(line: str, mut in_block: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let quote: u8 = 0u8
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if in_block {
+            if b == 42u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if quote != 0u8 {
+            if b == 92u8 {
+                i += 2
+                continue
+            }
+            if b == quote { quote = 0u8 }
+            i += 1
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 { break }
+        if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 42u8 {
+            in_block = true
+            i += 2
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+            i += 1
+            continue
+        }
+        if is_ident_start(b) {
+            let j = i + 1u64
+            while j < n && is_ident_char(line.byte(j)) { j += 1 }
+            out.push(line[i..j].clone())
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Disassembly view model
+
+priv fn header_text(insn: DisassemblyInstruction) -> str {
+    let symbol = text_of(insn.symbol.clone())
+    let loc = if !insn.location_path.is_empty() && insn.line > 0u64 {
+        "${insn.location_path}:${insn.line}"
+    } else {
+        insn.location_path.clone()
+    }
+    if !symbol.is_empty() && !loc.is_empty() {
+        "${symbol}  ${loc}"
+    } else if !symbol.is_empty() {
+        symbol
+    } else if !loc.is_empty() {
+        loc
+    } else {
+        "line ${insn.line}"
+    }
+}
+
+/// Build the view model from instructions in order: a header row whenever the
+/// `(symbol, path, line)` location changes, one row per instruction, and the
+/// current row flagged where `address == pc_address`.
+pub fn DisassemblyView.from_instructions(instructions: Vec<DisassemblyInstruction>, pc_address: str) -> DisassemblyView {
+    let rows: Vec<DisasmRow> = []
+    let current_index: Option<u64> = .None
+    let current_row: Option<u64> = .None
+    let prev_path = ""
+    let prev_line: u64 = 0u64
+    let prev_symbol = ""
+    let i: u64 = 0
+    while i < instructions.len() {
+        let insn = instructions[i].clone()
+        let symbol = text_of(insn.symbol.clone())
+        let has_loc = !symbol.is_empty() || !insn.location_path.is_empty() || insn.line > 0u64
+        let changed = insn.location_path != prev_path || insn.line != prev_line || symbol != prev_symbol
+        if has_loc && changed {
+            rows.push(DisasmRow {
+                kind: .Header,
+                text: header_text(insn.clone()),
+                address: "",
+                line: insn.line,
+                is_current: false,
+            })
+        }
+        prev_path = insn.location_path.clone()
+        prev_line = insn.line
+        prev_symbol = symbol
+        let is_cur = !pc_address.is_empty() && insn.address == pc_address
+        if is_cur && current_index is .None {
+            current_index = .Some(i)
+            current_row = .Some(rows.len())
+        }
+        let text = if insn.instruction_bytes.is_empty() {
+            "${insn.address}  ${insn.instruction}"
+        } else {
+            "${insn.address}  ${insn.instruction_bytes}  ${insn.instruction}"
+        }
+        rows.push(DisasmRow {
+            kind: .Instruction,
+            text,
+            address: insn.address.clone(),
+            line: insn.line,
+            is_current: is_cur,
+        })
+        i += 1
+    }
+    DisassemblyView {
+        instructions: instructions.clone(),
+        rows,
+        pc_address: pc_address.clone(),
+        current_index,
+        current_row,
+    }
+}
+
+priv fn json_text_of(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+priv fn json_u64_of(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+priv fn instruction_of(item: std.json.Value) -> DisassemblyInstruction {
+    let insn = DisassemblyInstruction {
+        address: "",
+        instruction_bytes: "",
+        instruction: "",
+    }
+    if json_text_of(item, "address") is .Some(a) { insn.address = a }
+    if json_text_of(item, "instructionBytes") is .Some(b) { insn.instruction_bytes = b }
+    if json_text_of(item, "instruction") is .Some(t) { insn.instruction = t }
+    if json_text_of(item, "symbol") is .Some(s) {
+        if !s.is_empty() { insn.symbol = .Some(s) }
+    }
+    let .Some(loc) = item.get_view("location") else { return insn }
+    match json_text_of(loc, "path") {
+        .Some(p) => insn.location_path = p,
+        .None => {
+            if json_text_of(loc, "name") is .Some(nm) { insn.location_path = nm }
+        }
+    }
+    if json_u64_of(loc, "line") is .Some(l) { insn.line = l }
+    if json_u64_of(loc, "column") is .Some(c) { insn.column = c }
+    insn
+}
+
+priv fn extract_disassembly(arr: std.json.Value, pc_address: str) -> Option<DisassemblyView> {
+    if !arr.is_array() { return .None }
+    let instructions: Vec<DisassemblyInstruction> = []
+    let i: u64 = 0
+    while i < arr.len() {
+        let .Some(item) = arr.at_view(i) else { i += 1; continue }
+        instructions.push(instruction_of(item))
+        i += 1
+    }
+    .Some(DisassemblyView.from_instructions(instructions, pc_address))
+}
+
+/// Parse a DAP `disassemble` response body (`{"instructions":[...]}`), a bare
+/// instructions array, or a full response (`{"body":{"instructions":[...]}}`).
+/// `.None` only when the JSON is malformed or carries no instruction list.
+pub fn parse_disassembly_json(json_text: str, pc_address: str) -> Option<DisassemblyView> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        .Ok(std.json.Value.parse(json_text)?)
+    } catch { e => .Err(e) }
+    let .Ok(root) = parsed else { return .None }
+    if root.is_array() {
+        return extract_disassembly(root, pc_address)
+    }
+    if root.get_view("instructions") is .Some(a) {
+        return extract_disassembly(a, pc_address)
+    }
+    if root.get_view("body") is .Some(body) {
+        if body.get_view("instructions") is .Some(a) {
+            return extract_disassembly(a, pc_address)
+        }
+    }
+    .None
+}
+
+/// A virtualized slice of rows: `count` rows starting at `start`, clamped to the
+/// view (an out-of-range `start` yields an empty slice).
+pub fn viewport(view: DisassemblyView, start: u64, count: u64) -> Vec<DisasmRow> {
+    let out: Vec<DisasmRow> = []
+    if count == 0u64 || start >= view.rows.len() { return out }
+    let avail = view.rows.len() - start
+    let take = if count < avail { count } else { avail }
+    let end = start + take
+    let i = start
+    while i < end {
+        out.push(view.rows[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// First row of a `visible` tall viewport keeping the current instruction visible.
+pub fn ensure_visible_top(view: DisassemblyView, visible: u64) -> u64 {
+    match view.current_row {
+        .None => 0u64,
+        .Some(row) => {
+            if visible == 0u64 || row < visible { return 0u64 }
+            let want = row + 1u64 - visible
+            let max_top = if view.rows.len() > visible { view.rows.len() - visible } else { 0u64 }
+            if want > max_top { max_top } else { want }
+        }
+    }
+}
+
+/// Number of rows (headers + instructions) in the view.
+pub fn row_len(view: DisassemblyView) -> u64 { view.rows.len() }

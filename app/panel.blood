@@ -219,20 +219,21 @@ priv fn unlock_glyph() -> str { "\u{EB74}" }
 priv fn screen_full_glyph() -> str { "\u{EB4C}" }
 priv fn screen_normal_glyph() -> str { "\u{EB4D}" }
 
-priv fn action_button_sized(s: App, mut v: ui.View<Msg>, key: str, glyph: str, w: f32, h: f32, move msg: Msg) {
+priv fn action_button_sized(s: App, mut v: ui.View<Msg>, key: str, glyph: str, label: str, w: f32, h: f32, move msg: Msg) {
     let st = v.style(ui.Style {
         color: .Some(action_ink(s)), bg: .Some(ui.Color.clear()), hover_bg: .Some(toolbar_hover(s)), hover_color: .Some(action_ink(s))
         font: ui.Font.sized(16.0, aorta.icons.FACE_CODICON), radius: 4.0, pad: ui.Insets.zero()
     })
     v.button_box(key, glyph, .Fixed(w), .Fixed(h), st, move msg)
+    if !label.is_empty() { v.describe(0u8, label) }
 }
 
-priv fn action_button(s: App, mut v: ui.View<Msg>, key: str, glyph: str, move msg: Msg) {
-    action_button_sized(s, mut v, key, glyph, 24.0, 24.0, move msg)
+priv fn action_button(s: App, mut v: ui.View<Msg>, key: str, glyph: str, label: str, move msg: Msg) {
+    action_button_sized(s, mut v, key, glyph, label, 24.0, 24.0, move msg)
 }
 
-priv fn action_icon(s: App, mut v: ui.View<Msg>, key: str, icon: aorta.icons.Icon, move msg: Msg) {
-    action_button(s, mut v, key, aorta.icons.glyph(icon), move msg)
+priv fn action_icon(s: App, mut v: ui.View<Msg>, key: str, icon: aorta.icons.Icon, label: str, move msg: Msg) {
+    action_button(s, mut v, key, aorta.icons.glyph(icon), label, move msg)
 }
 
 priv fn title_divider(s: App, mut v: ui.View<Msg>) {
@@ -241,10 +242,11 @@ priv fn title_divider(s: App, mut v: ui.View<Msg>) {
 }
 
 pub fn panel_badge(s: App, mut v: ui.View<Msg>, n: u64) {
+    let text = aorta.chrome.panel_badge_text(n.to_u32())
     let pill = v.style(ui.Style { bg: .Some(panel_badge_bg(s)), radius: 8.0, pad: ui.Insets.xy(5.0, 0.0) })
     v.row("badge-pill", ui.Box { w: .Hug, h: .Fixed(16.0), min_w: 16.0, align: .Center, style: pill }) { mut v =>
         let st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)), font: ui.Font.sized(10.0, ui.FACE_MEDIUM), pad: ui.Insets.zero() })
-        v.text_box("badge", "${n}", .Hug, .Fixed(16.0), st)
+        v.text_box("badge", text, .Hug, .Fixed(16.0), st)
     }
 }
 
@@ -268,7 +270,13 @@ priv fn tab_label_w(view: PanelView) -> f32 {
 /// Tab widths match VS Code's 1.151 panel title at 1600px (RSCode panel_tab_width: 32 + text + badge).
 priv fn tab_total_w(view: PanelView, badge: u64) -> f32 {
     match view {
-        .Problems => 86.0 + (if badge > 0 { 18.0 } else { 0.0 })
+        .Problems => {
+            let extra = if !aorta.chrome.panel_badge_visible(badge.to_u32()) { 0.0 }
+                else if badge < 10u64 { 18.0 }
+                else if badge < 100u64 { 24.0 }
+                else { 30.0 }
+            86.0 + extra
+        }
         .Output => 73.0
         .DebugConsole => 120.0
         .Terminal => 82.0
@@ -292,12 +300,13 @@ priv fn panel_tab(s: App, mut v: ui.View<Msg>, key: str, label: str, view: Panel
         }
         let btn = v.style(ui.Style {
             color: .Some(ink), hover_color: .Some(title_active(s)), bg: .Some(ui.Color.clear())
-            hover_bg: .Some(if active { ui.Color.clear() } else { toolbar_hover(s) })
+            hover_bg: .Some(if active { ui.Color.clear() } else { toolbar_hover(s) }), radius: 4.0
             font: ui.Font.sized(13.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
             text_align: .Some(.Left), pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 }
         })
         v.button_box("tab", label, .Fixed(tw), .Fixed(32.0), btn, .PanelSelect(view))
-        if count > 0 {
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        if aorta.chrome.panel_badge_visible(count.to_u32()) {
             v.spacer("badge-gap", .Fixed(2.0), .Fixed(16.0))
             panel_badge(s, mut v, count)
         }
@@ -331,7 +340,7 @@ pub fn draw_panel_tabs(s: App, mut v: ui.View<Msg>) {
             panel_tab(s, mut v, "panel-terminal", "Terminal", .Terminal, 0, prev_inactive && !(s.panel_view is .Terminal))
             prev_inactive = !(s.panel_view is .Terminal)
         }
-        if !wide { action_icon(s, mut v, "overflow", .More, .PanelAction { action: .Overflow }) }
+        if !wide { action_icon(s, mut v, "overflow", .More, "More Views", .PanelAction { action: .Overflow }) }
         v.space()
         let pr = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0 } })
         v.row("panel-actions", ui.Box { w: .Hug, h: .Fixed(33.0), align: .Center, gap: 4.0, style: pr }) { mut v =>
@@ -349,13 +358,13 @@ pub fn draw_panel_tabs(s: App, mut v: ui.View<Msg>) {
                         })
                         let spec = ui.FieldSpec { w: .Fill, h: .Fixed(22.0), style: fs }
                         v.field("pquery", "Filter (e.g. text, **/*.ts, !**/node_modules/**, @source:ts)", s.problems_filter.query, spec) { move text => Msg.ProblemsQuery(move text) }
-                        action_button_sized(s, mut v, "filter", filter_glyph(), 20.0, 20.0, .PanelAction { action: .Filters })
+                        action_button_sized(s, mut v, "filter", filter_glyph(), "More Filters", 20.0, 20.0, .PanelAction { action: .Filters })
                     }
                 }
                 if !s.dock.flat {
-                    action_icon(s, mut v, "collapse", .CollapseAll, .PanelAction { action: .Collapse })
+                    action_icon(s, mut v, "collapse", .CollapseAll, "Collapse All", .PanelAction { action: .Collapse })
                 }
-                action_button(s, mut v, "view-as", if s.dock.flat { list_tree_glyph() } else { list_flat_glyph() }, .PanelAction { action: .ViewMode })
+                action_button(s, mut v, "view-as", if s.dock.flat { list_tree_glyph() } else { list_flat_glyph() }, if s.dock.flat { "View as Tree" } else { "View as Table" }, .PanelAction { action: .ViewMode })
             } else if s.panel_view is .Output {
                 if width >= 760.0 {
                     let box = v.style(ui.Style {
@@ -382,10 +391,10 @@ pub fn draw_panel_tabs(s: App, mut v: ui.View<Msg>) {
                         pad: ui.Insets { left: 7.0, top: 0.0, right: 0.0, bottom: 0.0 }
                     })
                     v.button_box("channel", channel_name(s.dock.channel), .Fill, .Fixed(22.0), ch_st, .PanelAction { action: .Pick })
-                    action_button_sized(s, mut v, "pick", aorta.icons.glyph(.ChevronDown), 20.0, 20.0, .PanelAction { action: .Pick })
+                    action_button_sized(s, mut v, "pick", aorta.icons.glyph(.ChevronDown), "Select Output Channel", 20.0, 20.0, .PanelAction { action: .Pick })
                 }
-                action_button(s, mut v, "clear", clear_all_glyph(), .PanelAction { action: .Clear })
-                action_button(s, mut v, "lock", if s.dock.locked { unlock_glyph() } else { aorta.icons.glyph(.Lock) }, .PanelAction { action: .Lock })
+                action_button(s, mut v, "clear", clear_all_glyph(), "Clear Output", .PanelAction { action: .Clear })
+                action_button(s, mut v, "lock", if s.dock.locked { unlock_glyph() } else { aorta.icons.glyph(.Lock) }, if s.dock.locked { "Turn Auto Scrolling On" } else { "Turn Auto Scrolling Off" }, .PanelAction { action: .Lock })
             } else if s.panel_view is .DebugConsole {
                 if width >= 760.0 {
                     let box = v.style(ui.Style {
@@ -402,14 +411,14 @@ pub fn draw_panel_tabs(s: App, mut v: ui.View<Msg>) {
                         v.field("debug-filter", "Filter (e.g. text, !exclude, \\escape)", s.dock.debug_query, spec) { move text => Msg.PanelAction { action: .DebugQuery(move text) } }
                     }
                 }
-                action_button(s, mut v, "clear-debug", clear_all_glyph(), .PanelAction { action: .ClearDebug })
+                action_button(s, mut v, "clear-debug", clear_all_glyph(), "Clear Console", .PanelAction { action: .ClearDebug })
             } else {
                 // Terminal header actions mount here, before the common panel controls.
                 terminal_title_actions(s, mut v)
             }
             title_divider(s, mut v)
-            action_button(s, mut v, "panel-max", if s.panel_max { screen_normal_glyph() } else { screen_full_glyph() }, .PanelMaximize)
-            action_icon(s, mut v, "panel-close", .Close, .TogglePanel { view: s.panel_view })
+            action_button(s, mut v, "panel-max", if s.panel_max { screen_normal_glyph() } else { screen_full_glyph() }, aorta.chrome.panel_maximize_action_label(s.panel_max), .PanelMaximize)
+            action_icon(s, mut v, "panel-close", .Close, "Close Panel", .TogglePanel { view: s.panel_view })
         }
     }
 }
@@ -530,4 +539,15 @@ test "problems view mode toggles between tree and flat table" {
     assert s.dock.flat
     s.dock_action(.ViewMode)
     assert !s.dock.flat
+}
+
+test "panel header tab widths and badge formatting follow chrome polish" {
+    assert tab_total_w(.Problems, 0u64) == 86.0
+    assert tab_total_w(.Problems, 5u64) == 104.0
+    assert tab_total_w(.Problems, 42u64) == 110.0
+    assert tab_total_w(.Problems, 1500u64) == 116.0
+    assert aorta.chrome.panel_badge_text(0u32) == ""
+    assert aorta.chrome.panel_badge_text(1500u32) == "1K+"
+    assert aorta.chrome.panel_maximize_action_label(false) == "Maximize Panel Size"
+    assert aorta.chrome.panel_maximize_action_label(true) == "Restore Panel Size"
 }

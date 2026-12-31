@@ -1,0 +1,7 @@
+/// `aorta.profiles`: VS Code Settings Profiles, workspace-to-profile bindings, starter
+/// templates, and portable `.code-profile` JSON export/import.
+/// Pure owned data (`std.Storable`); no GUI, network, or process side effects.
+Package {
+    name: "aorta.profiles"
+    caps: []
+}

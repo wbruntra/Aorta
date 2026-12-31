@@ -1,0 +1,275 @@
+namespace aorta.timeline
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn save(mut store: HistoryStore, path: str, text: str, timestamp_s: i64) -> u64 {
+    let .Some(id) = store.record_text(path, text, timestamp_s, .Save, "Saved") else {
+        assert false
+        return 0
+    }
+    id
+}
+
+priv fn commit(sha: str, author: str, summary: str, timestamp_s: i64) -> GitCommit {
+    GitCommit { sha: sha.clone(), author: author.clone(), summary: summary.clone(), timestamp_s }
+}
+
+test "timeline store and rows are storable with the requested history defaults" {
+    needs_storable<HistoryStore>()
+    needs_storable<TimelineRow>()
+    let limits = HistoryLimits {}
+    assert limits.max_entries_per_file == 50
+    assert limits.max_file_bytes == 2_097_152
+    assert limits.max_total_bytes == 33_554_432
+    let store = HistoryStore {}
+    assert store.len() == 0 && store.total_bytes() == 0
+    assert store.snapshots("notes.txt").len() == 0
+    assert store.restore(1).is_none()
+}
+
+test "unchanged saves reuse the original ID and metadata with no additional bytes" {
+    let store = HistoryStore {}
+    let original = save(mut store, "notes.txt", "hello", 20)
+    let duplicate = store.record_text("notes.txt", "hello", 21, .Manual, "Another label")
+    assert duplicate == .Some(original)
+    assert store.len() == 1 && store.total_bytes() == 5
+    let snapshots = store.snapshots("notes.txt")
+    assert snapshots[0].id == original && snapshots[0].timestamp_s == 20
+    assert snapshots[0].source == .Save && snapshots[0].label == "Saved"
+    assert snapshots[0].size_bytes == 5
+    assert snapshots[0].content_hash == 11831194018420276491u64
+    assert save(mut store, "notes.txt", "world", 22) == original + 1
+}
+
+test "deduplication requires exact bytes even when the stored hash matches" {
+    let store = HistoryStore {}
+    let original = save(mut store, "notes.txt", "hello", 1)
+    // Simulate a same-size FNV-1a collision without relying on a collision fixture.
+    store.entries[0].meta.content_hash = std.hash.fnv1a(std.bytes.of_str("world"))
+    let changed = save(mut store, "notes.txt", "world", 2)
+    assert changed != original && store.len() == 2 && store.total_bytes() == 10
+    let restored = store.restore(original)
+    assert restored.is_some()
+    if restored is .Some(bytes) { assert std.bytes.eq(bytes, std.bytes.of_str("hello")) }
+}
+
+test "returning to earlier content creates a new event even if the older snapshot was restored" {
+    let store = HistoryStore {}
+    let first = save(mut store, "a.txt", "a", 40)
+    let second = save(mut store, "a.txt", "b", 30)
+    assert store.restore(first).is_some()
+    let third = save(mut store, "a.txt", "a", 20)
+    assert third > second && store.len() == 3
+    let other = save(mut store, "b.txt", "a", 10)
+    assert other > third && store.len() == 4
+    let snapshots = store.snapshots("a.txt")
+    assert snapshots[0].id == third && snapshots[1].id == second && snapshots[2].id == first
+}
+
+test "per-file eviction follows access order and leaves other files alone" {
+    let store = HistoryStore.new(HistoryLimits { max_entries_per_file: 2 })
+    let first = save(mut store, "a.txt", "one", 1)
+    let second = save(mut store, "a.txt", "two", 2)
+    let other = save(mut store, "b.txt", "other", 3)
+    assert store.restore(first).is_some()
+    let third = save(mut store, "a.txt", "three", 4)
+    assert store.restore(second).is_none()
+    assert store.restore(first).is_some() && store.restore(third).is_some()
+    assert store.restore(other).is_some() && store.total_bytes() == 13
+}
+
+test "total-byte eviction refreshes duplicate saves and removes the global LRU" {
+    let store = HistoryStore.new(HistoryLimits { max_total_bytes: 6 })
+    let first = save(mut store, "a", "aa", 100)
+    let second = save(mut store, "b", "bb", 100)
+    let third = save(mut store, "c", "cc", 100)
+    assert save(mut store, "a", "aa", 100) == first
+    let fourth = save(mut store, "d", "dddd", 0)
+    assert store.restore(second).is_none() && store.restore(third).is_none()
+    assert store.restore(first).is_some() && store.restore(fourth).is_some()
+    assert store.len() == 2 && store.total_bytes() == 6
+}
+
+test "per-file eviction runs before the total budget removes unrelated entries" {
+    let store = HistoryStore.new(HistoryLimits { max_entries_per_file: 1, max_total_bytes: 6 })
+    let other = save(mut store, "other", "aa", 1)
+    let old = save(mut store, "current", "bbbb", 2)
+    let current = save(mut store, "current", "cccc", 3)
+    assert store.restore(other).is_some() && store.restore(current).is_some()
+    assert store.restore(old).is_none() && store.total_bytes() == 6
+}
+
+test "oversized and invalid snapshots skip insertion without evicting existing history" {
+    let store = HistoryStore.new(HistoryLimits { max_file_bytes: 4, max_total_bytes: 3 })
+    let first = save(mut store, "a", "abc", 1)
+    assert store.record_text("b", "abcde", 2, .Save, "").is_none()
+    assert store.record_text("b", "abcd", 3, .Save, "").is_none()
+    assert store.record_text("", "x", 4, .Save, "").is_none()
+    assert store.restore(first).is_some() && store.total_bytes() == 3 && store.len() == 1
+    assert save(mut store, "b", "xyz", 5) == first + 1
+    let per_file = HistoryStore.new(HistoryLimits { max_file_bytes: 2 })
+    assert per_file.record_text("a", "éx", 1, .Save, "").is_none()
+    let fit = save(mut per_file, "a", "é", 2)
+    assert fit == 1 && per_file.total_bytes() == 2
+}
+
+test "zero entry limit disables snapshots and zero byte limits still fit an empty file" {
+    let disabled = HistoryStore.new(HistoryLimits { max_entries_per_file: 0 })
+    assert disabled.record_text("a", "", 0, .Save, "").is_none()
+    let store = HistoryStore.new(HistoryLimits { max_file_bytes: 0, max_total_bytes: 0 })
+    let id = save(mut store, "empty", "", 0)
+    assert save(mut store, "empty", "", 1) == id
+    assert store.restore(id) == .Some(Vec.new<u8>())
+    assert store.record_text("empty", "x", 2, .Save, "").is_none()
+    assert store.len() == 1 && store.total_bytes() == 0
+}
+
+test "restore copies arbitrary bytes and delete handles missing IDs" {
+    let store = HistoryStore {}
+    let content: Vec<u8> = [255u8, 0u8, 10u8, 128u8]
+    let id = store.record("blob", content, 3, .External, "Imported") ?? 0
+    assert id > 0
+    let restored = store.restore(id) ?? Vec.new<u8>()
+    assert restored == content
+    restored[0] = 1u8
+    assert store.restore(id) == .Some(content.clone())
+    assert store.delete(id) && !store.delete(id)
+    assert store.restore(id).is_none() && store.total_bytes() == 0
+}
+
+test "clear_file removes only its own entries and never recycles IDs" {
+    let store = HistoryStore {}
+    let first = save(mut store, "a", "one", 1)
+    let other = save(mut store, "b", "two", 2)
+    let third = save(mut store, "a", "four", 3)
+    assert store.clear_file("missing") == 0
+    assert store.clear_file("a") == 2 && store.clear_file("a") == 0
+    assert store.restore(first).is_none() && store.restore(third).is_none()
+    assert store.restore(other).is_some() && store.total_bytes() == 3
+    assert save(mut store, "a", "one", 4) > third
+}
+
+test "diff summary counts insertions removals and matching lines in either direction" {
+    let store = HistoryStore {}
+    let old = save(mut store, "a", "alpha\r\nbeta\r\ncommon\r\n", 1)
+    let new = save(mut store, "a", "alpha\nnew\ncommon\nend\n", 2)
+    let .Some(diff) = store.diff_summary(old, new) else { assert false; return }
+    assert diff.added == 2 && diff.removed == 1 && diff.kept == 2
+    assert diff.old_lines == 3 && diff.new_lines == 4 && !diff.binary && !diff.same
+    let .Some(reverse) = store.diff_summary(new, old) else { assert false; return }
+    assert reverse.added == 1 && reverse.removed == 2
+    assert store.diff_summary(old, 99).is_none()
+    assert diff_summary("", "once\n").added == 1
+}
+
+test "diff summary marks non-UTF-8 snapshots binary and still detects equality" {
+    let store = HistoryStore {}
+    let binary: Vec<u8> = [255u8]
+    let old = store.record("a", binary, 1, .External, "") ?? 0
+    let new = save(mut store, "a", "text", 2)
+    let .Some(changed) = store.diff_summary(old, new) else { assert false; return }
+    let .Some(same) = store.diff_summary(old, old) else { assert false; return }
+    assert changed.binary && !changed.same && changed.added == 0 && changed.removed == 0
+    assert same.binary && same.same
+}
+
+test "unified timeline mixes sources newest-first and has stable timestamp ties" {
+    let store = HistoryStore {}
+    let first = save(mut store, "a", "old", 1000)
+    let second = save(mut store, "a", "new", 1000)
+    let _ = save(mut store, "other", "unrelated", 1300)
+    let local = store.snapshots("a")
+    let git: Vec<GitCommit> = [
+        commit("ccc", "Ada", "First", 1000),
+        commit("bbb", "Ada", "Tip", 1200),
+        commit("aaa", "Bob", "Tied", 1000),
+        commit("000", "Eve", "Old", 800),
+    ]
+    let rows = merge_timeline(local, git, .All, "", 1240)
+    assert rows.len() == 6
+    assert rows[0].item == .GitCommit(git[1].clone()) && rows[0].relative_time == "just now"
+    assert local[0].id == second && rows[1].item == .LocalHistory(local[0].clone())
+    assert local[1].id == first && rows[2].item == .LocalHistory(local[1].clone())
+    assert rows[2].relative_time == "4m ago"
+    assert rows[3].item == .GitCommit(git[2].clone())
+    assert rows[4].item == .GitCommit(git[0].clone())
+    assert rows[5].item == .GitCommit(git[3].clone())
+    git.reverse()
+    assert merge_timeline(local, git, .All, "", 1240) == rows
+}
+
+test "timeline source filters compose with case-insensitive text search" {
+    let store = HistoryStore {}
+    let _ = store.record_text("a.blood", "changed", 500, .BeforeRefactor, "Parser work")
+    let _ = store.record_text("a.blood", "manual", 600, .Manual, "Pinned")
+    let local = store.snapshots("a.blood")
+    let git = [commit("a0f0", "Nora", "Update parser", 700), commit("f99", "Lin", "Rename", 800)]
+    assert merge_timeline(local, git, .All, "PARSER", 900).len() == 2
+    assert merge_timeline(local, git, .LocalOnly, "PARSER", 900).len() == 1
+    assert merge_timeline(local, git, .GitOnly, "PARSER", 900).len() == 1
+    assert merge_timeline(local, git, .LocalOnly, "BEFORE REFACTOR", 900).len() == 1
+    assert merge_timeline(local, git, .LocalOnly, ".BLOOD", 900).len() == 2
+    assert merge_timeline(local, git, .GitOnly, "nORA", 900).len() == 1
+    assert merge_timeline(local, git, .GitOnly, "F99", 900).len() == 1
+    assert merge_timeline(local, git, .GitOnly, "pinned", 900).len() == 0
+    assert merge_timeline(local, git, .All, "missing", 900).len() == 0
+}
+
+test "relative time handles unit boundaries and future or extreme timestamps" {
+    let now: i64 = 300_000
+    assert relative_time(now + 1, now) == "just now"
+    assert relative_time(now - 59, now) == "just now"
+    assert relative_time(now - 60, now) == "1m ago"
+    assert relative_time(now - 240, now) == "4m ago"
+    assert relative_time(now - 3599, now) == "59m ago"
+    assert relative_time(now - 3600, now) == "1h ago"
+    assert relative_time(now - 7200, now) == "2h ago"
+    assert relative_time(now - 86400, now) == "1d ago"
+    assert relative_time(now - 259200, now) == "3d ago"
+    assert relative_time(i64.MAX, i64.MIN) == "just now"
+    assert relative_time(i64.MIN, i64.MAX).ends_with("d ago")
+}
+
+test "index round trips escapes signed timestamps sources and the full unsigned hash" {
+    let store = HistoryStore {}
+    let path = "C:\\répertoire\\file.txt"
+    let label = "Quoted \"name\"\nwith a tab\tand λ"
+    let first = store.record_text(path, "hello", -2, .BeforeRefactor, label) ?? 0
+    let second = store.record_text(path, "", 0, .Manual, "Empty") ?? 0
+    let third = store.record_text("other", "payload", 2, .External, "Imported") ?? 0
+    let fourth = save(mut store, "from-save", "a", 4)
+    assert store.restore(first).is_some()
+    let raw = store.serialize_index()
+    assert !raw.contains("payload")
+    let .Some(index) = deserialize_index(raw) else { assert false; return }
+    assert index.len() == 4
+    assert index[0].id == second && index[0].source == .Manual
+    assert index[1].id == third && index[1].source == .External
+    assert index[2].id == fourth && index[2].source == .Save
+    let all = store.snapshots(path)
+    assert index[3] == all[1] && index[3].source == .BeforeRefactor
+    assert index[3].path == path && index[3].label == label && index[3].timestamp_s == -2
+    assert index[3].content_hash == 11831194018420276491u64
+}
+
+test "index rejects malformed JSON wrong schema and unsupported versions" {
+    let store = HistoryStore {}
+    assert deserialize_index(store.serialize_index()) == .Some(Vec.new<Snapshot>())
+    for raw in ["", "{", "[]", "null", "{}", "{\"version\":1,\"entries\":{}}",
+        "{\"version\":2,\"entries\":[]}", "{\"version\":1,\"entries\":[{}]}",
+        "{\"version\":1,\"entries\":[]} false", "{\"version\":1,\"entries\":[]} {}"] {
+        assert deserialize_index(raw).is_none()
+    }
+}
+
+test "index rejects invalid fields and duplicate or zero IDs atomically" {
+    let item = "{\"id\":1,\"path\":\"a\",\"timestamp_s\":0,\"source\":\"Save\",\"label\":\"\",\"size_bytes\":1,\"content_hash\":2}"
+    let index = "{\"version\":1,\"entries\":[${item}]}"
+    assert deserialize_index(index).is_some()
+    assert deserialize_index("{\"version\":1,\"entries\":[${item},${item}]}").is_none()
+    assert deserialize_index(index.replace("\"id\":1", "\"id\":0")).is_none()
+    assert deserialize_index(index.replace("\"path\":\"a\"", "\"path\":\"\"")).is_none()
+    assert deserialize_index(index.replace("\"Save\"", "\"Unknown\"")).is_none()
+    assert deserialize_index(index.replace("\"size_bytes\":1", "\"size_bytes\":-1")).is_none()
+    assert deserialize_index(index.replace("\"content_hash\":2", "\"content_hash\":18446744073709551616")).is_none()
+}

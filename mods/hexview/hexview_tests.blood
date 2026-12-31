@@ -1,0 +1,481 @@
+/// Native test suite for `aorta.hexview`.
+namespace aorta.hexview
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn make_bytes(xs: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(xs.len())
+    b.push_bytes(xs)
+    b
+}
+
+test "all exported types satisfy std.Storable" {
+    needs_storable<Nibble>()
+    needs_storable<FocusPane>()
+    needs_storable<Endianness>()
+    needs_storable<HexCase>()
+    needs_storable<NavAction>()
+    needs_storable<ByteRange>()
+    needs_storable<Viewport>()
+    needs_storable<DirtyEntry>()
+    needs_storable<EditOp>()
+    needs_storable<FormatOptions>()
+    needs_storable<FormattedRow>()
+    needs_storable<HitTarget>()
+    needs_storable<ColumnLayout>()
+    needs_storable<HexViewState>()
+    needs_storable<HexBuffer>()
+    needs_storable<InspectorValue>()
+    needs_storable<InspectorField>()
+}
+
+test "row formatting produces offset, grouped hex, printable ASCII, and line text" {
+    let sample = b"Hello, World!\x00\x7F\xFFAB"
+    let opts = FormatOptions {}
+    let r0 = format_row(sample, 0u64, opts, 0u16, 0u16, 0u16, 0i32)
+    assert r0.offset_text == "00000000"
+    assert r0.len == 16u64
+    assert r0.hex_text == "48 65 6C 6C 6F 2C 20 57  6F 72 6C 64 21 00 7F FF"
+    assert r0.ascii_text == "Hello, World!..."
+    assert r0.line_text == "00000000  48 65 6C 6C 6F 2C 20 57  6F 72 6C 64 21 00 7F FF  |Hello, World!...|"
+    assert r0.cursor_col == 0i32
+
+    // Partial trailing row pads hex and ASCII cleanly
+    let r1 = format_row(sample, 1u64, opts, 0b10u16, 0b11u16, 0b01u16, -1i32)
+    assert r1.offset_text == "00000010"
+    assert r1.len == 2u64
+    assert r1.hex_text == "41 42                                           "
+    assert r1.ascii_text == "AB              "
+    assert r1.dirty_mask == 0b10u16
+    assert r1.selection_mask == 0b11u16
+    assert r1.match_mask == 0b01u16
+    assert r1.cursor_col == -1i32
+
+    // Lowercase option
+    let r_lo = format_row(sample, 1u64, FormatOptions { hex_case: .Lower, group_split: false, ascii_frame: false }, 0u16, 0u16, 0u16, -1i32)
+    assert r_lo.offset_text == "00000010"
+    assert r_lo.hex_text.len() == 47u64
+    assert r_lo.line_text == "00000010  41 42                                            AB              "
+}
+
+test "format_row_into matches format_row line_text" {
+    let sample = "0123456789ABCDEFxyz"
+    let opts = FormatOptions {}
+    let b = std.text.Builder.with_capacity(128u64)
+    format_row_into(mut b, sample, 0u64, opts)
+    let line0 = b.finish()
+    assert line0 == format_row(sample, 0u64, opts, 0u16, 0u16, 0u16, -1i32).line_text
+
+    let b2 = std.text.Builder.with_capacity(128u64)
+    format_row_into(mut b2, sample, 1u64, opts)
+    let line1 = b2.finish()
+    assert line1 == format_row(sample, 1u64, opts, 0u16, 0u16, 0u16, -1i32).line_text
+}
+
+test "empty buffer handles row counts, viewport, navigation, and inspector safely" {
+    let empty: [u8] = b""
+    assert row_count(0u64) == 0u64
+    assert row_count(1u64) == 1u64
+    assert row_count(16u64) == 1u64
+    assert row_count(17u64) == 2u64
+
+    let s = HexViewState.with_viewport(4u64)
+    let rows = format_visible_rows(empty, s)
+    assert rows.is_empty()
+    assert s.navigate(.Down, 0u64, false) == 0u64
+    assert s.selection_range(0u64) is .None
+
+    let info = inspect_at(empty, 0u64, .Little)
+    assert info.remaining == 0u64
+    assert info.u8_val is .None
+    assert info.u64_val is .None
+    assert info.utf8_scalar is .None
+    assert info.binary_bits == ""
+
+    let buf = std.bytes.Bytes.new()
+    assert !s.write_byte(mut buf, 0x41u8)
+    assert !s.write_hex_nibble(mut buf, 0xAu8)
+}
+
+test "cursor navigation, nibble stepping, viewport scrolling, and selection ranges" {
+    let total = 256u64 // 16 rows
+    let s = HexViewState.with_viewport(4u64)
+
+    assert s.cursor == 0u64
+    assert s.nibble is .High
+    assert s.navigate(.NextNibble, total, false) == 0u64
+    assert s.nibble is .Low
+    assert s.navigate(.NextNibble, total, false) == 1u64
+    assert s.nibble is .High
+    assert s.navigate(.PrevNibble, total, false) == 0u64
+    assert s.nibble is .Low
+    assert s.navigate(.PrevNibble, total, false) == 0u64
+    assert s.nibble is .High
+
+    // Arrow down / right / RowEnd / RowHome
+    assert s.navigate(.Down, total, false) == 16u64
+    assert s.navigate(.Right, total, false) == 17u64
+    assert s.navigate(.RowEnd, total, false) == 31u64
+    assert s.navigate(.RowHome, total, false) == 16u64
+
+    // PageDown scrolls viewport automatically
+    assert s.navigate(.PageDown, total, false) == 80u64
+    assert s.viewport.scroll_row >= 2u64
+    assert s.viewport.scroll_row <= 5u64
+
+    // GotoOffset beyond EOF clamps to last byte
+    assert s.navigate(.GotoOffset(9999u64), total, false) == 255u64
+    assert s.viewport.scroll_row == 12u64
+
+    // DocStart resets to 0
+    assert s.navigate(.DocStart, total, false) == 0u64
+    assert s.viewport.scroll_row == 0u64
+
+    // Selection extension forward and backward
+    let _ = s.navigate(.Right, total, true)
+    let _ = s.navigate(.Right, total, true)
+    let _ = s.navigate(.Right, total, true)
+    assert s.selection_range(total) == .Some(ByteRange { start: 0u64, end: 4u64 })
+
+    // Unshifted motion clears selection
+    let _ = s.navigate(.GotoOffset(10u64), total, false)
+    assert s.selection_range(total) is .None
+
+    // Backward selection extension
+    let _ = s.navigate(.Left, total, true)
+    let _ = s.navigate(.Left, total, true)
+    assert s.selection_range(total) == .Some(ByteRange { start: 8u64, end: 11u64 })
+
+    // Row selection mask matches columns 8..10
+    assert range_row_mask(s.selection_range(total), 0u64) == 0b0000_0111_0000_0000u16
+    assert range_row_mask(s.selection_range(total), 1u64) == 0u16
+}
+
+test "hex nibble editing, ASCII editing, sparse dirty tracking, and undo/redo" {
+    let buf = make_bytes(b"0123456789ABCDEF")
+    let s = HexViewState.new()
+
+    // Edit byte 0 ('0' = 0x30) -> high nibble 0xA => 0xA0, low nibble 0x5 => 0xA5
+    assert s.type_hex_char(mut buf, 65u8) // 'A'
+    assert buf.byte(0u64) == 0xA0u8
+    assert s.cursor == 0u64
+    assert s.nibble is .Low
+    assert s.is_byte_dirty(0u64)
+    assert s.dirty_count() == 1u64
+
+    assert s.type_hex_char(mut buf, 53u8) // '5'
+    assert buf.byte(0u64) == 0xA5u8
+    assert s.cursor == 1u64
+    assert s.nibble is .High
+
+    // Reject non-hex char
+    assert !s.type_hex_char(mut buf, 90u8) // 'Z'
+
+    // ASCII edit at offset 1
+    assert s.write_ascii_byte(mut buf, 0x58u8) // 'X'
+    assert buf.byte(1u64) == 0x58u8
+    assert s.cursor == 2u64
+    assert s.row_dirty_mask(0u64) == 0b11u16
+
+    // Undo ASCII edit -> byte 1 reverts to '1' (0x31), dirty count drops to 1
+    assert s.undo(mut buf)
+    assert buf.byte(1u64) == 0x31u8
+    assert !s.is_byte_dirty(1u64)
+    assert s.dirty_count() == 1u64
+    assert s.cursor == 1u64
+
+    // Undo low nibble -> byte 0 back to 0xA0
+    assert s.undo(mut buf)
+    assert buf.byte(0u64) == 0xA0u8
+    assert s.cursor == 0u64
+    assert s.nibble is .Low
+
+    // Undo high nibble -> byte 0 back to 0x30, buffer is completely clean!
+    assert s.undo(mut buf)
+    assert buf.byte(0u64) == 0x30u8
+    assert !s.is_dirty()
+    assert s.dirty_count() == 0u64
+    assert s.nibble is .High
+
+    // Redo all three edits
+    assert s.redo(mut buf)
+    assert buf.byte(0u64) == 0xA0u8
+    assert s.redo(mut buf)
+    assert buf.byte(0u64) == 0xA5u8
+    assert s.redo(mut buf)
+    assert buf.byte(1u64) == 0x58u8
+    assert !s.redo(mut buf)
+    assert s.dirty_count() == 2u64
+
+    // Editing byte back to original baseline automatically clears dirty flag
+    let _ = s.navigate(.GotoOffset(1u64), buf.len(), false)
+    assert s.write_byte(mut buf, 0x31u8)
+    assert !s.is_byte_dirty(1u64)
+    assert s.dirty_count() == 1u64
+
+    // Grouped multi-byte write and fill_selection undo atomically
+    let written = s.write_bytes(mut buf, 4u64, b"TEST")
+    assert written == 4u64
+    assert buf.view_range(4u64, 8u64) == b"TEST"
+    assert s.dirty_count() == 5u64
+    assert s.undo(mut buf)
+    assert buf.view_range(4u64, 8u64) == b"4567"
+    assert s.dirty_count() == 1u64
+
+    s.set_selection(2u64, 5u64, buf.len())
+    assert s.fill_selection(mut buf, 0xFFu8) == 3u64
+    assert buf.byte(2u64) == 0xFFu8
+    assert buf.byte(4u64) == 0xFFu8
+    assert s.undo(mut buf)
+    assert buf.byte(2u64) == 0x32u8
+    assert buf.byte(4u64) == 0x34u8
+
+    // mark_saved resets baseline
+    s.mark_saved()
+    assert !s.is_dirty()
+}
+
+test "undo stack respects max_undo bound" {
+    let buf = make_bytes(b"00000000")
+    let s = HexViewState { max_undo: 3u64 }
+    for i in 0..6u8 {
+        let _ = s.navigate(.GotoOffset(0u64), buf.len(), false)
+        assert s.write_byte(mut buf, i + 1u8)
+    }
+    assert s.undo_group_count() == 3u64
+    assert buf.byte(0u64) == 6u8
+    assert s.undo(mut buf)
+    assert buf.byte(0u64) == 5u8
+    assert s.undo(mut buf)
+    assert buf.byte(0u64) == 4u8
+    assert s.undo(mut buf)
+    assert buf.byte(0u64) == 3u8
+    assert !s.undo(mut buf)
+}
+
+test "data inspector decodes integers, floats, UTF-8, and binary in LE and BE" {
+    let buf = std.bytes.Bytes.new()
+    // Bytes 0..8: 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x80
+    buf.push_bytes([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x80u8])
+    let le = inspect_at(buf.view_of(), 0u64, .Little)
+    assert le.u8_val == .Some(0x01u8)
+    assert le.i8_val == .Some(1i8)
+    assert le.u16_val == .Some(0x0201u16)
+    assert le.i16_val == .Some(0x0201i16)
+    assert le.u32_val == .Some(0x0403_0201u32)
+    assert le.i32_val == .Some(0x0403_0201i32)
+    assert le.u64_val == .Some(0x8007_0605_0403_0201u64)
+    assert le.i64_val == .Some(0x8007_0605_0403_0201u64.to_i64())
+    assert le.binary_bits == "00000001"
+    assert le.utf8_scalar == .Some(1u32)
+
+    let be = inspect_at(buf.view_of(), 0u64, .Big)
+    assert be.u16_val == .Some(0x0102u16)
+    assert be.u32_val == .Some(0x0102_0304u32)
+    assert be.u64_val == .Some(0x0102_0304_0506_0780u64)
+
+    // Signed negative i8 / i16
+    let neg = inspect_at(buf.view_of(), 7u64, .Little)
+    assert neg.u8_val == .Some(0x80u8)
+    assert neg.i8_val == .Some(-128i8)
+    assert neg.u16_val is .None
+    assert neg.binary_bits == "10000000"
+    assert neg.utf8_scalar is .None
+
+    // IEEE-754 f32 (1.5) and f64 (-2.25)
+    let fbuf = std.bytes.Bytes.new()
+    fbuf.push_u32_le(0x3FC0_0000u32) // 1.5f32
+    fbuf.push_u64_be(0xC002_0000_0000_0000u64) // -2.25f64
+    let fi_le = inspect_at(fbuf.view_of(), 0u64, .Little)
+    match fi_le.f32_val {
+        .Some(v) => assert v.to_bits() == 0x3FC0_0000u32,
+        .None => assert false,
+    }
+    assert format_f32_value(std.f32.from_bits(0x3FC0_0000u32)) == "1.5"
+    let fi_be = inspect_at(fbuf.view_of(), 4u64, .Big)
+    match fi_be.f64_val {
+        .Some(v) => assert v.to_bits() == 0xC002_0000_0000_0000u64,
+        .None => assert false,
+    }
+    assert format_f64_value(std.f64.from_bits(0xC002_0000_0000_0000u64)) == "-2.25"
+
+    // Special float labels
+    assert format_f32_value(std.f32.from_bits(0x7FC0_0000u32)) == "NaN"
+    assert format_f32_value(std.f32.from_bits(0x7F80_0000u32)) == "+Infinity"
+    assert format_f32_value(std.f32.from_bits(0xFF80_0000u32)) == "-Infinity"
+    assert format_f64_value(std.f64.from_bits(0x7FF8_0000_0000_0000u64)) == "NaN"
+
+    // UTF-8 multi-byte scalar (EUR sign U+20AC = E2 82 AC) and invalid overlong/surrogate
+    let u = inspect_at(b"\xE2\x82\xAC", 0u64, .Little)
+    assert u.utf8_scalar == .Some(0x20ACu32)
+    assert u.utf8_len == 3u64
+    assert u.utf8_text == "€"
+    assert decode_utf8_at(b"\xC0\xAF", 0u64) is .None // overlong
+    assert decode_utf8_at(b"\xED\xA0\x80", 0u64) is .None // surrogate
+    assert decode_utf8_at(b"\x80", 0u64) is .None // stray continuation
+
+    // Formatted inspector fields include all 12 rows
+    let fields = format_inspector_fields(u)
+    assert fields.len() == 12u64
+    assert fields[0u64].label == "Binary (8b)"
+    assert fields[11u64].value == "U+20AC '€'"
+}
+
+test "hex pattern parser, goto offset parser, column layout hit-testing, and status summary" {
+    let p = parse_hex_pattern("0x4D 5a_00,ff")
+    assert p == .Some([0x4Du8, 0x5Au8, 0x00u8, 0xFFu8])
+    assert parse_hex_pattern("") is .None
+    assert parse_hex_pattern("ABC") is .None
+    assert parse_hex_pattern("ZZ") is .None
+
+    assert parse_goto_offset("0") == .Some(0u64)
+    assert parse_goto_offset("  1024  ") == .Some(1024u64)
+    assert parse_goto_offset("0x1A_00") == .Some(0x1A00u64)
+    assert parse_goto_offset("$$ff") == .Some(255u64)
+    assert parse_goto_offset("20h") == .Some(32u64)
+    assert parse_goto_offset("nope") is .None
+    assert parse_goto_offset("") is .None
+
+    let layout = compute_column_layout(1024u64, FormatOptions {})
+    assert layout.offset_start == 0u64
+    assert layout.offset_end == 8u64
+    assert layout.hex_start == 10u64
+    assert layout.hex_end == 58u64
+    assert layout.ascii_start == 61u64
+    assert layout.ascii_end == 77u64
+    assert layout.total_chars == 78u64
+    assert hit_test_char_col(layout, 3u64) == .Offset
+    assert hit_test_char_col(layout, 10u64) == .HexByte { col: 0u64, nibble: .High }
+    assert hit_test_char_col(layout, 11u64) == .HexByte { col: 0u64, nibble: .Low }
+    assert hit_test_char_col(layout, 12u64) == .None
+    assert hit_test_char_col(layout, 34u64) == .None // group gap
+    assert hit_test_char_col(layout, 35u64) == .HexByte { col: 8u64, nibble: .High }
+    assert hit_test_char_col(layout, 61u64) == .AsciiByte { col: 0u64 }
+    assert hit_test_char_col(layout, 76u64) == .AsciiByte { col: 15u64 }
+
+    let s = HexViewState.new()
+    s.cursor = 0x10u64
+    let _ = s.toggle_endianness()
+    assert status_summary(s, 256u64) == "Offset 0x00000010 (16) | BE | HEX:HI"
+}
+
+test "byte and ASCII search forward, backward, wrapping, and find-all" {
+    let hay = b"abcXYZ123XYZ456XYZabc"
+    assert find_next(hay, 0u64, b"XYZ", false) == .Some(3u64)
+    assert find_next(hay, 4u64, b"XYZ", false) == .Some(9u64)
+    assert find_next(hay, 16u64, b"XYZ", false) is .None
+    assert find_next(hay, 16u64, b"XYZ", true) == .Some(3u64)
+
+    assert find_prev(hay, 20u64, b"XYZ", false) == .Some(15u64)
+    assert find_prev(hay, 14u64, b"XYZ", false) == .Some(9u64)
+    assert find_prev(hay, 2u64, b"XYZ", false) is .None
+    assert find_prev(hay, 2u64, b"XYZ", true) == .Some(15u64)
+
+    assert find_ascii_next(hay, 0u64, "123", false) == .Some(6u64)
+    assert find_ascii_prev(hay, 20u64, "123", false) == .Some(6u64)
+
+    let all = find_all_offsets(hay, b"XYZ", 10u64)
+    assert all == [3u64, 9u64, 15u64]
+    let capped = find_all_offsets(hay, b"XYZ", 2u64)
+    assert capped == [3u64, 9u64]
+
+    // State-integrated search moves cursor and sets highlight match
+    let s = HexViewState.with_viewport(2u64)
+    assert s.search_next(hay, b"XYZ", true) == .Some(3u64)
+    assert s.cursor == 3u64
+    assert s.search_match == .Some(ByteRange { start: 3u64, end: 6u64 })
+    assert s.search_prev(hay, b"XYZ", true) == .Some(15u64)
+    assert s.cursor == 15u64
+    s.clear_search()
+    assert s.search_match is .None
+}
+
+test "backward search across 64 KiB chunk boundary and overlapping needles" {
+    let size = 140000u64
+    let buf = std.bytes.Bytes.zeroed(size)
+    // Place needle straddling the 65536 chunk boundary
+    let boundary_off = 65534u64
+    let pat = b"BOUNDARY"
+    buf.copy_from_slice(boundary_off, pat, 0u64, pat.len())
+    assert find_prev(buf.view_of(), size - 1u64, pat, false) == .Some(boundary_off)
+    assert find_prev(buf.view_of(), boundary_off - 1u64, pat, false) is .None
+
+    // Overlapping pattern: "AAAA" inside "AAAAAA" has starts at 0, 1, 2
+    let ov = b"AAAAAA"
+    assert find_prev(ov, 5u64, b"AAAA", false) == .Some(2u64)
+    assert find_prev(ov, 1u64, b"AAAA", false) == .Some(1u64)
+    assert find_prev(ov, 0u64, b"AAAA", false) == .Some(0u64)
+}
+
+test "HexBuffer convenience wrapper, pane toggle, and undo after mark_saved" {
+    let hb = HexBuffer.from_slice(b"abcdef")
+    assert hb.len() == 6u64
+    assert !hb.is_empty()
+    assert hb.state.toggle_pane() == .Ascii
+    assert status_summary(hb.state, hb.len()) == "Offset 0x00000000 (0) | LE | ASCII"
+
+    assert hb.state.write_byte(mut hb.data, 0x5Au8) // 'Z'
+    assert hb.view() == b"Zbcdef"
+    hb.state.mark_saved()
+    assert !hb.state.is_dirty()
+
+    // Undoing past mark_saved makes the byte dirty relative to the saved baseline
+    assert hb.state.undo(mut hb.data)
+    assert hb.view() == b"abcdef"
+    assert hb.state.is_dirty()
+    assert hb.state.dirty_count() == 1u64
+    assert hb.state.is_byte_dirty(0u64)
+}
+
+test "1 MiB buffer virtualized row rendering and SIMD search performance" {
+    provide { std.sys.Clock.Live } {
+        let size = 1048576u64 // 1 MiB
+        let buf = std.bytes.Bytes.zeroed(size)
+        let target_off = 900123u64
+        let needle = b"AORTA_HEX_MAGIC!"
+        buf.copy_from_slice(target_off, needle, 0u64, needle.len())
+        let early_off = 1024u64
+        buf.copy_from_slice(early_off, needle, 0u64, needle.len())
+
+        let s = HexViewState.with_viewport(40u64)
+        let _ = s.navigate(.GotoOffset(target_off), size, false)
+
+        // Render 100 frames of 40 visible rows each (4,000 rows formatted, never cloning the 1 MiB buffer)
+        let t0 = std.sys.Clock.now()
+        let last_len = 0u64
+        for _ in 0..100u64 {
+            let rows = format_visible_rows(buf.view_of(), s)
+            assert rows.len() == 40u64
+            last_len = rows[0u64].line_text.len()
+        }
+        let render_ns = std.sys.Clock.now().saturating_sub(t0)
+        assert last_len == 78u64
+        // Generous wall-clock budget (1.5s) to stay rock-solid even on loaded CI machines
+        assert render_ns < 1_500_000_000u64
+
+        // Forward & backward search across 1 MiB
+        let t1 = std.sys.Clock.now()
+        let hit1 = find_next(buf.view_of(), 0u64, needle, false)
+        let hit2 = find_next(buf.view_of(), early_off + 1u64, needle, false)
+        let hit_prev = find_prev(buf.view_of(), size - 1u64, needle, false)
+        let hit_miss = find_next(buf.view_of(), 0u64, b"NO_SUCH_NEEDLE_ZZZ", false)
+        let search_ns = std.sys.Clock.now().saturating_sub(t1)
+
+        assert hit1 == .Some(early_off)
+        assert hit2 == .Some(target_off)
+        assert hit_prev == .Some(target_off)
+        assert hit_miss is .None
+        assert search_ns < 500_000_000u64
+
+        // Dirty tracking on a 1 MiB file remains sparse and fast
+        assert !s.is_dirty()
+        assert s.write_byte(mut buf, 0xCCu8)
+        assert s.dirty_count() == 1u64
+        let mid_rows = format_visible_rows(buf.view_of(), s)
+        let found_dirty = false
+        for i in 0..mid_rows.len() {
+            if mid_rows[i].dirty_mask != 0u16 { found_dirty = true }
+        }
+        assert found_dirty
+    }
+}

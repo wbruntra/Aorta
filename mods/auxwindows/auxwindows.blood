@@ -1,0 +1,968 @@
+/// Detached (floating auxiliary) editor windows, in the spirit of VS Code's auxiliary
+/// windows: a main window plus arbitrary floating windows that share the same buffers and
+/// the same LSP lifecycle. Pure owned state (`std.Storable`): no GUI windows are opened
+/// here. Mutating operations append declarative `WindowCommand`s; the host app performs
+/// the actual OS window calls and the LSP `didOpen`/`didChange`/`didClose` traffic.
+/// A buffer shown in several windows has ONE `BufferRefCount` entry: `didClose` (here
+/// `.ReleaseLspBuffer`) fires only when the last window stops showing it.
+namespace aorta.auxwindows
+
+/// Persisted layout format version.
+pub const LAYOUT_VERSION: u64 = 1
+/// The `kind` string of a persisted layout document.
+pub const LAYOUT_KIND: str = "aorta.auxwindows"
+/// Size bounds applied when a window is created or clamped.
+pub const MIN_WINDOW_WIDTH: i64 = 400
+pub const MIN_WINDOW_HEIGHT: i64 = 270
+/// Default size of a freshly detached auxiliary window.
+pub const DEFAULT_AUX_WIDTH: i64 = 800
+pub const DEFAULT_AUX_HEIGHT: i64 = 600
+/// Default tear-off threshold in pixels past the host window's edge.
+pub const DEFAULT_TEAR_OFF_THRESHOLD: i64 = 24
+/// Upper bound on a persisted layout document, in bytes.
+pub const MAX_LAYOUT_BYTES: u64 = 1_048_576
+
+/// Identity of an editor window. The main window is `WindowId.main()` (value 0);
+/// auxiliary windows take fresh ids 1, 2, ... from the manager and never reuse one.
+@derive(Copy, Eq)
+pub struct WindowId {
+    pub value: u64
+}
+
+pub fn WindowId.main() -> WindowId { WindowId { value: 0 } }
+pub fn WindowId.new(value: u64) -> WindowId { WindowId { value } }
+pub fn WindowId.is_main(id: WindowId) -> bool { id.value == 0 }
+
+/// A rectangle in screen coordinates. Coordinates may be negative: a monitor left of or
+/// above the primary display lives at negative X/Y on Windows and macOS.
+@derive(Copy, Eq)
+pub struct WindowBounds {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub maximized: bool = false
+}
+
+pub fn WindowBounds.right(b: WindowBounds) -> i64 { b.x + b.w }
+pub fn WindowBounds.bottom(b: WindowBounds) -> i64 { b.y + b.h }
+pub fn WindowBounds.maximized_flag(b: WindowBounds) -> bool { b.maximized }
+
+/// Half-open point test in screen coordinates.
+pub fn WindowBounds.contains(b: WindowBounds, px: i64, py: i64) -> bool {
+    b.w > 0 && b.h > 0 && px >= b.x && py >= b.y && px < b.x + b.w && py < b.y + b.h
+}
+
+/// True when the two rectangles overlap with positive area.
+pub fn WindowBounds.intersects(a: WindowBounds, b: WindowBounds) -> bool {
+    a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
+        && a.x + a.w > b.x && a.y + a.h > b.y
+        && a.x < b.x + b.w && a.y < b.y + b.h
+}
+
+/// One connected display, in screen coordinates (negative origin allowed).
+@derive(Copy, Eq)
+pub struct Monitor {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+}
+
+pub fn Monitor.bounds(m: Monitor) -> WindowBounds {
+    WindowBounds { x: m.x, y: m.y, w: m.w, h: m.h, maximized: false }
+}
+
+/// The kinds of declarative command a mutating operation can leave in the log. The host
+/// executes them in order; this module never touches the OS itself.
+@derive(Copy, Eq)
+pub enum WindowCommandKind {
+    CreateOsWindow
+    CloseOsWindow
+    FocusOsWindow
+    SyncBufferRev
+    OpenLspBuffer
+    ChangeLspBuffer
+    ReleaseLspBuffer
+}
+
+/// Buffer commands carry the shared id and revision. LSP actions apply once per
+/// buffer, independent of the number of per-window SyncBufferRev actions. Only
+/// CreateOsWindow carries bounds.
+@derive(Copy, Eq)
+pub struct WindowCommand {
+    pub kind: WindowCommandKind
+    pub window: WindowId
+    pub buf_id: u64 = 0
+    pub revision: u64 = 0
+    pub bounds: WindowBounds = WindowBounds { x: 0, y: 0, w: 0, h: 0 }
+}
+
+/// One editor window (main or auxiliary): its bounds, the shared buffer ids it shows in
+/// tab order, its active tab and presentation flags.
+pub struct EditorWindow {
+    pub id: WindowId
+    pub bounds: WindowBounds
+    pub tab_order: Vec<u64> = []
+    pub active_tab: Option<u64> = .None
+    pub always_on_top: bool = false
+    pub title: str = ""
+    /// Focus-recency stamp from the manager's clock; larger means more recent.
+    pub last_focus_clock: u64 = 0
+}
+
+/// Shared ownership record for one buffer: in how many windows it is shown, its current
+/// revision, and whether its single LSP lifecycle is open. There is at most one entry
+/// per buffer id, however many windows show it.
+@derive(Copy, Eq)
+pub struct BufferRefCount {
+    pub buf_id: u64
+    pub count: u64 = 0
+    pub revision: u64 = 0
+    pub lsp_open: bool = false
+}
+
+/// The multi-window coordinator: the main window (`WindowId(0)`), auxiliary windows,
+/// shared buffer refcounts, an MRU focus order and the pending `WindowCommand` log.
+/// Plain owned data, so it satisfies `std.Storable` and fits the app's `S`.
+pub struct WindowManager {
+    windows: Vec<EditorWindow> = []
+    buffers: Map<u64, BufferRefCount> = Map.new()
+    commands: Vec<WindowCommand> = []
+    next_id: u64 = 1
+    focused: Option<WindowId> = .None
+    focus_clock: u64 = 0
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// Smallest size a window may keep on a given monitor (the monitor wins when smaller).
+priv fn clamped_size(w: i64, h: i64, monitor_w: i64, monitor_h: i64) -> (i64, i64) {
+    let want_w = max_i64(w, MIN_WINDOW_WIDTH)
+    let want_h = max_i64(h, MIN_WINDOW_HEIGHT)
+    let out_w = if monitor_w > 0 { min_i64(want_w, monitor_w) } else { want_w }
+    let out_h = if monitor_h > 0 { min_i64(want_h, monitor_h) } else { want_h }
+    (out_w, out_h)
+}
+
+/// Clamp `bounds` fully inside the best connected monitor, so a detached window never
+/// spawns off-screen. The monitor containing the window's centre wins; otherwise the
+/// monitor with the largest overlap area, then the nearest centre. Negative monitor
+/// origins (secondary displays left of/above the primary) are honoured. With no
+/// monitors the bounds are only size-normalised. The `maximized` flag is preserved.
+pub fn clamp_to_monitors(bounds: WindowBounds, monitors: Vec<Monitor>) -> WindowBounds {
+    let usable: Vec<Monitor> = []
+    for m in monitors {
+        if m.w > 0 && m.h > 0 { usable.push(m) }
+    }
+    if usable.is_empty() {
+        let (w, h) = clamped_size(bounds.w, bounds.h, 0, 0)
+        return WindowBounds { x: bounds.x, y: bounds.y, w, h, maximized: bounds.maximized }
+    }
+    let cx = bounds.x.saturating_add(bounds.w / 2)
+    let cy = bounds.y.saturating_add(bounds.h / 2)
+    let pick: Option<Monitor> = .None
+    let pick_area: i64 = -1
+    let pick_dist: i64 = 0
+    let i: u64 = 0
+    while i < usable.len() {
+        let m = usable[i]
+        let inside = cx >= m.x && cy >= m.y && cx < m.x + m.w && cy < m.y + m.h
+        let left = max_i64(bounds.x, m.x)
+        let top = max_i64(bounds.y, m.y)
+        let right = min_i64(bounds.x.saturating_add(bounds.w), m.x + m.w)
+        let bottom = min_i64(bounds.y.saturating_add(bounds.h), m.y + m.h)
+        let area = if right > left && bottom > top { (right - left) * (bottom - top) } else { 0 }
+        let dx = (m.x + m.w / 2).saturating_sub(cx)
+        let dy = (m.y + m.h / 2).saturating_sub(cy)
+        let dist = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+        let better = match pick {
+            .None => true
+            .Some(pm) => {
+                let chosen_inside = cx >= pm.x && pm.y <= cy && cy < pm.y + pm.h && cx < pm.x + pm.w
+                if inside && !chosen_inside { true }
+                else if inside == chosen_inside && area > pick_area { true }
+                else if inside == chosen_inside && area == pick_area && dist < pick_dist { true }
+                else { false }
+            }
+        }
+        if better {
+            pick = .Some(m)
+            pick_area = area
+            pick_dist = dist
+        }
+        i += 1
+    }
+    let m = pick ?? usable[0]
+    let (w, h) = clamped_size(bounds.w, bounds.h, m.w, m.h)
+    let max_x = m.x + m.w - w
+    let max_y = m.y + m.h - h
+    let x = if w >= m.w { m.x } else { min_i64(max_i64(bounds.x, m.x), max_x) }
+    let y = if h >= m.h { m.y } else { min_i64(max_i64(bounds.y, m.y), max_y) }
+    WindowBounds { x, y, w, h, maximized: bounds.maximized }
+}
+
+priv fn clamp_drop(wanted: WindowBounds, monitors: Vec<Monitor>) -> WindowBounds {
+    for m in monitors.view_of() {
+        if m.bounds().contains(wanted.x, wanted.y) { return clamp_to_monitors(wanted, [m]) }
+    }
+    clamp_to_monitors(wanted, monitors)
+}
+
+/// True when a tab drag at (`drag_x`, `drag_y`) has left the host window by more than
+/// `threshold_px` pixels past an edge. Inside (or barely outside) the window: false.
+pub fn should_tear_off(drag_x: i64, drag_y: i64, window_bounds: WindowBounds, threshold_px: i64) -> bool {
+    if window_bounds.w <= 0 || window_bounds.h <= 0 { return false }
+    if window_bounds.contains(drag_x, drag_y) { return false }
+    let t = if threshold_px > 0 { threshold_px } else { 0 }
+    let dx = if drag_x < window_bounds.x {
+        window_bounds.x - drag_x
+    } else if drag_x >= window_bounds.x + window_bounds.w {
+        drag_x - (window_bounds.x + window_bounds.w) + 1
+    } else { 0 }
+    let dy = if drag_y < window_bounds.y {
+        window_bounds.y - drag_y
+    } else if drag_y >= window_bounds.y + window_bounds.h {
+        drag_y - (window_bounds.y + window_bounds.h) + 1
+    } else { 0 }
+    dx > t || dy > t
+}
+
+// --- Internal lookups ---------------------------------------------------------------------
+
+priv fn find_window(s: WindowManager, id: WindowId) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.windows.len() {
+        if s.windows[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn tab_index(w: EditorWindow, buf_id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < w.tab_order.len() {
+        if w.tab_order[i] == buf_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn emit(mut s: WindowManager, cmd: WindowCommand) {
+    s.commands.push(cmd)
+}
+
+priv fn cmd_new(kind: WindowCommandKind, window: WindowId) -> WindowCommand {
+    WindowCommand { kind, window }
+}
+
+priv fn cmd_buffer(kind: WindowCommandKind, window: WindowId, buf_id: u64, revision: u64) -> WindowCommand {
+    WindowCommand { kind, window, buf_id, revision }
+}
+
+/// Only genuine view additions/removals change ownership. A transfer to a new
+/// host keeps the same reference throughout, even when it is the last one.
+priv fn retain_buffer(mut s: WindowManager, id: WindowId, buf_id: u64) {
+    let record = s.buffers.lookup(buf_id) ?? BufferRefCount { buf_id }
+    if record.count == 0 {
+        emit(mut s, cmd_buffer(.OpenLspBuffer, id, buf_id, record.revision))
+    }
+    record.count += 1
+    record.lsp_open = true
+    s.buffers.insert(buf_id, record)
+    emit(mut s, cmd_buffer(.SyncBufferRev, id, buf_id, record.revision))
+}
+
+priv fn release_buffer(mut s: WindowManager, id: WindowId, buf_id: u64) {
+    let .Some(record) = s.buffers.lookup(buf_id) else { return }
+    record.count -= 1
+    record.lsp_open = record.count > 0
+    s.buffers.insert(buf_id, record)
+    if !record.lsp_open {
+        emit(mut s, cmd_buffer(.ReleaseLspBuffer, id, buf_id, record.revision))
+    }
+}
+
+/// The active tab a window should keep after the tab at `idx` (with id `removed`) leaves
+/// `before`: the right neighbour, else the left, else none -- unless another tab was
+/// active, which stays active.
+priv fn active_after_removal(before: Vec<u64>, idx: u64, active: Option<u64>, removed: u64) -> Option<u64> {
+    match active {
+        .Some(a) => {
+            if a != removed { return .Some(a) }
+        }
+        .None => return .None
+    }
+    if idx + 1 < before.len() { return .Some(before[idx + 1]) }
+    if idx > 0 { return .Some(before[idx - 1]) }
+    .None
+}
+
+priv fn take_tab(mut w: EditorWindow, idx: u64) {
+    let active = active_after_removal(w.tab_order, idx, w.active_tab, w.tab_order[idx])
+    let _ = w.tab_order.remove_copy(idx) ?? 0u64
+    w.active_tab = active
+}
+
+priv fn insert_tab(mut w: EditorWindow, index: u64, buf_id: u64) {
+    let at = if index < w.tab_order.len() { index } else { w.tab_order.len() }
+    try { w.tab_order.insert_copy(at, buf_id)? } catch { std.NotFound { .. } => () }
+    w.active_tab = .Some(buf_id)
+}
+
+/// Set focus (MRU clock included) and emit `.FocusOsWindow`. No-op returning false for
+/// an unknown window.
+priv fn set_focus(mut s: WindowManager, id: WindowId) -> bool {
+    let idx = match find_window(s, id) { .Some(i) => i, .None => return false }
+    s.focus_clock += 1
+    s.windows[idx].last_focus_clock = s.focus_clock
+    s.focused = .Some(id)
+    emit(mut s, cmd_new(.FocusOsWindow, id))
+    true
+}
+
+/// Remove a window record by index (no commands; callers emit them).
+priv fn drop_window_at(mut s: WindowManager, idx: u64) {
+    try { let _ = s.windows.remove(idx)? } catch { std.NotFound { .. } => () }
+}
+
+/// Close an auxiliary window that has become empty, emitting `.CloseOsWindow`. The main
+/// window is never auto-closed. If the closed window held focus, focus falls to the
+/// most-recent remaining window (then the main window). Returns true if it closed.
+priv fn maybe_close_empty_aux(mut s: WindowManager, id: WindowId) -> bool {
+    if id.is_main() { return false }
+    let idx = match find_window(s, id) { .Some(i) => i, .None => return false }
+    if s.windows[idx].tab_order.len() > 0 { return false }
+    s.close_window(id)
+}
+
+// --- Construction -------------------------------------------------------------------------
+
+/// A manager holding only the main window `WindowId(0)` at (0,0,1280,800), focused.
+pub fn WindowManager.new() -> WindowManager {
+    WindowManager.new_with(WindowBounds { x: 0, y: 0, w: 1280, h: 800 })
+}
+
+/// A manager whose main window has the given bounds (size-normalised).
+pub fn WindowManager.new_with(main_bounds: WindowBounds) -> WindowManager {
+    let s = WindowManager {}
+    let b = clamp_to_monitors(main_bounds, [])
+    let main = EditorWindow {
+        id: WindowId.main()
+        bounds: b
+        title: "Main Window"
+    }
+    s.windows.push(main)
+    s.focus_clock = 1
+    s.windows[0].last_focus_clock = 1
+    s.focused = .Some(WindowId.main())
+    s
+}
+
+// --- Window queries -----------------------------------------------------------------------
+
+pub fn WindowManager.window_count(s: WindowManager) -> u64 { s.windows.len() }
+
+pub fn WindowManager.aux_window_count(s: WindowManager) -> u64 {
+    if s.windows.len() > 0 { s.windows.len() - 1 } else { 0 }
+}
+
+pub fn WindowManager.contains_window(s: WindowManager, id: WindowId) -> bool {
+    find_window(s, id) is .Some(_)
+}
+
+pub fn WindowManager.window_ids(s: WindowManager) -> Vec<WindowId> {
+    let out: Vec<WindowId> = []
+    let i: u64 = 0
+    while i < s.windows.len() {
+        out.push(s.windows[i].id)
+        i += 1
+    }
+    out
+}
+
+pub fn WindowManager.get_window(s: WindowManager, id: WindowId) -> Option<EditorWindow> {
+    match find_window(s, id) {
+        .Some(i) => .Some(s.windows[i].clone())
+        .None => .None
+    }
+}
+
+pub fn WindowManager.main_window(s: WindowManager) -> Option<EditorWindow> {
+    s.get_window(WindowId.main())
+}
+
+pub fn WindowManager.bounds_of(s: WindowManager, id: WindowId) -> Option<WindowBounds> {
+    match find_window(s, id) {
+        .Some(i) => .Some(s.windows[i].bounds)
+        .None => .None
+    }
+}
+
+pub fn WindowManager.tab_order_of(s: WindowManager, id: WindowId) -> Vec<u64> {
+    match find_window(s, id) {
+        .Some(i) => s.windows[i].tab_order.clone()
+        .None => []
+    }
+}
+
+pub fn WindowManager.tab_count(s: WindowManager, id: WindowId) -> u64 {
+    match find_window(s, id) {
+        .Some(i) => s.windows[i].tab_order.len()
+        .None => 0
+    }
+}
+
+pub fn WindowManager.active_tab_of(s: WindowManager, id: WindowId) -> Option<u64> {
+    match find_window(s, id) {
+        .Some(i) => s.windows[i].active_tab
+        .None => .None
+    }
+}
+
+pub fn WindowManager.title_of(s: WindowManager, id: WindowId) -> str {
+    match find_window(s, id) {
+        .Some(i) => s.windows[i].title.clone()
+        .None => ""
+    }
+}
+
+pub fn WindowManager.is_always_on_top(s: WindowManager, id: WindowId) -> bool {
+    match find_window(s, id) {
+        .Some(i) => s.windows[i].always_on_top
+        .None => false
+    }
+}
+
+/// The focused window, if it still exists.
+pub fn WindowManager.focused_window(s: WindowManager) -> Option<WindowId> {
+    match s.focused {
+        .Some(id) => if find_window(s, id) is .Some(_) { .Some(id) } else { .None }
+        .None => .None
+    }
+}
+
+@derive(Copy)
+priv struct FocusEntry {
+    id: WindowId
+    clock: u64
+}
+
+/// Window ids ordered most-recently-focused first (ties keep creation order).
+pub fn WindowManager.mru_order(s: WindowManager) -> Vec<WindowId> {
+    let out: Vec<FocusEntry> = []
+    for w in s.windows.view_of() {
+        out.push(FocusEntry { id: w.id, clock: w.last_focus_clock })
+    }
+    out.sort_by(|a: FocusEntry, b: FocusEntry| -> std.Ordering {
+        if a.clock > b.clock { .Less }
+        else if a.clock < b.clock { .Greater }
+        else { .Equal }
+    })
+    let ids: Vec<WindowId> = []
+    for e in out.view_of() { ids.push(e.id) }
+    ids
+}
+
+/// The most recently focused live window.
+pub fn WindowManager.most_recent_window(s: WindowManager) -> Option<WindowId> {
+    let order = s.mru_order()
+    if order.len() == 0 { .None } else { .Some(order[0]) }
+}
+
+// --- Shared buffer / LSP queries ----------------------------------------------------------
+
+/// Windows currently showing `buf_id`, in window order. This is the refcount's source
+/// of truth made visible: the buffer (and its one LSP lifecycle) is shared by exactly
+/// these windows.
+pub fn WindowManager.windows_showing_buffer(s: WindowManager, buf_id: u64) -> Vec<WindowId> {
+    let out: Vec<WindowId> = []
+    let i: u64 = 0
+    while i < s.windows.len() {
+        if tab_index(s.windows[i], buf_id) is .Some(_) { out.push(s.windows[i].id) }
+        i += 1
+    }
+    out
+}
+
+/// How many windows show `buf_id` (0 for an unknown or fully closed buffer).
+pub fn WindowManager.buffer_ref_count(s: WindowManager, buf_id: u64) -> u64 {
+    match s.buffer_record(buf_id) {
+        .Some(r) => r.count
+        .None => 0
+    }
+}
+
+/// The shared ownership record for a known buffer, including its last revision.
+pub fn WindowManager.buffer_record(s: WindowManager, buf_id: u64) -> Option<BufferRefCount> {
+    s.buffers.lookup(buf_id)
+}
+
+pub fn WindowManager.buffer_revision(s: WindowManager, buf_id: u64) -> u64 {
+    match s.buffer_record(buf_id) {
+        .Some(r) => r.revision
+        .None => 0
+    }
+}
+
+pub fn WindowManager.is_lsp_open(s: WindowManager, buf_id: u64) -> bool {
+    match s.buffer_record(buf_id) {
+        .Some(r) => r.lsp_open
+        .None => false
+    }
+}
+
+// --- Commands -----------------------------------------------------------------------------
+
+/// Pending declarative commands, oldest first.
+pub fn WindowManager.commands(s: WindowManager) -> Vec<WindowCommand> {
+    s.commands.clone()
+}
+
+pub fn WindowManager.command_count(s: WindowManager) -> u64 { s.commands.len() }
+
+pub fn WindowManager.command_count_for(s: WindowManager, kind: WindowCommandKind) -> u64 {
+    let n: u64 = 0
+    for c in s.commands.view_of() {
+        if c.kind == kind { n += 1 }
+    }
+    n
+}
+
+pub fn WindowManager.has_command(s: WindowManager, kind: WindowCommandKind, window: WindowId, buf_id: u64) -> bool {
+    for c in s.commands.view_of() {
+        if c.kind == kind && c.window == window && c.buf_id == buf_id { return true }
+    }
+    false
+}
+
+pub fn WindowManager.last_command(s: WindowManager) -> Option<WindowCommand> {
+    if s.commands.len() == 0 { .None } else { .Some(s.commands[s.commands.len() - 1]) }
+}
+
+/// Drop the pending command log (after the host has executed it).
+pub fn WindowManager.clear_commands(mut s: WindowManager) {
+    s.commands.clear()
+}
+
+// --- Focus, titles, bounds ----------------------------------------------------------------
+
+/// Focus a live window, making it the most-recent in MRU order. Emits `.FocusOsWindow`.
+pub fn WindowManager.focus_window(mut s: WindowManager, id: WindowId) -> bool {
+    set_focus(mut s, id)
+}
+
+pub fn WindowManager.set_always_on_top(mut s: WindowManager, id: WindowId, on_top: bool) -> bool {
+    match find_window(s, id) {
+        .Some(i) => { s.windows[i].always_on_top = on_top; true }
+        .None => false
+    }
+}
+
+pub fn WindowManager.set_title(mut s: WindowManager, id: WindowId, title: str) -> bool {
+    match find_window(s, id) {
+        .Some(i) => { s.windows[i].title = title.clone(); true }
+        .None => false
+    }
+}
+
+/// Move/resize a window, clamped onto the given monitors.
+pub fn WindowManager.set_bounds(mut s: WindowManager, id: WindowId, bounds: WindowBounds, monitors: Vec<Monitor>) -> bool {
+    match find_window(s, id) {
+        .Some(i) => { s.windows[i].bounds = clamp_to_monitors(bounds, monitors); true }
+        .None => false
+    }
+}
+
+// --- Tabs and shared buffers ---------------------------------------------------------------
+
+/// Publish each new revision once to LSP and once per view. Duplicate or stale
+/// notifications and edits to closed buffers have no side effects.
+pub fn WindowManager.sync_buffer_revision(mut s: WindowManager, buf_id: u64, revision: u64) -> bool {
+    let .Some(record) = s.buffer_record(buf_id) else { return false }
+    if !record.lsp_open || revision <= record.revision { return false }
+    record.revision = revision
+    s.buffers.insert(buf_id, record)
+    let showing = s.windows_showing_buffer(buf_id)
+    emit(mut s, cmd_buffer(.ChangeLspBuffer, showing[0], buf_id, revision))
+    for w in showing.view_of() {
+        emit(mut s, cmd_buffer(.SyncBufferRev, w, buf_id, revision))
+    }
+    true
+}
+
+/// Return the new revision or zero if no edit was accepted.
+pub fn WindowManager.note_buffer_changed(mut s: WindowManager, buf_id: u64) -> u64 {
+    let rev = s.buffer_revision(buf_id).saturating_add(1)
+    if s.sync_buffer_revision(buf_id, rev) { rev } else { 0 }
+}
+
+/// Show `buf_id` in window `id`: appended to its tab order and made active there. If the
+/// window already shows it, it is only activated (no duplicate tab, no refcount change).
+/// The first window to show a buffer opens its one LSP lifecycle; later windows share
+/// it, and this window is synced to the current revision. Returns false for an unknown
+/// window.
+pub fn WindowManager.open_tab(mut s: WindowManager, id: WindowId, buf_id: u64) -> bool {
+    let idx = match find_window(s, id) { .Some(i) => i, .None => return false }
+    if tab_index(s.windows[idx], buf_id) is .Some(_) {
+        s.windows[idx].active_tab = .Some(buf_id)
+        return true
+    }
+    s.windows[idx].tab_order.push(buf_id)
+    s.windows[idx].active_tab = .Some(buf_id)
+    retain_buffer(mut s, id, buf_id)
+    true
+}
+
+/// Make `buf_id` the active tab of window `id` without reordering anything.
+pub fn WindowManager.activate_tab(mut s: WindowManager, id: WindowId, buf_id: u64) -> bool {
+    let idx = match find_window(s, id) { .Some(i) => i, .None => return false }
+    if tab_index(s.windows[idx], buf_id) is .None { return false }
+    s.windows[idx].active_tab = .Some(buf_id)
+    true
+}
+
+/// Remove `buf_id` from window `id` only. The shared buffer (and its LSP lifecycle)
+/// survives while any other window still shows it; `.ReleaseLspBuffer` is emitted
+/// exactly when the last window stops showing it. An auxiliary window left empty is
+/// auto-closed (`.CloseOsWindow`); the main window never is.
+pub fn WindowManager.close_tab(mut s: WindowManager, id: WindowId, buf_id: u64) -> bool {
+    let idx = match find_window(s, id) { .Some(i) => i, .None => return false }
+    let t_idx = match tab_index(s.windows[idx], buf_id) { .Some(t) => t, .None => return false }
+    take_tab(mut s.windows[idx], t_idx)
+    release_buffer(mut s, id, buf_id)
+    let _ = maybe_close_empty_aux(mut s, id)
+    true
+}
+
+// --- Auxiliary windows: create, tear off, move, redock, close ------------------------------
+
+/// Open a new (initially empty) auxiliary window at `bounds`, clamped onto the given
+/// monitors, focused. Emits `.CreateOsWindow` and `.FocusOsWindow`. The window takes
+/// part in auto-close only once tabs have been removed from it (see `close_tab`), so a
+/// host may create it just before the first `open_tab`.
+pub fn WindowManager.open_aux_window(mut s: WindowManager, bounds: WindowBounds, monitors: Vec<Monitor>) -> WindowId {
+    let id = WindowId.new(s.next_id)
+    s.next_id += 1
+    let b = clamp_to_monitors(bounds, monitors)
+    s.windows.push(EditorWindow {
+        id
+        bounds: b
+        title: "Auxiliary Window"
+    })
+    emit(mut s, WindowCommand { kind: .CreateOsWindow, window: id, bounds: b })
+    let _ = set_focus(mut s, id)
+    id
+}
+
+/// Tear a tab off into a new auxiliary window dropped at (`drop_x`, `drop_y`): a default
+/// sized window clamped onto the target monitor (negative coordinates welcome). The
+/// buffer's refcount is unchanged -- the new window replaces the source as its host --
+/// so no LSP release/open happens. Emits `.CreateOsWindow`, `.SyncBufferRev`,
+/// `.FocusOsWindow` (and `.CloseOsWindow` when the source auxiliary empties). Returns
+/// the new window id, or `.None` when the source window or tab does not exist.
+pub fn WindowManager.detach_tab(
+    mut s: WindowManager,
+    from_win: WindowId,
+    buf_id: u64,
+    drop_x: i64,
+    drop_y: i64,
+    monitors: Vec<Monitor>,
+) -> Option<WindowId> {
+    let from_idx = match find_window(s, from_win) { .Some(i) => i, .None => return .None }
+    let t_idx = match tab_index(s.windows[from_idx], buf_id) { .Some(t) => t, .None => return .None }
+    take_tab(mut s.windows[from_idx], t_idx)
+
+    let id = WindowId.new(s.next_id)
+    s.next_id += 1
+    let wanted = WindowBounds { x: drop_x, y: drop_y, w: DEFAULT_AUX_WIDTH, h: DEFAULT_AUX_HEIGHT }
+    // The pointer determines the target display even if most of the new
+    // rectangle would extend across a seam onto another monitor.
+    let b = clamp_drop(wanted, monitors)
+    s.windows.push(EditorWindow {
+        id
+        bounds: b
+        tab_order: [buf_id]
+        active_tab: .Some(buf_id)
+        title: "Auxiliary Window"
+    })
+    emit(mut s, WindowCommand { kind: .CreateOsWindow, window: id, bounds: b })
+    let rev = s.buffer_revision(buf_id)
+    emit(mut s, cmd_buffer(.SyncBufferRev, id, buf_id, rev))
+    let _ = set_focus(mut s, id)
+    let _ = maybe_close_empty_aux(mut s, from_win)
+    .Some(id)
+}
+
+/// Move a tab from one window to another at `insert_index` (clamped to the target's
+/// end). When the target already shows the buffer there is no duplicate: the source
+/// copy is dropped and the refcount falls by one. Moving within one window reorders it.
+/// The moved tab becomes the target's active tab; a source auxiliary left empty is
+/// auto-closed. Emits `.SyncBufferRev` for the target. Returns false when either
+/// window is unknown or the source does not show the buffer.
+pub fn WindowManager.move_tab_between_windows(
+    mut s: WindowManager,
+    from_win: WindowId,
+    to_win: WindowId,
+    buf_id: u64,
+    insert_index: u64,
+) -> bool {
+    let from_idx = match find_window(s, from_win) { .Some(i) => i, .None => return false }
+    let to_idx = match find_window(s, to_win) { .Some(i) => i, .None => return false }
+    let t_idx = match tab_index(s.windows[from_idx], buf_id) { .Some(t) => t, .None => return false }
+
+    take_tab(mut s.windows[from_idx], t_idx)
+    if from_win == to_win {
+        insert_tab(mut s.windows[to_idx], insert_index, buf_id)
+        return true
+    }
+    if tab_index(s.windows[to_idx], buf_id) is .None {
+        insert_tab(mut s.windows[to_idx], insert_index, buf_id)
+    } else {
+        s.windows[to_idx].active_tab = .Some(buf_id)
+        release_buffer(mut s, from_win, buf_id)
+    }
+    let rev = s.buffer_revision(buf_id)
+    emit(mut s, cmd_buffer(.SyncBufferRev, to_win, buf_id, rev))
+    let _ = maybe_close_empty_aux(mut s, from_win)
+    true
+}
+
+/// Redock every tab of an auxiliary window back into the main window, in order,
+/// skipping buffers the main window already shows, then close the auxiliary window
+/// (`.CloseOsWindow`) and focus the main window. Returns false for the main window
+/// itself or an unknown id.
+pub fn WindowManager.redock_window(mut s: WindowManager, aux_win: WindowId) -> bool {
+    if aux_win.is_main() { return false }
+    let aux_idx = match find_window(s, aux_win) { .Some(i) => i, .None => return false }
+    let main_idx = match find_window(s, WindowId.main()) { .Some(i) => i, .None => return false }
+    let tabs = s.windows[aux_idx].tab_order.clone()
+    let i: u64 = 0
+    while i < tabs.len() {
+        let buf = tabs[i]
+        if tab_index(s.windows[main_idx], buf) is .None {
+            s.windows[main_idx].tab_order.push(buf)
+            let rev = s.buffer_revision(buf)
+            emit(mut s, cmd_buffer(.SyncBufferRev, WindowId.main(), buf, rev))
+        } else {
+            release_buffer(mut s, aux_win, buf)
+        }
+        i += 1
+    }
+    if s.windows[main_idx].active_tab is .None && tabs.len() > 0 {
+        s.windows[main_idx].active_tab = .Some(tabs[0])
+    }
+    drop_window_at(mut s, aux_idx)
+    emit(mut s, cmd_new(.CloseOsWindow, aux_win))
+    let _ = set_focus(mut s, WindowId.main())
+    true
+}
+
+/// Redock every auxiliary window into the main window. Returns how many were redocked.
+pub fn WindowManager.redock_all(mut s: WindowManager) -> u64 {
+    let n: u64 = 0
+    let ids = s.window_ids()
+    for id in ids.view_of() {
+        if s.redock_window(id) { n += 1 }
+    }
+    n
+}
+
+/// Close an auxiliary window itself (the OS close button): its tabs leave it, buffers
+/// nobody else shows are released (`.ReleaseLspBuffer`), then `.CloseOsWindow` fires
+/// and focus falls back through the MRU order. The main window cannot be closed this
+/// way. Returns false for the main window or an unknown id.
+pub fn WindowManager.close_window(mut s: WindowManager, id: WindowId) -> bool {
+    if id.is_main() { return false }
+    let idx = match find_window(s, id) { .Some(i) => i, .None => return false }
+    let tabs = s.windows[idx].tab_order.clone()
+    drop_window_at(mut s, idx)
+    for buf in tabs.view_of() { release_buffer(mut s, id, buf) }
+    emit(mut s, cmd_new(.CloseOsWindow, id))
+    if s.focused == .Some(id) {
+        s.focused = .None
+        match s.most_recent_window() {
+            .Some(next) => { let _ = set_focus(mut s, next) }
+            .None => {}
+        }
+    }
+    true
+}
+
+/// Close every empty auxiliary window (e.g. after a restore). The main window is kept
+/// even when it has no tabs. Returns how many windows were closed.
+pub fn WindowManager.close_empty_aux_windows(mut s: WindowManager) -> u64 {
+    let n: u64 = 0
+    let ids = s.window_ids()
+    for id in ids.view_of() {
+        if maybe_close_empty_aux(mut s, id) { n += 1 }
+    }
+    n
+}
+
+// --- JSON persistence ---------------------------------------------------------------------
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireWindow {
+    id: u64
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+    maximized: bool = false
+    tab_order: Vec<u64> = []
+    active_tab: Option<u64> = .None
+    always_on_top: bool = false
+    title: str = ""
+    last_focus: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireBuffer {
+    buf_id: u64
+    revision: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Wire {
+    kind: str = ""
+    version: u64 = 0
+    next_id: u64 = 1
+    focused: Option<u64> = .None
+    focus_clock: u64 = 0
+    windows: Vec<WireWindow> = []
+    buffers: Vec<WireBuffer> = []
+}
+
+/// Serialise the whole layout (windows, bounds, tabs, shared buffer revisions, MRU
+/// focus) to a compact JSON document. Pending commands are not persisted.
+pub fn WindowManager.to_layout_json(s: WindowManager) -> str {
+    let ww: Vec<WireWindow> = []
+    for w in s.windows.view_of() {
+        ww.push(WireWindow {
+            id: w.id.value
+            x: w.bounds.x
+            y: w.bounds.y
+            w: w.bounds.w
+            h: w.bounds.h
+            maximized: w.bounds.maximized
+            tab_order: w.tab_order.clone()
+            active_tab: w.active_tab
+            always_on_top: w.always_on_top
+            title: w.title.clone()
+            last_focus: w.last_focus_clock
+        })
+    }
+    let wb: Vec<WireBuffer> = []
+    for b in s.buffers.values_view() {
+        wb.push(WireBuffer { buf_id: b.buf_id, revision: b.revision })
+    }
+    let focused_raw: Option<u64> = match s.focused {
+        .Some(id) => .Some(id.value)
+        .None => .None
+    }
+    std.json.encode(Wire {
+        kind: LAYOUT_KIND.clone()
+        version: LAYOUT_VERSION
+        next_id: s.next_id
+        focused: focused_raw
+        focus_clock: s.focus_clock
+        windows: ww
+        buffers: wb
+    })
+}
+
+/// Restore a layout from JSON, safely: unknown kinds/versions, malformed documents,
+/// duplicate window ids, duplicate tabs inside one window, an active tab that is not
+/// in its window, and a missing main window are all refused (`.None`). Every restored
+/// window is clamped onto the currently connected `monitors`, empty auxiliary windows
+/// are dropped, buffer refcounts are recomputed from the restored tabs, and the
+/// commands a host needs to recreate the OS windows are queued.
+pub fn parse_layout_json(text: str, monitors: Vec<Monitor>) -> Option<WindowManager> {
+    if text.len() > MAX_LAYOUT_BYTES { return .None }
+    let body = if text.starts_with("\u{FEFF}") { text[3..text.len()].clone() } else { text.clone() }
+    let w: Wire = try { std.json.decode<Wire>(body)? } catch { std.json.Bad { .. } => return .None }
+    if w.kind != LAYOUT_KIND || w.version != LAYOUT_VERSION { return .None }
+    if w.windows.is_empty() { return .None }
+
+    let s = WindowManager {}
+    s.next_id = w.next_id
+    s.focus_clock = w.focus_clock
+    // Leave room to increment persisted counters, including after pruning.
+    if s.next_id > std.i64.MAX.to_u64() || s.focus_clock > std.i64.MAX.to_u64() { return .None }
+    let ids: Set<u64> = Set.new()
+    let max_id: u64 = 0
+    let i: u64 = 0
+    while i < w.windows.len() {
+        let src = w.windows[i].clone()
+        if src.w <= 0 || src.h <= 0 || src.w > 1_000_000 || src.h > 1_000_000 { return .None }
+        if src.id > std.i64.MAX.to_u64() || src.last_focus > std.i64.MAX.to_u64() { return .None }
+        if src.last_focus > s.focus_clock { s.focus_clock = src.last_focus }
+        if !ids.insert(src.id) { return .None }
+        let id = WindowId.new(src.id)
+        if src.id > max_id { max_id = src.id }
+        // Duplicate tabs within one window are a corrupt layout.
+        let seen: Set<u64> = Set.new()
+        for t in src.tab_order.view_of() {
+            if !seen.insert(t) { return .None }
+        }
+        match src.active_tab {
+            .Some(a) => if !seen.contains(a) { return .None }
+            .None => {}
+        }
+        i += 1
+        if !id.is_main() && src.tab_order.is_empty() { continue }
+        let bounds = clamp_to_monitors(
+            WindowBounds { x: src.x, y: src.y, w: src.w, h: src.h, maximized: src.maximized },
+            monitors.clone(),
+        )
+        s.windows.push(EditorWindow {
+            id
+            bounds
+            tab_order: src.tab_order.clone()
+            active_tab: src.active_tab
+            always_on_top: src.always_on_top
+            title: src.title.clone()
+            last_focus_clock: src.last_focus
+        })
+    }
+    if !ids.contains(0u64) { return .None }
+    if s.next_id <= max_id { s.next_id = max_id + 1 }
+
+    for b in w.buffers.view_of() {
+        if s.buffers.contains(b.buf_id) { return .None }
+        s.buffers.insert(b.buf_id, BufferRefCount { buf_id: b.buf_id, revision: b.revision })
+    }
+
+    // Rebuild ownership from live tabs only. Use the normal open path so the
+    // host sees one LSP open per buffer and a revision for every restored view.
+    let wi: u64 = 0
+    while wi < s.windows.len() {
+        let id = s.windows[wi].id
+        if !id.is_main() {
+            let bounds = s.windows[wi].bounds
+            emit(mut s, WindowCommand { kind: .CreateOsWindow, window: id, bounds })
+        }
+        let tabs = s.windows[wi].tab_order.clone()
+        for t in tabs.view_of() { retain_buffer(mut s, id, t) }
+        wi += 1
+    }
+    let requested = WindowId.new(w.focused ?? 0u64)
+    let focus = if s.contains_window(requested) { requested } else { WindowId.main() }
+    if s.most_recent_window() == .Some(focus) {
+        s.focused = .Some(focus)
+        emit(mut s, cmd_new(.FocusOsWindow, focus))
+    } else {
+        let _ = set_focus(mut s, focus)
+    }
+    .Some(s)
+}
+
+/// Alias for `parse_layout_json`, for callers that read it as a constructor.
+pub fn WindowManager.from_layout_json(text: str, monitors: Vec<Monitor>) -> Option<WindowManager> {
+    parse_layout_json(text, monitors)
+}

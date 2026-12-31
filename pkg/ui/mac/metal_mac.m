@@ -3476,6 +3476,7 @@ static bool shape_runs_to_glyphs(
         float size_pt = (float)tr->size_milli / 16.0f;
         bool ok = true;
         bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
+        bool no_trunc = self_clipped_scroll || ((tr->align & 0x03u) == UI_RUN_NO_ELLIPSIS);
         if (!trim_cap && tr->rect[3] > size_pt * 2.2f) {
             const uint8_t *run_text = text_bytes + tr->byte_off;
             uint32_t run_len = tr->byte_len;
@@ -3552,7 +3553,7 @@ static bool shape_runs_to_glyphs(
                 CFRelease(frame);
             }
         } else if (cur_has_features || !try_emit_fast_single_line(m, tr, text_bytes + tr->byte_off, tr->byte_len,
-                                              trim_cap, self_clipped_scroll, font, cur_font_id,
+                                              trim_cap, no_trunc, font, cur_font_id,
                                               cur_system_mono, cur_is_mono, cur_has_color,
                                               cur_asc, cur_desc, cur_cap, shift_px, loose, col,
                                               out_glyphs, out_glyph_count, &ok)) {
@@ -3561,7 +3562,7 @@ static bool shape_runs_to_glyphs(
             CTLineRef line = copy_label(m, font, tr, text_bytes + tr->byte_off, &tw, &slot);
             if (line) {
                 CTLineRef draw_line = line;
-                if (!self_clipped_scroll && tw > tr->rect[2] + 1.0 && tr->rect[2] > 20.0) {
+                if (!no_trunc && tw > tr->rect[2] + 1.0 && tr->rect[2] > 20.0) {
                     double cut_w = tw;
                     CTLineRef trunc = copy_truncated(m, slot, line, font, tr->rect[2], &cut_w);
                     if (trunc) { draw_line = trunc; tw = cut_w; }

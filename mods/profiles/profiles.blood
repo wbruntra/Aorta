@@ -1,0 +1,1431 @@
+/// VS Code Settings Profiles & Portable `.code-profile` Engine.
+///
+/// Pure owned data (`std.Storable`) with zero UI, filesystem, or network dependencies:
+/// - `Profile` and `ProfileStore` with an immutable `"default"` profile, full CRUD, and a
+///   case-insensitive duplicate name guard.
+/// - Workspace-to-profile bindings with Windows/POSIX path normalization (drive-letter and UNC
+///   case folding on Windows, case preservation on POSIX, `.` / `..` collapse, `file:///` URI
+///   unwrapping) that rebind cleanly to `"default"` when a bound profile is deleted.
+/// - Portable `.code-profile` JSON export and import (supporting both VS Code's wrapped resource
+///   strings and direct JSON settings/keybindings/extensions/snippets objects).
+/// - Built-in starter templates: `Default`, `Minimal`, `Rust / Systems`, and `Web / TypeScript`.
+namespace aorta.profiles
+
+pub const DEFAULT_PROFILE_ID: str = "default"
+pub const DEFAULT_PROFILE_NAME: str = "Default"
+pub const CODE_PROFILE_EXTENSION: str = "code-profile"
+pub const MAX_PROFILE_BYTES: u64 = 1_048_576
+const MAX_NAME_BYTES: u64 = 96
+
+/// Classification of profile store and `.code-profile` failures.
+@derive(Copy, Eq, Show)
+pub enum ProfileErrorKind {
+    EmptyName
+    DuplicateName
+    NotFound
+    CannotModifyDefault
+    InvalidPath
+    InvalidFormat
+}
+
+/// Structured failure returned by profile store and serialization operations.
+@derive(Eq, Show)
+pub struct ProfileError {
+    pub kind: ProfileErrorKind
+    pub message: str
+}
+
+/// Formats `e` as a single human-readable sentence.
+pub fn ProfileError.format(e: ProfileError) -> str {
+    e.message.clone()
+}
+
+priv fn err(kind: ProfileErrorKind, message: str) -> ProfileError {
+    ProfileError { kind, message: message.clone() }
+}
+
+/// A named snippet file inside a profile (for example `"rust.json"` -> JSON snippet body).
+@derive(Eq, Show)
+pub struct SnippetEntry {
+    pub name: str
+    pub body: str
+}
+
+/// One VS Code-compatible settings profile. Plain owned data (`std.Storable`).
+@derive(Eq, Show)
+pub struct Profile {
+    pub id: str
+    pub name: str
+    pub icon: Option<str> = .None
+    pub is_default: bool = false
+    pub settings: str = "{}"
+    pub keybindings: str = "[]"
+    pub extensions: Vec<str> = []
+    pub snippets: Vec<SnippetEntry> = []
+    pub tasks: Option<str> = .None
+    pub global_state: Option<str> = .None
+}
+
+/// Specification used to create a new custom profile.
+@derive(Eq, Show)
+pub struct ProfileSpec {
+    pub name: str
+    pub icon: Option<str> = .None
+    pub settings: str = "{}"
+    pub keybindings: str = "[]"
+    pub extensions: Vec<str> = []
+    pub snippets: Vec<SnippetEntry> = []
+    pub tasks: Option<str> = .None
+    pub global_state: Option<str> = .None
+}
+
+/// Partial update applied to an existing non-default profile.
+@derive(Eq, Show)
+pub struct ProfileUpdate {
+    pub name: Option<str> = .None
+    pub icon: Option<str> = .None
+    pub clear_icon: bool = false
+    pub settings: Option<str> = .None
+    pub keybindings: Option<str> = .None
+    pub extensions: Option<Vec<str>> = .None
+    pub snippets: Option<Vec<SnippetEntry>> = .None
+    pub tasks: Option<str> = .None
+    pub clear_tasks: bool = false
+    pub global_state: Option<str> = .None
+    pub clear_global_state: bool = false
+}
+
+/// Association between a normalized workspace path and a profile ID.
+@derive(Eq, Show)
+pub struct WorkspaceBinding {
+    pub workspace_path: str
+    pub profile_id: str
+}
+
+/// Conflict resolution policy when importing a `.code-profile` whose name already exists.
+@derive(Copy, Eq, Show)
+pub enum ImportConflict {
+    /// Fail with `ProfileErrorKind.DuplicateName`.
+    Reject
+    /// Disambiguate with `" (2)"`, `" (3)"`, ...
+    Rename
+    /// Update the existing non-default profile in place (refuses `"default"`).
+    Replace
+}
+
+/// Built-in starter profile templates.
+@derive(Copy, Eq, Show)
+pub enum TemplateKind {
+    Default
+    Minimal
+    RustSystems
+    WebTypeScript
+}
+
+/// In-memory store of profiles, workspace bindings, and active profile selection.
+/// Satisfies `std.Storable` so it can live directly in `ui.app.Runner`'s state.
+@derive(Eq, Show)
+pub struct ProfileStore {
+    pub profiles: Vec<Profile> = []
+    pub bindings: Vec<WorkspaceBinding> = []
+    pub active_id: str = "default"
+    priv next_seq: u64 = 1
+}
+
+// ---------------------------------------------------------------------------
+// Text and name validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn has_control_chars(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32u32 || (c >= 127u32 && c <= 159u32) { return true }
+    }
+    false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_letter(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn name_key(name: str) -> str {
+    std.text.ascii_lower_str(name.trim())
+}
+
+priv fn validate_name(raw: str) -> str fails { ProfileError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail err(.EmptyName, "Profile name cannot be empty.")
+    }
+    if trimmed.len() > MAX_NAME_BYTES {
+        fail err(.InvalidFormat, "Profile name must be ${MAX_NAME_BYTES} bytes or fewer.")
+    }
+    if has_control_chars(trimmed) {
+        fail err(.InvalidFormat, "Profile name cannot contain control characters.")
+    }
+    trimmed
+}
+
+priv fn normalize_icon(icon: Option<str>) -> Option<str> fails { ProfileError } {
+    match icon {
+        .None => .None
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { return .None }
+            if has_control_chars(trimmed) {
+                fail err(.InvalidFormat, "Profile icon cannot contain control characters.")
+            }
+            .Some(trimmed)
+        }
+    }
+}
+
+priv fn validate_snippet_name(raw: str) -> str fails { ProfileError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail err(.InvalidFormat, "Snippet name cannot be empty.")
+    }
+    if has_control_chars(trimmed) {
+        fail err(.InvalidFormat, "Snippet name cannot contain control characters.")
+    }
+    if trimmed.starts_with("/") || trimmed.starts_with("\\") || trimmed.contains("..") {
+        fail err(.InvalidFormat, "Snippet name \"$trimmed\" contains an unsafe path segment.")
+    }
+    trimmed
+}
+
+priv fn clean_extensions(exts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for raw in exts {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        let k = std.text.ascii_lower_str(t)
+        if !seen.contains(k) {
+            seen.push(k)
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn clean_snippets(entries: Vec<SnippetEntry>) -> Vec<SnippetEntry> fails { ProfileError } {
+    let out: Vec<SnippetEntry> = []
+    for e in entries {
+        let name = validate_snippet_name(e.name)?
+        let replaced = false
+        for item in mut out {
+            if item.name == name {
+                item.body = e.body.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.push(SnippetEntry { name, body: e.body.clone() })
+        }
+    }
+    out
+}
+
+priv fn slugify_name(name: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(name.len())
+    let prev_dash = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if is_ascii_alnum(b) {
+            bytes.push_byte(ascii_lower_byte(b))
+            prev_dash = false
+        } else if !prev_dash {
+            bytes.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    let raw = bytes.to_str() ?? ""
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == 45u8 { end -= 1 }
+    if end == 0 { "profile".clone() } else { raw[0..end].clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace path normalization (Windows & POSIX)
+// ---------------------------------------------------------------------------
+
+/// True when `path` uses Windows drive (`C:...`) or UNC (`//server/share` / `\\server\share`) syntax.
+pub fn is_windows_path(path: str) -> bool {
+    let s = path.trim()
+    if s.len() >= 2 && is_ascii_letter(s.byte(0)) && s.byte(1) == 58u8 {
+        return true
+    }
+    if s.starts_with("//") && !s.starts_with("///") {
+        return true
+    }
+    if s.starts_with("\\\\") && !s.starts_with("\\\\\\") {
+        return true
+    }
+    false
+}
+
+priv fn unwrap_file_uri(trimmed: str) -> str {
+    let lower = std.text.ascii_lower_str(trimmed)
+    if !lower.starts_with("file://") {
+        return trimmed.clone()
+    }
+    let rest = trimmed[7..trimmed.len()].clone()
+    // `file:///C:/foo` -> `C:/foo`; `file:///home/foo` -> `/home/foo`; `file://server/share` -> `//server/share`
+    if rest.starts_with("/") {
+        let after = rest[1..rest.len()].clone()
+        if after.len() >= 2 && is_ascii_letter(after.byte(0)) && after.byte(1) == 58u8 {
+            return after
+        }
+        return rest
+    }
+    "//${rest}"
+}
+
+/// Normalizes a Windows or POSIX workspace path (slashes, `.` / `..` segments, drive casing,
+/// UNC prefixes, trailing slashes, and `file://` URIs). Returns `""` for empty input.
+pub fn normalize_workspace_path(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return "" }
+    let unwrapped = unwrap_file_uri(trimmed)
+    let slashed = if unwrapped.contains("\\") { unwrapped.replace("\\", "/") } else { unwrapped }
+    if slashed.is_empty() { return "" }
+
+    let out = std.bytes.Bytes.with_capacity(slashed.len())
+    let i: u64 = 0
+    let rooted = false
+    let unc = slashed.starts_with("//") && !slashed.starts_with("///")
+
+    if slashed.len() >= 2 && is_ascii_letter(slashed.byte(0)) && slashed.byte(1) == 58u8 {
+        out.push_byte(ascii_upper_byte(slashed.byte(0)))
+        out.push_byte(58u8)
+        i = 2
+        if i < slashed.len() && slashed.byte(i) == 47u8 {
+            out.push_byte(47u8)
+            rooted = true
+            while i < slashed.len() && slashed.byte(i) == 47u8 { i += 1 }
+        }
+    } else if unc {
+        out.push_str("//")
+        rooted = true
+        i = 2
+        while i < slashed.len() && slashed.byte(i) == 47u8 { i += 1 }
+    } else if slashed.starts_with("/") {
+        out.push_str("/")
+        rooted = true
+        i = 1
+        while i < slashed.len() && slashed.byte(i) == 47u8 { i += 1 }
+    }
+
+    let segs: Vec<str> = []
+    while i < slashed.len() {
+        let start = i
+        while i < slashed.len() && slashed.byte(i) != 47u8 { i += 1 }
+        let seg = slashed[start..i].clone()
+        while i < slashed.len() && slashed.byte(i) == 47u8 { i += 1 }
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            let root_parts: u64 = if unc { 2 } else { 0 }
+            if segs.len() > root_parts && segs[segs.len() - 1] != ".." {
+                let _ = segs.pop() ?? ""
+                continue
+            }
+            if !rooted { segs.push("..") }
+            continue
+        }
+        segs.push(seg)
+    }
+
+    let k: u64 = 0
+    while k < segs.len() {
+        if k > 0 { out.push_byte(47u8) }
+        out.push_str(segs[k])
+        k += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Canonical comparison key for a workspace path: case-folded on Windows drive/UNC paths and
+/// case-preserving on POSIX paths.
+pub fn workspace_path_key(path: str) -> str {
+    let norm = normalize_workspace_path(path)
+    if norm.is_empty() { return "" }
+    if is_windows_path(norm) { std.text.ascii_lower_str(norm) } else { norm }
+}
+
+/// True when `a` and `b` resolve to the same non-empty normalized workspace path.
+pub fn same_workspace_path(a: str, b: str) -> bool {
+    let ka = workspace_path_key(a)
+    let kb = workspace_path_key(b)
+    !ka.is_empty() && ka == kb
+}
+
+// ---------------------------------------------------------------------------
+// Profile & ProfileStore constructors and CRUD
+// ---------------------------------------------------------------------------
+
+/// Built-in immutable `"default"` profile.
+pub fn Profile.default_profile() -> Profile {
+    template_profile(.Default)
+}
+
+/// Constructs a custom profile value directly.
+pub fn Profile.new(id: str, name: str) -> Profile {
+    Profile { id: id.clone(), name: name.clone() }
+}
+
+/// Creates a new `ProfileStore` initialized with the immutable `"default"` profile active.
+pub fn ProfileStore.new() -> ProfileStore {
+    let def = Profile.default_profile()
+    ProfileStore {
+        profiles: [def]
+        bindings: []
+        active_id: DEFAULT_PROFILE_ID.clone()
+        next_seq: 1
+    }
+}
+
+pub fn ProfileStore.len(s: ProfileStore) -> u64 {
+    s.profiles.len()
+}
+
+pub fn ProfileStore.default_profile(s: ProfileStore) -> Profile {
+    for p in s.profiles {
+        if p.is_default || p.id == DEFAULT_PROFILE_ID { return p.clone() }
+    }
+    Profile.default_profile()
+}
+
+pub fn ProfileStore.active_id(s: ProfileStore) -> str {
+    s.active_id.clone()
+}
+
+pub fn ProfileStore.active_profile(s: ProfileStore) -> Profile {
+    match s.get(s.active_id) {
+        .Some(p) => p
+        .None => s.default_profile()
+    }
+}
+
+pub fn ProfileStore.get(s: ProfileStore, id: str) -> Option<Profile> {
+    for p in s.profiles {
+        if p.id == id { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Finds a profile by trimmed, case-insensitive name.
+pub fn ProfileStore.find_by_name(s: ProfileStore, name: str) -> Option<Profile> {
+    let target = name_key(name)
+    if target.is_empty() { return .None }
+    for p in s.profiles {
+        if name_key(p.name) == target { return .Some(p.clone()) }
+    }
+    .None
+}
+
+pub fn ProfileStore.contains_id(s: ProfileStore, id: str) -> bool {
+    for p in s.profiles {
+        if p.id == id { return true }
+    }
+    false
+}
+
+/// True when any profile in `s` has `name` (trimmed, case-insensitive).
+pub fn ProfileStore.contains_name(s: ProfileStore, name: str) -> bool {
+    s.find_by_name(name).is_some()
+}
+
+priv fn ProfileStore.index_of_id(s: ProfileStore, id: str) -> Option<u64> {
+    for i in 0..s.profiles.len() {
+        if s.profiles[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ProfileStore.has_duplicate_name(s: ProfileStore, name: str, exclude_id: Option<str>) -> bool {
+    let key = name_key(name)
+    for p in s.profiles {
+        let same_record = match exclude_id {
+            .Some(ex) => p.id == ex
+            .None => false
+        }
+        if !same_record && name_key(p.name) == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ProfileStore.allocate_id(mut s: ProfileStore, name: str) -> str {
+    let base = slugify_name(name)
+    if base != DEFAULT_PROFILE_ID && !s.contains_id(base) {
+        return base
+    }
+    loop {
+        let cand = "${base}-${s.next_seq}"
+        s.next_seq += 1
+        if cand != DEFAULT_PROFILE_ID && !s.contains_id(cand) {
+            return cand
+        }
+    }
+}
+
+priv fn ProfileStore.free_import_name(s: ProfileStore, desired: str) -> str {
+    let base = desired.trim()
+    if !s.has_duplicate_name(base, .None) {
+        return base
+    }
+    loop (n: u64 = 2) {
+        let suffix = " ($n)"
+        let max_prefix = if MAX_NAME_BYTES > suffix.len() { MAX_NAME_BYTES - suffix.len() } else { 0 }
+        let prefix = if base.len() <= max_prefix {
+            base.clone()
+        } else {
+            let cut = base.floor_char_boundary(max_prefix)
+            base[0..cut].clone().trim()
+        }
+        let cand = "${prefix}${suffix}"
+        if !s.has_duplicate_name(cand, .None) {
+            return cand
+        }
+        continue(n + 1)
+    }
+}
+
+/// Creates a new empty profile with `name`. Fails on empty name or case-insensitive duplicate.
+pub fn ProfileStore.create_profile(mut s: ProfileStore, name: str) -> Profile fails { ProfileError } {
+    s.create_profile_with(ProfileSpec { name: name.clone() })?
+}
+
+/// Creates a new profile from `spec`. Enforces non-empty name and case-insensitive uniqueness.
+pub fn ProfileStore.create_profile_with(mut s: ProfileStore, spec: ProfileSpec) -> Profile fails { ProfileError } {
+    let clean_name = validate_name(spec.name)?
+    if s.has_duplicate_name(clean_name, .None) {
+        fail err(.DuplicateName, "A profile named \"$clean_name\" already exists.")
+    }
+    let clean_icon = normalize_icon(spec.icon)?
+    let snippets = clean_snippets(spec.snippets)?
+    let extensions = clean_extensions(spec.extensions)
+    let id = s.allocate_id(clean_name)
+    let settings = if spec.settings.trim().is_empty() { "{}".clone() } else { spec.settings.clone() }
+    let keybindings = if spec.keybindings.trim().is_empty() { "[]".clone() } else { spec.keybindings.clone() }
+    let p = Profile {
+        id
+        name: clean_name
+        icon: clean_icon
+        is_default: false
+        settings
+        keybindings
+        extensions
+        snippets
+        tasks: spec.tasks.clone()
+        global_state: spec.global_state.clone()
+    }
+    s.profiles.push(p.clone())
+    p
+}
+
+/// Clones an existing profile (including `"default"`) under a new unique name.
+pub fn ProfileStore.duplicate_profile(mut s: ProfileStore, source_id: str, new_name: str) -> Profile fails { ProfileError } {
+    let src = match s.get(source_id) {
+        .Some(p) => p
+        .None => fail err(.NotFound, "Profile \"$source_id\" does not exist.")
+    }
+    s.create_profile_with(ProfileSpec {
+        name: new_name.clone()
+        icon: src.icon
+        settings: src.settings
+        keybindings: src.keybindings
+        extensions: src.extensions
+        snippets: src.snippets
+        tasks: src.tasks
+        global_state: src.global_state
+    })?
+}
+
+/// Renames an existing non-default profile. Case-only renames on the same profile succeed.
+pub fn ProfileStore.rename_profile(mut s: ProfileStore, id: str, new_name: str) -> Profile fails { ProfileError } {
+    s.update_profile(id, ProfileUpdate { name: .Some(new_name.clone()) })?
+}
+
+/// Updates fields on a non-default profile. Fails with `CannotModifyDefault` for `"default"`.
+pub fn ProfileStore.update_profile(mut s: ProfileStore, id: str, patch: ProfileUpdate) -> Profile fails { ProfileError } {
+    let idx = match s.index_of_id(id) {
+        .Some(i) => i
+        .None => fail err(.NotFound, "Profile \"$id\" does not exist.")
+    }
+    if s.profiles[idx].is_default || s.profiles[idx].id == DEFAULT_PROFILE_ID {
+        fail err(.CannotModifyDefault, "Cannot modify the immutable default profile.")
+    }
+
+    let next_name = match patch.name {
+        .Some(raw) => {
+            let clean = validate_name(raw)?
+            if s.has_duplicate_name(clean, .Some(id.clone())) {
+                fail err(.DuplicateName, "A profile named \"$clean\" already exists.")
+            }
+            clean
+        }
+        .None => s.profiles[idx].name.clone()
+    }
+
+    let next_icon: Option<str> = if patch.clear_icon {
+        .None
+    } else if patch.icon.is_some() {
+        normalize_icon(patch.icon)?
+    } else {
+        s.profiles[idx].icon.clone()
+    }
+
+    let next_settings = match patch.settings {
+        .Some(v) => if v.trim().is_empty() { "{}".clone() } else { v.clone() }
+        .None => s.profiles[idx].settings.clone()
+    }
+
+    let next_keybindings = match patch.keybindings {
+        .Some(v) => if v.trim().is_empty() { "[]".clone() } else { v.clone() }
+        .None => s.profiles[idx].keybindings.clone()
+    }
+
+    let next_extensions = match patch.extensions {
+        .Some(exts) => clean_extensions(exts)
+        .None => s.profiles[idx].extensions.clone()
+    }
+
+    let next_snippets = match patch.snippets {
+        .Some(snips) => clean_snippets(snips)?
+        .None => s.profiles[idx].snippets.clone()
+    }
+
+    let next_tasks: Option<str> = if patch.clear_tasks {
+        .None
+    } else if patch.tasks.is_some() {
+        patch.tasks.clone()
+    } else {
+        s.profiles[idx].tasks.clone()
+    }
+
+    let next_global: Option<str> = if patch.clear_global_state {
+        .None
+    } else if patch.global_state.is_some() {
+        patch.global_state.clone()
+    } else {
+        s.profiles[idx].global_state.clone()
+    }
+
+    s.profiles[idx].name = next_name
+    s.profiles[idx].icon = next_icon
+    s.profiles[idx].settings = next_settings
+    s.profiles[idx].keybindings = next_keybindings
+    s.profiles[idx].extensions = next_extensions
+    s.profiles[idx].snippets = next_snippets
+    s.profiles[idx].tasks = next_tasks
+    s.profiles[idx].global_state = next_global
+    s.profiles[idx].clone()
+}
+
+/// Deletes a non-default profile, cleanly rebinding its workspaces and active selection to `"default"`.
+pub fn ProfileStore.delete_profile(mut s: ProfileStore, id: str) -> Profile fails { ProfileError } {
+    let idx = match s.index_of_id(id) {
+        .Some(i) => i
+        .None => fail err(.NotFound, "Profile \"$id\" does not exist.")
+    }
+    if s.profiles[idx].is_default || s.profiles[idx].id == DEFAULT_PROFILE_ID {
+        fail err(.CannotModifyDefault, "Cannot delete the immutable default profile.")
+    }
+    let removed = s.profiles.try_remove(idx) ?? fail err(.NotFound, "Profile \"$id\" does not exist.")
+
+    // Rebind any workspace that pointed to the deleted profile cleanly back to `"default"`.
+    for b in mut s.bindings {
+        if b.profile_id == id {
+            b.profile_id = DEFAULT_PROFILE_ID.clone()
+        }
+    }
+    if s.active_id == id {
+        s.active_id = DEFAULT_PROFILE_ID.clone()
+    }
+    removed
+}
+
+/// Switches the store's active profile to `id`.
+pub fn ProfileStore.switch_profile(mut s: ProfileStore, id: str) -> Profile fails { ProfileError } {
+    match s.get(id) {
+        .Some(p) => {
+            s.active_id = p.id.clone()
+            p
+        }
+        .None => fail err(.NotFound, "Profile \"$id\" does not exist.")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace binding
+// ---------------------------------------------------------------------------
+
+/// Binds a normalized Windows/POSIX workspace path to `profile_id` (replacing any prior binding).
+pub fn ProfileStore.bind_workspace(mut s: ProfileStore, workspace_path: str, profile_id: str) fails { ProfileError } {
+    let norm = normalize_workspace_path(workspace_path)
+    if norm.is_empty() {
+        fail err(.InvalidPath, "Workspace path cannot be empty.")
+    }
+    if !s.contains_id(profile_id) {
+        fail err(.NotFound, "Profile \"$profile_id\" does not exist.")
+    }
+    let key = workspace_path_key(norm)
+    for b in mut s.bindings {
+        if workspace_path_key(b.workspace_path) == key {
+            b.workspace_path = norm
+            b.profile_id = profile_id.clone()
+            return
+        }
+    }
+    s.bindings.push(WorkspaceBinding { workspace_path: norm, profile_id: profile_id.clone() })
+}
+
+/// Removes an explicit workspace binding if present. Returns true if one was removed.
+pub fn ProfileStore.unbind_workspace(mut s: ProfileStore, workspace_path: str) -> bool {
+    let key = workspace_path_key(workspace_path)
+    if key.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.bindings.len() {
+        if workspace_path_key(s.bindings[i].workspace_path) == key {
+            let _ = s.bindings.try_remove(i)
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Returns the profile ID explicitly bound to `workspace_path`, if any.
+pub fn ProfileStore.bound_profile_id(s: ProfileStore, workspace_path: str) -> Option<str> {
+    let key = workspace_path_key(workspace_path)
+    if key.is_empty() { return .None }
+    for b in s.bindings {
+        if workspace_path_key(b.workspace_path) == key {
+            return .Some(b.profile_id.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves the effective profile for `workspace_path`, falling back to `"default"` if unbound.
+pub fn ProfileStore.profile_for_workspace(s: ProfileStore, workspace_path: str) -> Profile {
+    match s.bound_profile_id(workspace_path) {
+        .Some(pid) => match s.get(pid) {
+            .Some(p) => p
+            .None => s.default_profile()
+        }
+        .None => s.default_profile()
+    }
+}
+
+/// Lists all normalized workspace paths currently bound to `profile_id`.
+pub fn ProfileStore.workspaces_for_profile(s: ProfileStore, profile_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in s.bindings {
+        if b.profile_id == profile_id {
+            out.push(b.workspace_path.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Portable `.code-profile` JSON export & import
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct SettingsEnvelope {
+    settings: str
+}
+
+@derive(std.Json)
+struct KeybindingsEnvelope {
+    keybindings: str
+}
+
+@derive(std.Json)
+struct TasksEnvelope {
+    tasks: str
+}
+
+@derive(std.Json)
+struct ExtensionIdentifierWire {
+    id: str
+}
+
+@derive(std.Json)
+struct ExtensionEntryWire {
+    identifier: ExtensionIdentifierWire
+}
+
+@derive(std.Json)
+struct CodeProfileWire {
+    name: str
+    @std.Json(omit_empty)
+    icon: Option<str> = .None
+    @std.Json(omit_empty)
+    settings: Option<str> = .None
+    @std.Json(omit_empty)
+    keybindings: Option<str> = .None
+    @std.Json(omit_empty)
+    snippets: Option<str> = .None
+    @std.Json(omit_empty)
+    tasks: Option<str> = .None
+    @std.Json(omit_empty)
+    globalState: Option<str> = .None
+    @std.Json(omit_empty)
+    extensions: Option<str> = .None
+}
+
+priv fn strip_utf8_bom(text: str) -> str {
+    if text.len() >= 3 && text.byte(0) == 0xEFu8 && text.byte(1) == 0xBBu8 && text.byte(2) == 0xBFu8 {
+        text[3..text.len()].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn json_obj_member(obj: std.json.Value, wanted: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i = n
+            while i > 0 {
+                i -= 1
+                if keys.get(i) == wanted {
+                    return .Some(values.get(i).clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn decode_settings_field(val: std.json.Value) -> str fails { ProfileError } {
+    match val {
+        .Null => "{}".clone()
+        .Str { value } => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() { return "{}".clone() }
+            let env: Option<SettingsEnvelope> = try { .Some(std.json.decode<SettingsEnvelope>(trimmed)?) } catch { _ => .None }
+            match env {
+                .Some(e) => if e.settings.trim().is_empty() { "{}".clone() } else { e.settings }
+                .None => trimmed
+            }
+        }
+        .Object { .. } => std.json.encode(val)
+        _ => fail err(.InvalidFormat, "`.code-profile` field `settings` must be a string or JSON object.")
+    }
+}
+
+priv fn decode_keybindings_field(val: std.json.Value) -> str fails { ProfileError } {
+    match val {
+        .Null => "[]".clone()
+        .Str { value } => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() { return "[]".clone() }
+            let env: Option<KeybindingsEnvelope> = try { .Some(std.json.decode<KeybindingsEnvelope>(trimmed)?) } catch { _ => .None }
+            match env {
+                .Some(e) => if e.keybindings.trim().is_empty() { "[]".clone() } else { e.keybindings }
+                .None => trimmed
+            }
+        }
+        .List { .. } => std.json.encode(val)
+        _ => fail err(.InvalidFormat, "`.code-profile` field `keybindings` must be a string or JSON array.")
+    }
+}
+
+priv fn parse_extensions_list(val: std.json.Value) -> Vec<str> fails { ProfileError } {
+    let raw: Vec<str> = []
+    match val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                match item {
+                    .Str { value } => raw.push(value.clone())
+                    .Object { .. } => {
+                        match json_obj_member(item, "identifier") {
+                            .Some(ident) => match json_obj_member(ident, "id") {
+                                .Some(.Str { value }) => raw.push(value.clone())
+                                _ => fail err(.InvalidFormat, "Extension entry `identifier.id` must be a string.")
+                            }
+                            .None => match json_obj_member(item, "id") {
+                                .Some(.Str { value }) => raw.push(value.clone())
+                                _ => fail err(.InvalidFormat, "Extension entry must have `identifier.id` or `id`.")
+                            }
+                        }
+                    }
+                    _ => fail err(.InvalidFormat, "Extension list entries must be strings or objects.")
+                }
+            }
+        }
+        _ => fail err(.InvalidFormat, "`.code-profile` field `extensions` must decode to a JSON array.")
+    }
+    clean_extensions(raw)
+}
+
+priv fn decode_extensions_field(val: std.json.Value) -> Vec<str> fails { ProfileError } {
+    match val {
+        .Null => []
+        .Str { value } => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() { return [] }
+            let parsed = try { std.json.decode<std.json.Value>(trimmed)? } catch {
+                e => fail err(.InvalidFormat, "Invalid `extensions` JSON in `.code-profile`: ${e.format()}.")
+            }
+            parse_extensions_list(parsed)?
+        }
+        .List { .. } => parse_extensions_list(val)?
+        _ => fail err(.InvalidFormat, "`.code-profile` field `extensions` must be a JSON string or array.")
+    }
+}
+
+priv fn parse_snippets_object(obj: std.json.Value) -> Vec<SnippetEntry> fails { ProfileError } {
+    let target = match json_obj_member(obj, "snippets") {
+        .Some(inner) => match inner {
+            .Object { .. } => inner
+            _ => fail err(.InvalidFormat, "`.code-profile` `snippets.snippets` must be a JSON object.")
+        }
+        .None => obj.clone()
+    }
+    let out: Vec<SnippetEntry> = []
+    match target {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let name = validate_snippet_name(keys.get(i))?
+                let val_i = values.get(i)
+                let body = match val_i {
+                    .Str { value } => value.clone()
+                    .Object { .. } => std.json.encode(val_i)
+                    _ => fail err(.InvalidFormat, "Snippet \"$name\" must be a string or JSON object.")
+                }
+                out.push(SnippetEntry { name, body })
+            }
+        }
+        _ => fail err(.InvalidFormat, "`.code-profile` field `snippets` must decode to a JSON object.")
+    }
+    clean_snippets(out)?
+}
+
+priv fn decode_snippets_field(val: std.json.Value) -> Vec<SnippetEntry> fails { ProfileError } {
+    match val {
+        .Null => []
+        .Str { value } => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() { return [] }
+            let parsed = try { std.json.decode<std.json.Value>(trimmed)? } catch {
+                e => fail err(.InvalidFormat, "Invalid `snippets` JSON in `.code-profile`: ${e.format()}.")
+            }
+            parse_snippets_object(parsed)?
+        }
+        .Object { .. } => parse_snippets_object(val)?
+        _ => fail err(.InvalidFormat, "`.code-profile` field `snippets` must be a JSON string or object.")
+    }
+}
+
+priv fn decode_optional_text_field(val: std.json.Value, field: str, unwrap_key: Option<str>) -> Option<str> fails { ProfileError } {
+    match val {
+        .Null => .None
+        .Str { value } => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() { return .None }
+            match unwrap_key {
+                .Some(k) => {
+                    let parsed: std.json.Value = try { std.json.decode<std.json.Value>(trimmed)? } catch { _ => std.json.Value.Null }
+                    match parsed {
+                        .Object { .. } => match json_obj_member(parsed, k) {
+                            .Some(.Str { value: inner }) => if inner.trim().is_empty() { .None } else { .Some(inner.clone()) }
+                            .Some(.Null) => .None
+                            _ => .Some(trimmed)
+                        }
+                        _ => .Some(trimmed)
+                    }
+                }
+                .None => .Some(trimmed)
+            }
+        }
+        .Object { .. } => .Some(std.json.encode(val))
+        _ => fail err(.InvalidFormat, "`.code-profile` field `$field` must be a string or JSON object.")
+    }
+}
+
+/// Exports `p` as a portable VS Code `.code-profile` JSON document ending with a newline.
+pub fn export_code_profile(p: Profile) -> str {
+    let settings_opt: Option<str> = {
+        let st = p.settings.trim()
+        if st.is_empty() || st == "{}" {
+            .None
+        } else {
+            .Some(std.json.encode(SettingsEnvelope { settings: p.settings.clone() }))
+        }
+    }
+
+    let keybindings_opt: Option<str> = {
+        let kb = p.keybindings.trim()
+        if kb.is_empty() || kb == "[]" {
+            .None
+        } else {
+            .Some(std.json.encode(KeybindingsEnvelope { keybindings: p.keybindings.clone() }))
+        }
+    }
+
+    let extensions_opt: Option<str> = if p.extensions.is_empty() {
+        .None
+    } else {
+        let entries: Vec<ExtensionEntryWire> = []
+        for id in p.extensions {
+            entries.push(ExtensionEntryWire { identifier: ExtensionIdentifierWire { id: id.clone() } })
+        }
+        .Some(std.json.encode(entries))
+    }
+
+    let snippets_opt: Option<str> = if p.snippets.is_empty() {
+        .None
+    } else {
+        let inner = std.json.object()
+        for entry in p.snippets {
+            inner.push(entry.name.clone(), std.json.Value.Str { value: entry.body.clone() })
+        }
+        let wrapper = std.json.object()
+        wrapper.push("snippets", inner.finish())
+        .Some(std.json.encode(wrapper.finish()))
+    }
+
+    let tasks_opt: Option<str> = match p.tasks {
+        .Some(t) => if t.trim().is_empty() { .None } else { .Some(std.json.encode(TasksEnvelope { tasks: t.clone() })) }
+        .None => .None
+    }
+
+    let wire = CodeProfileWire {
+        name: p.name.clone()
+        icon: p.icon.clone()
+        settings: settings_opt
+        keybindings: keybindings_opt
+        snippets: snippets_opt
+        tasks: tasks_opt
+        globalState: p.global_state.clone()
+        extensions: extensions_opt
+    }
+    "${std.json.encode_pretty(wire)}\n"
+}
+
+/// Parses and validates a portable `.code-profile` JSON document into a standalone `Profile`.
+pub fn parse_code_profile(text: str) -> Profile fails { ProfileError } {
+    if text.len() > MAX_PROFILE_BYTES {
+        fail err(.InvalidFormat, "`.code-profile` document exceeds ${MAX_PROFILE_BYTES} bytes.")
+    }
+    let body = strip_utf8_bom(text)
+    let root = try { std.json.decode<std.json.Value>(body)? } catch {
+        e => fail err(.InvalidFormat, "Invalid `.code-profile` JSON: ${e.format()}.")
+    }
+    match root {
+        .Object { .. } => {}
+        _ => fail err(.InvalidFormat, "`.code-profile` root must be a JSON object.")
+    }
+
+    let raw_name = match json_obj_member(root, "name") {
+        .Some(.Str { value }) => value
+        .Some(_) => fail err(.InvalidFormat, "`.code-profile` field `name` must be a string.")
+        .None => fail err(.EmptyName, "`.code-profile` is missing required field `name`.")
+    }
+    let name = validate_name(raw_name)?
+
+    let icon: Option<str> = match json_obj_member(root, "icon") {
+        .Some(.Str { value }) => normalize_icon(.Some(value))?
+        .Some(.Null) | .None => .None
+        .Some(_) => fail err(.InvalidFormat, "`.code-profile` field `icon` must be a string.")
+    }
+
+    let settings = match json_obj_member(root, "settings") {
+        .Some(v) => decode_settings_field(v)?
+        .None => "{}".clone()
+    }
+    let keybindings = match json_obj_member(root, "keybindings") {
+        .Some(v) => decode_keybindings_field(v)?
+        .None => "[]".clone()
+    }
+    let extensions = match json_obj_member(root, "extensions") {
+        .Some(v) => decode_extensions_field(v)?
+        .None => []
+    }
+    let snippets = match json_obj_member(root, "snippets") {
+        .Some(v) => decode_snippets_field(v)?
+        .None => []
+    }
+    let tasks: Option<str> = match json_obj_member(root, "tasks") {
+        .Some(v) => decode_optional_text_field(v, "tasks", .Some("tasks"))?
+        .None => .None
+    }
+    let global_state: Option<str> = match json_obj_member(root, "globalState") {
+        .Some(v) => decode_optional_text_field(v, "globalState", .None)?
+        .None => .None
+    }
+
+    Profile {
+        id: slugify_name(name)
+        name
+        icon
+        is_default: false
+        settings
+        keybindings
+        extensions
+        snippets
+        tasks
+        global_state
+    }
+}
+
+/// Exports the stored profile identified by `id` as portable `.code-profile` JSON.
+pub fn ProfileStore.export_code_profile(s: ProfileStore, id: str) -> str fails { ProfileError } {
+    match s.get(id) {
+        .Some(p) => export_code_profile(p)
+        .None => fail err(.NotFound, "Profile \"$id\" does not exist.")
+    }
+}
+
+/// Imports a `.code-profile` JSON document into `s` using `conflict` to resolve name collisions.
+pub fn ProfileStore.import_code_profile(mut s: ProfileStore, text: str, conflict: ImportConflict) -> Profile fails { ProfileError } {
+    let incoming = parse_code_profile(text)?
+    match s.find_by_name(incoming.name) {
+        .None => s.create_profile_with(ProfileSpec {
+            name: incoming.name
+            icon: incoming.icon
+            settings: incoming.settings
+            keybindings: incoming.keybindings
+            extensions: incoming.extensions
+            snippets: incoming.snippets
+            tasks: incoming.tasks
+            global_state: incoming.global_state
+        })?
+        .Some(existing) => match conflict {
+            .Reject => fail err(.DuplicateName, "A profile named \"${incoming.name}\" already exists.")
+            .Rename => {
+                let unique_name = s.free_import_name(incoming.name)
+                s.create_profile_with(ProfileSpec {
+                    name: unique_name
+                    icon: incoming.icon
+                    settings: incoming.settings
+                    keybindings: incoming.keybindings
+                    extensions: incoming.extensions
+                    snippets: incoming.snippets
+                    tasks: incoming.tasks
+                    global_state: incoming.global_state
+                })?
+            }
+            .Replace => {
+                if existing.is_default || existing.id == DEFAULT_PROFILE_ID {
+                    fail err(.CannotModifyDefault, "Cannot overwrite the immutable default profile.")
+                }
+                let icon_none = incoming.icon.is_none()
+                let tasks_none = incoming.tasks.is_none()
+                let global_none = incoming.global_state.is_none()
+                s.update_profile(existing.id, ProfileUpdate {
+                    name: .Some(incoming.name)
+                    icon: incoming.icon
+                    clear_icon: icon_none
+                    settings: .Some(incoming.settings)
+                    keybindings: .Some(incoming.keybindings)
+                    extensions: .Some(incoming.extensions)
+                    snippets: .Some(incoming.snippets)
+                    tasks: incoming.tasks
+                    clear_tasks: tasks_none
+                    global_state: incoming.global_state
+                    clear_global_state: global_none
+                })?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProfileStore JSON persistence
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct SnippetWire {
+    name: str
+    body: str
+}
+
+@derive(std.Json)
+struct StoredProfileWire {
+    id: str
+    name: str
+    @std.Json(omit_empty)
+    icon: Option<str> = .None
+    is_default: bool = false
+    settings: str = "{}"
+    keybindings: str = "[]"
+    extensions: Vec<str> = []
+    snippets: Vec<SnippetWire> = []
+    @std.Json(omit_empty)
+    tasks: Option<str> = .None
+    @std.Json(omit_empty)
+    global_state: Option<str> = .None
+}
+
+@derive(std.Json)
+struct StoredBindingWire {
+    workspace_path: str
+    profile_id: str
+}
+
+@derive(std.Json)
+struct ProfileStoreWire {
+    version: u64 = 1
+    active_id: str = "default"
+    next_seq: u64 = 1
+    profiles: Vec<StoredProfileWire> = []
+    bindings: Vec<StoredBindingWire> = []
+}
+
+/// Serializes the full `ProfileStore` (profiles, normalized workspace bindings, active ID) to JSON.
+pub fn ProfileStore.to_json(s: ProfileStore) -> str {
+    let profiles: Vec<StoredProfileWire> = []
+    for p in s.profiles {
+        let snips: Vec<SnippetWire> = []
+        for sn in p.snippets {
+            snips.push(SnippetWire { name: sn.name.clone(), body: sn.body.clone() })
+        }
+        profiles.push(StoredProfileWire {
+            id: p.id.clone()
+            name: p.name.clone()
+            icon: p.icon.clone()
+            is_default: p.is_default
+            settings: p.settings.clone()
+            keybindings: p.keybindings.clone()
+            extensions: p.extensions.clone()
+            snippets: snips
+            tasks: p.tasks.clone()
+            global_state: p.global_state.clone()
+        })
+    }
+    let bindings: Vec<StoredBindingWire> = []
+    for b in s.bindings {
+        bindings.push(StoredBindingWire {
+            workspace_path: b.workspace_path.clone()
+            profile_id: b.profile_id.clone()
+        })
+    }
+    let wire = ProfileStoreWire {
+        version: 1
+        active_id: s.active_id.clone()
+        next_seq: s.next_seq
+        profiles
+        bindings
+    }
+    "${std.json.encode_pretty(wire)}\n"
+}
+
+/// Restores a `ProfileStore` from JSON while enforcing all store invariants (immutable default,
+/// unique case-insensitive names, normalized workspace bindings, valid active profile).
+pub fn ProfileStore.from_json(text: str) -> ProfileStore fails { ProfileError } {
+    if text.len() > MAX_PROFILE_BYTES {
+        fail err(.InvalidFormat, "Profile store JSON exceeds ${MAX_PROFILE_BYTES} bytes.")
+    }
+    let body = strip_utf8_bom(text)
+    let wire = try { std.json.decode<ProfileStoreWire>(body)? } catch {
+        e => fail err(.InvalidFormat, "Invalid profile store JSON: ${e.format()}.")
+    }
+    if wire.version != 1 {
+        fail err(.InvalidFormat, "Unsupported profile store version ${wire.version}.")
+    }
+
+    let store = ProfileStore.new()
+    store.next_seq = if wire.next_seq == 0 { 1 } else { wire.next_seq }
+
+    for sp in wire.profiles {
+        if sp.id == DEFAULT_PROFILE_ID || sp.is_default {
+            continue
+        }
+        let clean_name = validate_name(sp.name)?
+        if store.has_duplicate_name(clean_name, .None) {
+            fail err(.DuplicateName, "Duplicate profile name \"$clean_name\" in store JSON.")
+        }
+        let clean_id = sp.id.trim()
+        if clean_id.is_empty() || store.contains_id(clean_id) {
+            fail err(.InvalidFormat, "Invalid or duplicate profile ID \"${sp.id}\" in store JSON.")
+        }
+        let snips: Vec<SnippetEntry> = []
+        for sn in sp.snippets {
+            snips.push(SnippetEntry { name: sn.name, body: sn.body })
+        }
+        store.profiles.push(Profile {
+            id: clean_id
+            name: clean_name
+            icon: normalize_icon(sp.icon)?
+            is_default: false
+            settings: if sp.settings.trim().is_empty() { "{}".clone() } else { sp.settings }
+            keybindings: if sp.keybindings.trim().is_empty() { "[]".clone() } else { sp.keybindings }
+            extensions: clean_extensions(sp.extensions)
+            snippets: clean_snippets(snips)?
+            tasks: sp.tasks
+            global_state: sp.global_state
+        })
+    }
+
+    for sb in wire.bindings {
+        let norm = normalize_workspace_path(sb.workspace_path)
+        if norm.is_empty() { continue }
+        let target = if store.contains_id(sb.profile_id) { sb.profile_id.clone() } else { DEFAULT_PROFILE_ID.clone() }
+        store.bind_workspace(norm, target)?
+    }
+
+    store.active_id = if store.contains_id(wire.active_id) { wire.active_id } else { DEFAULT_PROFILE_ID.clone() }
+    store
+}
+
+// ---------------------------------------------------------------------------
+// Starter templates: Default, Minimal, Rust / Systems, Web / TypeScript
+// ---------------------------------------------------------------------------
+
+/// All built-in starter templates in display order.
+pub fn builtin_templates() -> Vec<TemplateKind> {
+    [.Default, .Minimal, .RustSystems, .WebTypeScript]
+}
+
+/// Canonical display name of template `t`.
+pub fn TemplateKind.name(t: TemplateKind) -> str {
+    match t {
+        .Default => DEFAULT_PROFILE_NAME.clone()
+        .Minimal => "Minimal".clone()
+        .RustSystems => "Rust / Systems".clone()
+        .WebTypeScript => "Web / TypeScript".clone()
+    }
+}
+
+/// Short description of what starter template `t` configures.
+pub fn TemplateKind.description(t: TemplateKind) -> str {
+    match t {
+        .Default => "Balanced editor defaults with standard chrome and 4-space indentation.".clone()
+        .Minimal => "Distraction-free layout hiding minimap, breadcrumbs, activity bar, and status bar.".clone()
+        .RustSystems => "Format-on-save, inlay hints, rust-analyzer, TOML, LLDB, and Rust unit-test snippets.".clone()
+        .WebTypeScript => "2-space formatting, Prettier, ESLint, Tailwind CSS, organize-imports shortcut, and TS snippets.".clone()
+    }
+}
+
+/// Codicon icon name associated with template `t`.
+pub fn TemplateKind.icon(t: TemplateKind) -> Option<str> {
+    match t {
+        .Default => .Some("settings".clone())
+        .Minimal => .Some("circle-outline".clone())
+        .RustSystems => .Some("tools".clone())
+        .WebTypeScript => .Some("code".clone())
+    }
+}
+
+/// Builds a `Profile` populated with starter template `kind`.
+pub fn template_profile(kind: TemplateKind) -> Profile {
+    match kind {
+        .Default => Profile {
+            id: DEFAULT_PROFILE_ID.clone()
+            name: DEFAULT_PROFILE_NAME.clone()
+            icon: TemplateKind.icon(.Default)
+            is_default: true
+            settings: "{\n  \"editor.fontSize\": 14,\n  \"editor.tabSize\": 4,\n  \"editor.insertSpaces\": true,\n  \"editor.lineNumbers\": \"on\",\n  \"files.autoSave\": \"off\"\n}".clone()
+            keybindings: "[]".clone()
+            extensions: []
+            snippets: []
+            tasks: .None
+            global_state: .None
+        }
+        .Minimal => Profile {
+            id: "minimal".clone()
+            name: TemplateKind.name(.Minimal)
+            icon: TemplateKind.icon(.Minimal)
+            is_default: false
+            settings: "{\n  \"editor.minimap.enabled\": false,\n  \"editor.lineNumbers\": \"off\",\n  \"breadcrumbs.enabled\": false,\n  \"workbench.activityBar.location\": \"hidden\",\n  \"workbench.statusBar.visible\": false\n}".clone()
+            keybindings: "[]".clone()
+            extensions: []
+            snippets: []
+            tasks: .None
+            global_state: .None
+        }
+        .RustSystems => Profile {
+            id: "rust-systems".clone()
+            name: TemplateKind.name(.RustSystems)
+            icon: TemplateKind.icon(.RustSystems)
+            is_default: false
+            settings: "{\n  \"editor.tabSize\": 4,\n  \"editor.insertSpaces\": true,\n  \"editor.formatOnSave\": true,\n  \"editor.inlayHints.enabled\": \"on\",\n  \"files.insertFinalNewline\": true,\n  \"files.trimTrailingWhitespace\": true\n}".clone()
+            keybindings: "[\n  {\"key\": \"ctrl+shift+b\", \"command\": \"workbench.action.tasks.build\"}\n]".clone()
+            extensions: ["rust-lang.rust-analyzer".clone(), "tamasfe.even-better-toml".clone(), "vadimcn.vscode-lldb".clone()]
+            snippets: [
+                SnippetEntry {
+                    name: "rust.json".clone()
+                    body: "{\"Test function\":{\"prefix\":\"tfn\",\"body\":[\"#[test]\",\"fn $${1:name}() {\",\"    $$0\",\"}\"],\"description\":\"Create a Rust unit test\"}}".clone()
+                }
+            ]
+            tasks: .None
+            global_state: .None
+        }
+        .WebTypeScript => Profile {
+            id: "web-typescript".clone()
+            name: TemplateKind.name(.WebTypeScript)
+            icon: TemplateKind.icon(.WebTypeScript)
+            is_default: false
+            settings: "{\n  \"editor.tabSize\": 2,\n  \"editor.insertSpaces\": true,\n  \"editor.formatOnSave\": true,\n  \"editor.defaultFormatter\": \"esbenp.prettier-vscode\",\n  \"typescript.preferences.importModuleSpecifier\": \"relative\"\n}".clone()
+            keybindings: "[\n  {\"key\": \"ctrl+shift+o\", \"command\": \"editor.action.organizeImports\", \"when\": \"editorTextFocus\"}\n]".clone()
+            extensions: ["dbaeumer.vscode-eslint".clone(), "esbenp.prettier-vscode".clone(), "bradlc.vscode-tailwindcss".clone()]
+            snippets: [
+                SnippetEntry {
+                    name: "typescript.json".clone()
+                    body: "{\"Arrow function\":{\"prefix\":\"afn\",\"body\":[\"const $${1:name} = ($${2:args}) => {\",\"  $$0\",\"}\"],\"description\":\"Create an arrow function\"}}".clone()
+                }
+            ]
+            tasks: .None
+            global_state: .None
+        }
+    }
+}
+
+/// Exports starter template `kind` directly as a portable `.code-profile` JSON string.
+pub fn template_code_profile(kind: TemplateKind) -> str {
+    export_code_profile(template_profile(kind))
+}
+
+/// Finds a built-in template by trimmed, case-insensitive name.
+pub fn find_template_by_name(name: str) -> Option<TemplateKind> {
+    let key = name_key(name)
+    for t in builtin_templates() {
+        if name_key(TemplateKind.name(t)) == key {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+/// Instantiates starter template `kind` into `s` (optionally under `custom_name`).
+pub fn ProfileStore.create_from_template(mut s: ProfileStore, kind: TemplateKind, custom_name: Option<str>) -> Profile fails { ProfileError } {
+    let tpl = template_profile(kind)
+    let target_name = match custom_name {
+        .Some(n) => n.clone()
+        .None => tpl.name
+    }
+    s.create_profile_with(ProfileSpec {
+        name: target_name
+        icon: tpl.icon
+        settings: tpl.settings
+        keybindings: tpl.keybindings
+        extensions: tpl.extensions
+        snippets: tpl.snippets
+        tasks: tpl.tasks
+        global_state: tpl.global_state
+    })?
+}

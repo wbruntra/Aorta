@@ -19,6 +19,10 @@ uint64_t blood_mac_take_open_path(uint8_t *dst, uint64_t len);
 #define UI_EXT_PREMULTIPLIED 1u
 #define UI_EXT_LINEAR        2u
 
+// TextRun.align sentinel (bits 0..1 == 3): left-aligned run without U+2026 ellipsis truncation.
+#ifndef UI_RUN_NO_ELLIPSIS
+#define UI_RUN_NO_ELLIPSIS   0x03u
+#endif
 // TextRun.align backdrop polarity bits (bits 4..5; 0 = auto).
 #ifndef UI_RUN_ON_LIGHT
 #define UI_RUN_ON_LIGHT      0x10u

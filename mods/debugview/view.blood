@@ -75,6 +75,7 @@ priv const TOOLBAR_GAP: f32 = 2.0
 priv const TOOLBAR_RADIUS: f32 = 16.0
 priv const SECTION_PILL_H: f32 = 14.0
 priv const SMALL_BTN: f32 = 18.0
+priv const CP_CLEAR_ALL: u32 = 0xEABFu32 // clear-all (not yet in aorta.icons.Icon)
 priv const TAU: f32 = 6.2831855
 
 /// Column widths for one variable row: indented name, monospace value, right-aligned type.
@@ -502,14 +503,38 @@ fn section_header<Msg>(mut v: ui.View<Msg>, key: str, title: str, open: bool, co
         v.decorative()
         if has_icon {
             v.row("hdr-actions", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
-                let act_st = v.style(ui.Style {
-                    color: .Some(look.text), hover_color: .Some(look.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(look.hover)
-                    font: ui.Font.sized(16.0, aorta.icons.FACE_CODICON), radius: 3.0, pad: ui.Insets.zero()
-                })
                 if hover_icon is .AddWatch {
-                    v.button_box("watch-add", "Add Watch Expression", .Fixed(18.0), .Fixed(18.0), act_st, send(.BeginAddWatch))
+                    let hit_id = v.scope_id().child("watch-add").child("action")
+                    v.stack("watch-add", ui.Box { w: .Fixed(SMALL_BTN), h: .Fixed(SMALL_BTN) }, |mut v| {
+                        let st = v.style(ui.Style {
+                            color: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero()
+                            radius: 3.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(look.hover)
+                            pressed_bg: .Some(look.select), focus_for: hit_id
+                        })
+                        v.button_box("action", "Add Watch Expression", .Fill, .Fill, st, send(.BeginAddWatch))
+                        v.row("icon-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            aorta.icons.draw(mut v, "icon", aorta.icons.Icon.Add, 14.0, look.text)
+                        }
+                        v.decorative()
+                    })
                 } else {
-                    v.button_box("bp-clear", "Remove All Breakpoints", .Fixed(18.0), .Fixed(18.0), act_st, send(.RemoveAllBreakpoints))
+                    let hit_id = v.scope_id().child("bp-clear").child("action")
+                    v.stack("bp-clear", ui.Box { w: .Fixed(SMALL_BTN), h: .Fixed(SMALL_BTN) }, |mut v| {
+                        let st = v.style(ui.Style {
+                            color: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero()
+                            radius: 3.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(look.hover)
+                            pressed_bg: .Some(look.select), focus_for: hit_id
+                        })
+                        v.button_box("action", "Remove All Breakpoints", .Fill, .Fill, st, send(.RemoveAllBreakpoints))
+                        v.row("icon-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            let ic = v.style(ui.Style {
+                                color: .Some(look.text)
+                                font: ui.Font.aligned(14.0, aorta.icons.FACE_CODICON, .Center)
+                            })
+                            v.text_box("icon", std.text.from_scalar(CP_CLEAR_ALL), .Fixed(14.0), .Fixed(14.0), ic)
+                        }
+                        v.decorative()
+                    })
                 }
             }
         }
@@ -1205,11 +1230,21 @@ pub fn console<Msg>(mut v: ui.View<Msg>, input: DebugInput, panel: Panel, look: 
             })
             if expandable {
                 v.row("cline-row-${i}", ui.Box { w: .Fill, h: .Fixed(CONSOLE_ROW_H), align: .Center }) { mut v =>
-                    let chev = v.style(ui.Style {
-                        color: .Some(look.muted), hover_color: .Some(look.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(look.hover)
-                        font: ui.Font.sized(16.0, aorta.icons.FACE_CODICON), pad: ui.Insets.zero()
+                    let hit_id = v.scope_id().child("cline-toggle").child("action")
+                    v.stack("cline-toggle", ui.Box { w: .Fixed(16.0), h: .Fixed(CONSOLE_ROW_H) }, |mut v| {
+                        let chev = v.style(ui.Style {
+                            color: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero()
+                            radius: 3.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(look.hover)
+                            pressed_bg: .Some(look.select), focus_for: hit_id
+                        })
+                        v.button_box("action", if open { "Collapse Value" } else { "Expand Value" }, .Fill, .Fill, chev, send(.ToggleConsoleLine { index: i }))
+                        if open { v.describe(ui.EXPANDED, "") }
+                        let ink = if v.is_hovered(hit_id) { look.text } else { look.muted }
+                        v.row("icon-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            aorta.icons.draw(mut v, "icon", if open { aorta.icons.Icon.ChevronDown } else { aorta.icons.Icon.ChevronRight }, 14.0, ink)
+                        }
+                        v.decorative()
                     })
-                    v.button_box("cline-toggle", if open { "Collapse Value" } else { "Expand Value" }, .Fixed(16.0), .Fixed(CONSOLE_ROW_H), chev, send(.ToggleConsoleLine { index: i }))
                     v.text_box("cline-${i}", shown, .Fill, .Fixed(CONSOLE_ROW_H), st)
                 }
             } else {
@@ -1242,4 +1277,185 @@ pub fn console<Msg>(mut v: ui.View<Msg>, input: DebugInput, panel: Panel, look: 
         v.on_key(.Up, ui.Mods {}, send(.ConsoleHistory { back: true }))
         v.on_key(.Down, ui.Mods {}, send(.ConsoleHistory { back: false }))
     }
+}
+
+priv enum CodiconRegMsg { Act { act: Action } }
+
+priv struct CodiconRegApp {
+    input: DebugInput
+    panel: Panel
+    acts: Vec<Action> = []
+}
+
+priv fn codicon_reg_draw_side(s: CodiconRegApp, mut v: ui.View<CodiconRegMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        sidebar(mut v, s.input, s.panel, Look.aorta(), 260.0, 520.0, |move act| .Act { act: move act })
+    }
+}
+
+priv fn codicon_reg_draw_console(s: CodiconRegApp, mut v: ui.View<CodiconRegMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        console(mut v, s.input, s.panel, Look.aorta(), 520.0, 240.0, |move act| .Act { act: move act })
+    }
+}
+
+priv fn codicon_reg_on(mut s: CodiconRegApp, move msg: CodiconRegMsg, move cmds: ui.Cmds<CodiconRegMsg>) -> ui.Cmds<CodiconRegMsg> {
+    match move msg {
+        .Act { act } => { s.acts.push(act) }
+    }
+    cmds
+}
+
+priv fn codicon_reg_visible_ink(color: Option<ui.Color>) -> bool {
+    match color {
+        .Some(c) => c.a > 0.0
+        .None => true
+    }
+}
+
+priv fn codicon_reg_node_is_str<Msg>(w: ui.Scene<Msg>, node_i: u64, target: str) -> bool {
+    let n = w.slab.v.decl.text_len[node_i].to_u64()
+    if n != target.len() { return false }
+    let off = w.slab.v.decl.text_at[node_i].to_u64()
+    for k in 0..n {
+        if w.slab.v.decl.bytes[off + k] != target.byte(k) { return false }
+    }
+    true
+}
+
+priv fn codicon_reg_assert_label_hidden<Msg>(w: ui.Scene<Msg>, target: str) {
+    let found: u64 = 0u64
+    for i in 0..w.slab.v.decl.id.len() {
+        if codicon_reg_node_is_str(w, i, target) {
+            found += 1u64
+            let f = w.slab.v.decl.font[i]
+            let si = w.slab.v.decl.style[i].to_u64()
+            let has_st = si < w.slab.v.decl.styles.len()
+            let st_font_bad = has_st && w.slab.v.decl.styles[si].font.face == aorta.icons.FACE_CODICON && w.slab.v.decl.styles[si].font.size_pt > 0.0
+            let vis = if has_st { codicon_reg_visible_ink(w.slab.v.decl.styles[si].color) } else { true }
+            assert !(f.face == aorta.icons.FACE_CODICON && f.size_pt > 0.0 && vis)
+            assert !(st_font_bad && vis)
+            assert f.size_pt == 0.0
+            assert !vis
+        }
+    }
+    assert found > 0u64
+}
+
+priv fn codicon_reg_assert_icon_leaf<Msg>(w: ui.Scene<Msg>, icon_id: ui.Id, want_cp: u32) {
+    let found: u64 = 0u64
+    for i in 0..w.slab.v.decl.id.len() {
+        if w.slab.v.decl.id[i] == icon_id {
+            found += 1u64
+            let f = w.slab.v.decl.font[i]
+            let si = w.slab.v.decl.style[i].to_u64()
+            let has_st = si < w.slab.v.decl.styles.len()
+            assert has_st
+            assert f.face == aorta.icons.FACE_CODICON && f.size_pt > 0.0
+            assert codicon_reg_visible_ink(w.slab.v.decl.styles[si].color)
+            let want = std.text.from_scalar(want_cp)
+            assert codicon_reg_node_is_str(w, i, want)
+        }
+    }
+    assert found == 1u64
+}
+
+priv fn codicon_reg_assert_no_prose<Msg>(w: ui.Scene<Msg>) {
+    for i in 0..w.slab.v.decl.id.len() {
+        let n = w.slab.v.decl.text_len[i].to_u64()
+        if n <= 4u64 { continue }
+        let f = w.slab.v.decl.font[i]
+        let si = w.slab.v.decl.style[i].to_u64()
+        let vis = if si < w.slab.v.decl.styles.len() { codicon_reg_visible_ink(w.slab.v.decl.styles[si].color) } else { true }
+        if f.face == aorta.icons.FACE_CODICON && f.size_pt > 0.0 {
+            assert !vis
+        }
+        if si < w.slab.v.decl.styles.len() {
+            let sf = w.slab.v.decl.styles[si].font
+            if sf.face == aorta.icons.FACE_CODICON && sf.size_pt > 0.0 {
+                assert !vis
+            }
+        }
+    }
+}
+
+test "headless: header watch-add and bp-clear render codicon glyphs instead of English prose" {
+    let input = DebugInput {
+        has_launch_json: true
+        configs: ["Debug"]
+        breakpoints: [Breakpoint { file: 1u64, path: "C:\\proj\\main.blood", line: 4u64, enabled: true, verified: true }]
+    }
+    let app = CodiconRegApp { input, panel: Panel.new() }
+    let w = ui.Scene.open<CodiconRegMsg>(256u64, 320.0, 560.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, codicon_reg_draw_side)
+    let side = ui.key("root").child("debugview-side")
+
+    // Hover WATCH section header to reveal watch-add.
+    let watch_head = side.child("watch-head").child("head-watch")
+    let .Some(wh) = w.rect_of(watch_head) else { assert false; return }
+    w.input_with(mut app, .Move { x: wh.x + wh.w * 0.5, y: wh.y + wh.h * 0.5 }, codicon_reg_draw_side, codicon_reg_on)
+    let _ = w.step_with(app, mut sh, text, codicon_reg_draw_side)
+    let watch_add = watch_head.child("hdr-actions").child("watch-add")
+    let .Some(wr) = w.rect_of(watch_add) else { assert false; return }
+    assert std.f32.abs(wr.w - 18.0) < 0.05 && std.f32.abs(wr.h - 18.0) < 0.05
+    assert w.a11y.speak(watch_add.child("action")) == "Add Watch Expression, button"
+    assert w.a11y.node(watch_add.child("icon-wrap").child("icon")) is .None
+    codicon_reg_assert_label_hidden(w, "Add Watch Expression")
+    codicon_reg_assert_icon_leaf(w, watch_add.child("icon-wrap").child("icon"), aorta.icons.codepoint(.Add))
+    codicon_reg_assert_no_prose(w)
+    w.input_with(mut app, .Activate { id: watch_add.child("action") }, codicon_reg_draw_side, codicon_reg_on)
+    assert app.acts.len() == 1u64 && app.acts[0] == Action.BeginAddWatch
+
+    // Hover BREAKPOINTS section header to reveal bp-clear.
+    let bp_head = side.child("head-bp")
+    let .Some(bh) = w.rect_of(bp_head) else { assert false; return }
+    w.input_with(mut app, .Move { x: bh.x + bh.w * 0.5, y: bh.y + bh.h * 0.5 }, codicon_reg_draw_side, codicon_reg_on)
+    let _ = w.step_with(app, mut sh, text, codicon_reg_draw_side)
+    let bp_clear = bp_head.child("hdr-actions").child("bp-clear")
+    let .Some(br) = w.rect_of(bp_clear) else { assert false; return }
+    assert std.f32.abs(br.w - 18.0) < 0.05 && std.f32.abs(br.h - 18.0) < 0.05
+    assert w.a11y.speak(bp_clear.child("action")) == "Remove All Breakpoints, button"
+    assert w.a11y.node(bp_clear.child("icon-wrap").child("icon")) is .None
+    codicon_reg_assert_label_hidden(w, "Remove All Breakpoints")
+    codicon_reg_assert_icon_leaf(w, bp_clear.child("icon-wrap").child("icon"), CP_CLEAR_ALL)
+    codicon_reg_assert_no_prose(w)
+    w.input_with(mut app, .Activate { id: bp_clear.child("action") }, codicon_reg_draw_side, codicon_reg_on)
+    assert app.acts.len() == 2u64 && app.acts[1] == Action.RemoveAllBreakpoints
+}
+
+test "headless: console cline-toggle renders chevron codicon instead of English prose" {
+    let input = DebugInput {
+        state: .Stopped { reason: "step" }
+        console: [ConsoleLine { category: .Output, text: "obj", reference: 7u64 }]
+        variables: [Variable { parent: 7u64, name: "x", value: "42" }]
+    }
+    let app = CodiconRegApp { input, panel: Panel.new() }
+    let w = ui.Scene.open<CodiconRegMsg>(256u64, 560.0, 280.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, codicon_reg_draw_console)
+    let toggle = ui.key("root").child("debug-console").child("console-body").child("cline-row-0").child("cline-toggle")
+    let .Some(tr) = w.rect_of(toggle) else { assert false; return }
+    assert std.f32.abs(tr.w - 16.0) < 0.05 && std.f32.abs(tr.h - CONSOLE_ROW_H) < 0.05
+    assert w.a11y.speak(toggle.child("action")) == "Expand Value, button"
+    assert w.a11y.node(toggle.child("icon-wrap").child("icon")) is .None
+    codicon_reg_assert_label_hidden(w, "Expand Value")
+    codicon_reg_assert_icon_leaf(w, toggle.child("icon-wrap").child("icon"), aorta.icons.codepoint(.ChevronRight))
+    codicon_reg_assert_no_prose(w)
+    w.input_with(mut app, .Activate { id: toggle.child("action") }, codicon_reg_draw_console, codicon_reg_on)
+    assert app.acts.len() == 1u64 && app.acts[0] == Action.ToggleConsoleLine { index: 0u64 }
+
+    // Expanded state uses Collapse Value (still hidden) and ChevronDown codicon.
+    app.panel.console_expanded.push(0u64)
+    let w2 = ui.Scene.open<CodiconRegMsg>(256u64, 560.0, 280.0)
+    let sh2 = ui.Window.headless(.Dark)
+    let _ = w2.step_with(app, mut sh2, text, codicon_reg_draw_console)
+    let toggle2 = ui.key("root").child("debug-console").child("console-body").child("cline-row-0").child("cline-toggle")
+    assert w2.a11y.speak(toggle2.child("action")) == "Collapse Value, button, expanded"
+    assert w2.a11y.node(toggle2.child("icon-wrap").child("icon")) is .None
+    codicon_reg_assert_label_hidden(w2, "Collapse Value")
+    codicon_reg_assert_icon_leaf(w2, toggle2.child("icon-wrap").child("icon"), aorta.icons.codepoint(.ChevronDown))
+    codicon_reg_assert_no_prose(w2)
 }

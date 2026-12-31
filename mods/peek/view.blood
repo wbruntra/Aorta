@@ -262,6 +262,7 @@ priv fn draw_ref<M: std.Clone>(mut v: ui.View<M>, p: Peek, row: u64, group: u64,
     let _ = put_text(mut v, place, ROW_PAD_X, ROW_H, font, ink)
     let over = v.style(ui.Style {
         radius: 0.0, color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear())
+        font: ui.Font.sized(0.0, 0u8)
         hover_bg: .Some(look.hover), pressed_bg: .Some(look.select)
         pad: ui.Insets.zero()
     })

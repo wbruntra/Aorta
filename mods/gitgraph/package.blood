@@ -1,0 +1,7 @@
+/// `aorta.gitgraph`: Visual Git commit graph parser, deterministic linear-time DAG swimlane
+/// layout engine with lane compaction, filtering, and O(1) virtualized viewport slicing.
+/// Pure Blood with zero external dependencies; every exported type satisfies `std.Storable`.
+Package {
+    name: "aorta.gitgraph"
+    test_caps: [.Clock]
+}

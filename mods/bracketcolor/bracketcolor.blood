@@ -1,0 +1,527 @@
+namespace aorta.bracketcolor
+
+pub const MAX_BYTES: u64 = 4_194_304
+pub const MAX_LINES: u64 = 262_144
+pub const MAX_BRACKETS: u64 = 262_144
+pub const MAX_DEPTH: u32 = 1024
+pub const COLOR_SLOTS: u32 = 6
+pub const ERROR_SLOT: u32 = COLOR_SLOTS
+
+priv const NONE: u32 = 0xFFFFFFFF
+priv const LINE_COMMENT: u8 = 1
+priv const BLOCK_COMMENT: u8 = 2
+
+@derive(Copy, Eq)
+pub enum ScanStatus { Ready, ByteLimit, LineLimit, BracketLimit, NestingLimit }
+
+@derive(Copy, Eq)
+pub enum GuideMode { Off, Active, All }
+
+@derive(Copy)
+pub struct Options {
+    pub colorize: bool = true
+    /// Exclusive document byte limit for spans on horizontally clipped rows.
+    pub span_end: u64 = MAX_BYTES
+    pub guides: GuideMode = .Off
+    pub horizontal: GuideMode = .Active
+    pub highlight_active: bool = true
+}
+
+/// Zero-based coordinates. Columns expand tabs and count each UTF-8 scalar once.
+@derive(Copy, Eq)
+pub struct Position {
+    pub offset: u32
+    pub line: u32
+    pub column: u32
+}
+
+/// A single ASCII bracket at the half-open byte range [at.offset, at.offset + 1).
+@derive(Copy, Eq)
+pub struct Span {
+    pub at: Position
+    pub byte: u8
+    pub depth: u32
+    pub slot: u32
+}
+
+@derive(Copy, Eq)
+pub struct Pair {
+    pub open: Position
+    pub close: Position
+    pub depth: u32
+    pub slot: u32
+}
+
+@derive(Copy, Eq)
+pub struct VerticalGuide {
+    pub first_line: u32
+    pub end_line: u32
+    pub column: u32
+}
+
+@derive(Copy, Eq)
+pub struct HorizontalGuide {
+    pub line: u32
+    pub first_column: u32
+    pub end_column: u32
+    pub at_bottom: bool
+}
+
+@derive(Copy, Eq)
+pub struct Guide {
+    pub pair: Pair
+    pub active: bool
+    pub vertical: Option<VerticalGuide>
+    pub opening: Option<HorizontalGuide>
+    pub closing: Option<HorizontalGuide>
+}
+
+pub struct Viewport {
+    pub spans: Vec<Span> = []
+    pub active_pair: Option<Pair> = .None
+    pub guides: Vec<Guide> = []
+}
+
+@derive(Copy)
+priv struct Token {
+    at: Position
+    byte: u8
+    depth: u32
+    // For an opener, the next outer opener. For other tokens, the stack top
+    // after this byte. Mate is NONE for both unmatched openers and closers.
+    parent: u32
+    mate: u32
+    opening: bool
+}
+
+pub struct Index {
+    status: ScanStatus = .Ready
+    length: u64 = 0
+    lines: u64 = 0
+    tokens: Vec<Token> = []
+    indents: Vec<u32> = []
+}
+
+pub fn Index.status(index: Index) -> ScanStatus { index.status }
+pub fn Index.line_count(index: Index) -> u64 { index.lines }
+
+@inline
+priv fn partner(byte: u8) -> u8 {
+    if byte == 40 { 41 } else if byte == 91 { 93 } else if byte == 123 { 125 } else { 0 }
+}
+
+@inline
+priv fn closing(byte: u8) -> bool { byte == 41 || byte == 93 || byte == 125 }
+
+@inline
+priv fn min(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+@inline
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+@inline
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+@inline
+priv fn ends_with_ascii(text: str, end: u64, word: str) -> bool {
+    let n = word.len()
+    if end < n { return false }
+    let start = end - n
+    for i in 0..n {
+        if text.byte(start + i) != word.byte(i) { return false }
+    }
+    start == 0 || !is_ident_cont(text.byte(start - 1))
+}
+
+/// Only treat an unquoted identifier in a reference, generic list or bound
+/// as a lifetime. Real literals still use the scanner's escape/column logic.
+priv fn lifetime(text: str, at: u64) -> bool {
+    let p = at + 1
+    if p >= text.len() || !is_ident_start(text.byte(p)) { return false }
+    while p < text.len() && is_ident_cont(text.byte(p)) { p += 1 }
+    if p < text.len() && text.byte(p) == 39 { return false }
+    let before = at
+    while before > 0 && (text.byte(before - 1) == 32 || text.byte(before - 1) == 9) { before -= 1 }
+    let prev = if before > 0 { text.byte(before - 1) } else { 0u8 }
+    if prev == 60 { return true } // <
+    if prev == 38 && !(before >= 2 && text.byte(before - 2) == 38) { return true } // & (not &&)
+    while p < text.len() && (text.byte(p) == 32 || text.byte(p) == 9) { p += 1 }
+    let next = if p < text.len() { text.byte(p) } else { 0u8 }
+    // Further generic parameters, bounds and loop labels.
+    if next == 58 { return prev == 44 || prev == 123 || prev == 59 || prev == 10 || prev == 0 }
+    if prev == 44 || prev == 58 || prev == 43 {
+        return next == 44 || next == 62 || next == 41 || next == 93 || next == 43 || next == 123 || next == 59 || next == 10 || next == 13 || next == 0
+    }
+    if next == 59 && ends_with_ascii(text, before, "break") { return true }
+    next == 59 && ends_with_ascii(text, before, "continue")
+}
+
+/// Build a range-minimum tree from the per-line indentations. Blank lines
+/// have indent NONE, which leaves the minimum of nonblank lines unchanged.
+priv fn indent_tree(indents: Vec<u32>) -> Vec<u32> {
+    let n = indents.len()
+    let tree = Vec.with_capacity<u32>(2 * n)
+    for _ in 0..n { tree.push(NONE) }
+    for i in 0..n { tree.push(indents[i]) }
+    let i = n - 1
+    while i > 0 {
+        tree[i] = min(tree[2 * i], tree[2 * i + 1])
+        i -= 1
+    }
+    tree
+}
+
+/// Scan a document revision. The two scanner buffers reserve their maximum
+/// possible lengths before reading the first byte. The opener links act as
+/// the stack, so no separate stack or per-byte heap work is needed.
+pub fn scan(text: str, tab_size: u32 = 4) -> Index {
+    let n = text.len()
+    if n > MAX_BYTES { return Index { status: .ByteLimit } }
+
+    let tab_size = if tab_size == 0 { 4 } else { min(tab_size, 256) }
+    let tokens = Vec.with_capacity<Token>(if n < MAX_BRACKETS { n } else { MAX_BRACKETS })
+    let indents = Vec.with_capacity<u32>(if n < MAX_LINES { n + 1 } else { MAX_LINES })
+    let top = NONE
+    let depth = 0u32
+    let row = 0u32
+    let column = 0u32
+    let indent = NONE
+    let mode = 0u8
+    let escaped = false
+    let offset = 0u64
+
+    while offset < n {
+        let start = offset
+        let byte = text.byte(offset)
+        offset += 1
+        if byte == 10 || byte == 13 {
+            if row.to_u64() + 1 == MAX_LINES { return Index { status: .LineLimit } }
+            indents.push(indent)
+            row += 1
+            column = 0
+            indent = NONE
+            if byte == 13 && offset < n && text.byte(offset) == 10 { offset += 1 }
+            if mode == LINE_COMMENT || ((mode == 34 || mode == 39) && !escaped) { mode = 0 }
+            escaped = false
+            continue
+        }
+
+        let at_column = column
+        if byte == 9 {
+            column += tab_size - column % tab_size
+        } else if (byte & 0xC0u8) != 0x80u8 {
+            column += 1
+        }
+        if indent == NONE && byte != 9 && byte != 32 { indent = at_column }
+
+        if mode == LINE_COMMENT { continue }
+        if mode == BLOCK_COMMENT {
+            if byte == 42 && offset < n && text.byte(offset) == 47 {
+                mode = 0
+                offset += 1
+                column += 1
+            }
+            continue
+        }
+        if mode != 0 {
+            if escaped {
+                escaped = false
+            } else if byte == 92 {
+                escaped = true
+            } else if byte == mode {
+                mode = 0
+            }
+            continue
+        }
+        if byte == 39 && lifetime(text, start) { continue }
+        if byte == 34 || byte == 39 || byte == 96 {
+            mode = byte
+            continue
+        }
+        if byte == 47 && offset < n {
+            let next = text.byte(offset)
+            if next == 47 || next == 42 {
+                mode = if next == 47 { LINE_COMMENT } else { BLOCK_COMMENT }
+                offset += 1
+                column += 1
+            }
+            continue
+        }
+
+        let opening = partner(byte) != 0
+        if !opening && !closing(byte) { continue }
+        if tokens.len() == MAX_BRACKETS { return Index { status: .BracketLimit } }
+        let id = tokens.len().to_u32()
+        let at = Position { offset: start.to_u32(), line: row, column: at_column }
+        if opening {
+            if depth == MAX_DEPTH { return Index { status: .NestingLimit } }
+            tokens.push(Token { at, byte, depth, parent: top, mate: NONE, opening: true })
+            top = id
+            depth += 1
+        } else {
+            let mate = NONE
+            if top != NONE && partner(tokens[top.to_u64()].byte) == byte {
+                mate = top
+                top = tokens[mate.to_u64()].parent
+                tokens[mate.to_u64()].mate = id
+                depth -= 1
+            }
+            tokens.push(Token { at, byte, depth, parent: top, mate, opening: false })
+        }
+    }
+
+    indents.push(indent)
+    Index { length: n, lines: indents.len(), tokens, indents: indent_tree(indents) }
+}
+
+priv fn first_token_on_or_after(index: Index, line: u64) -> u64 {
+    let lo = 0u64
+    let hi = index.tokens.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if index.tokens[mid].at.line.to_u64() < line { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn stack_before(index: Index, token: u64) -> u32 {
+    if token == 0 { return NONE }
+    let prev = token - 1
+    let t = index.tokens[prev]
+    if t.opening { prev.to_u32() } else { t.parent }
+}
+
+priv fn active_opening(index: Index, cursor: Option<u64>) -> u32 {
+    if cursor is .Some(at) {
+        if at > index.length { return NONE }
+        let lo = 0u64
+        let hi = index.tokens.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if index.tokens[mid].at.offset.to_u64() <= at { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 { return NONE }
+        let prev = index.tokens[lo - 1]
+        if !prev.opening && prev.mate != NONE && prev.at.offset.to_u64() == at { return prev.mate }
+        let open = stack_before(index, lo)
+        while open != NONE {
+            let token = index.tokens[open.to_u64()]
+            if token.mate != NONE { return open }
+            open = token.parent
+        }
+    }
+    NONE
+}
+
+priv fn pair_at(index: Index, open: u32) -> Pair {
+    let a = index.tokens[open.to_u64()]
+    let b = index.tokens[a.mate.to_u64()]
+    Pair { open: a.at, close: b.at, depth: a.depth, slot: a.depth % COLOR_SLOTS }
+}
+
+priv fn min_indent(index: Index, start: u32, end: u32) -> u32 {
+    let lo = index.lines + start.to_u64()
+    let hi = index.lines + end.to_u64()
+    let best = NONE
+    while lo < hi {
+        if lo % 2 == 1 {
+            best = min(best, index.indents[lo])
+            lo += 1
+        }
+        if hi % 2 == 1 {
+            hi -= 1
+            best = min(best, index.indents[hi])
+        }
+        lo /= 2
+        hi /= 2
+    }
+    best
+}
+
+priv fn guide_at(index: Index, pair: Pair, first: u32, end: u32,
+                 active: bool, options: Options) -> Option<Guide> {
+    let horizontal = options.horizontal == .All || (options.horizontal == .Active && active)
+    let active = active && options.highlight_active
+    let a = pair.open
+    let b = pair.close
+    if a.line == b.line {
+        if !horizontal || a.column + 1 >= b.column { return .None }
+        let opening = HorizontalGuide { line: a.line, first_column: a.column + 1,
+                                        end_column: b.column, at_bottom: true }
+        return .Some(Guide { pair, active, vertical: .None, opening: .Some(opening), closing: .None })
+    }
+
+    let column = min(min(a.column, b.column), min_indent(index, a.line + 1, b.line))
+    let close_indent = index.indents[index.lines + b.line.to_u64()]
+    let bottom = close_indent < b.column
+    let from = if a.line < first { first } else { a.line }
+    let to = min(end, b.line + (if bottom { 1 } else { 0 }))
+    let vertical: Option<VerticalGuide> = if from < to {
+        .Some(VerticalGuide { first_line: from, end_line: to, column })
+    } else { .None }
+    let opening: Option<HorizontalGuide> = if horizontal && a.line >= first && a.line < end && column < a.column {
+        .Some(HorizontalGuide { line: a.line, first_column: column, end_column: a.column, at_bottom: true })
+    } else { .None }
+    let closing: Option<HorizontalGuide> = if horizontal && b.line >= first && b.line < end && column < b.column {
+        .Some(HorizontalGuide { line: b.line, first_column: column, end_column: b.column, at_bottom: bottom })
+    } else { .None }
+    if vertical is .None && opening is .None && closing is .None { return .None }
+    .Some(Guide { pair, active, vertical, opening, closing })
+}
+
+/// Update reusable viewport output for the half-open line range [first_line, end_line).
+/// The innermost balanced pair containing the cursor byte is returned independently
+/// of the viewport and settings. Both bracket bytes belong to their pair.
+pub fn query(index: Index, first_line: u64, end_line: u64, cursor: Option<u64>,
+             options: Options, mut out: Viewport) {
+    out.spans.clear()
+    out.guides.clear()
+    out.active_pair = .None
+    if index.status != .Ready { return }
+
+    let active = active_opening(index, cursor)
+    if active != NONE { out.active_pair = .Some(pair_at(index, active)) }
+    let limit = if end_line < index.lines { end_line } else { index.lines }
+    if first_line >= limit { return }
+    let first = first_line.to_u32()
+    let end = limit.to_u32()
+    if options.guides == .Active {
+        if out.active_pair is .Some(pair) {
+            if pair.open.line < end && pair.close.line >= first {
+                if guide_at(index, pair, first, end, true, options) is .Some(guide) { out.guides.push(guide) }
+            }
+        }
+    }
+    if !options.colorize && options.guides != .All { return }
+
+    let start_token = first_token_on_or_after(index, first_line)
+    let end_token = first_token_on_or_after(index, limit)
+    if options.guides == .All {
+        // Enclosing pairs can span the viewport without a single visible bracket.
+        let open = stack_before(index, start_token)
+        while open != NONE {
+            let token = index.tokens[open.to_u64()]
+            if token.mate != NONE {
+                let pair = pair_at(index, open)
+                if pair.close.line >= first {
+                    if guide_at(index, pair, first, end, open == active, options) is .Some(guide) {
+                        out.guides.push(guide)
+                    }
+                }
+            }
+            open = token.parent
+        }
+    }
+
+    for id in start_token..end_token {
+        let token = index.tokens[id]
+        let in_range = token.at.offset.to_u64() < options.span_end
+        if !in_range && options.guides != .All { break }
+        if options.colorize && in_range && (!token.opening || token.mate != NONE) {
+            let slot = if token.mate == NONE { ERROR_SLOT } else { token.depth % COLOR_SLOTS }
+            out.spans.push(Span { at: token.at, byte: token.byte, depth: token.depth, slot })
+        }
+        if options.guides == .All && token.opening && token.mate != NONE {
+            let pair = pair_at(index, id.to_u32())
+            if guide_at(index, pair, first, end, id.to_u32() == active, options) is .Some(guide) {
+                out.guides.push(guide)
+            }
+        }
+    }
+}
+
+/// Theme token for a colorized bracket span.
+pub fn bracket_theme_key(slot: u32) -> str {
+    match slot {
+        0 => "editorBracketHighlight.foreground1",
+        1 => "editorBracketHighlight.foreground2",
+        2 => "editorBracketHighlight.foreground3",
+        3 => "editorBracketHighlight.foreground4",
+        4 => "editorBracketHighlight.foreground5",
+        5 => "editorBracketHighlight.foreground6",
+        _ => "editorBracketHighlight.unexpectedBracket.foreground",
+    }
+}
+
+/// Theme token for a guide. The active flag is already gated by highlight_active.
+pub fn guide_theme_key(guide: Guide) -> str {
+    if guide.active {
+        match guide.pair.slot {
+            0 => "editorBracketPairGuide.activeBackground1",
+            1 => "editorBracketPairGuide.activeBackground2",
+            2 => "editorBracketPairGuide.activeBackground3",
+            3 => "editorBracketPairGuide.activeBackground4",
+            4 => "editorBracketPairGuide.activeBackground5",
+            _ => "editorBracketPairGuide.activeBackground6",
+        }
+    } else {
+        match guide.pair.slot {
+            0 => "editorBracketPairGuide.background1",
+            1 => "editorBracketPairGuide.background2",
+            2 => "editorBracketPairGuide.background3",
+            3 => "editorBracketPairGuide.background4",
+            4 => "editorBracketPairGuide.background5",
+            _ => "editorBracketPairGuide.background6",
+        }
+    }
+}
+
+test "Rust and Blood lifetimes keep brackets paired and colored" {
+    let text = "fn f<'a>(x: &'a [u8]) { let c = '('; }"
+    let index = scan(text)
+    let out = Viewport {}
+    query(index, 0, 1, .None, Options {}, mut out)
+    assert index.status() == .Ready
+    // Expected brackets: `(`, `[`, `]`, `)`, `{`, `}` — the `(` inside `'('` is skipped.
+    assert out.spans.len() == 6
+    assert out.spans[0].byte == 40 && out.spans[0].slot == 0
+    assert out.spans[1].byte == 91 && out.spans[1].slot == 1
+    assert out.spans[2].byte == 93 && out.spans[2].slot == 1
+    assert out.spans[3].byte == 41 && out.spans[3].slot == 0
+    assert out.spans[4].byte == 123 && out.spans[4].slot == 0
+    assert out.spans[5].byte == 125 && out.spans[5].slot == 0
+}
+
+test "nested generics with multiple lifetimes and escapes preserve pairing" {
+    let text = "struct S<'a, 'b: 'a, 'c> { x: &'a Vec<Option<&'b [u8]>>, y: &'static str, ch: '\\u{28}', hx: '\\x29' }"
+    let index = scan(text)
+    let out = Viewport {}
+    query(index, 0, 1, .None, Options {}, mut out)
+    assert index.status() == .Ready
+    // Expected brackets: `{`, `[`, `]`, `}` — brackets inside `'\u{28}'` and `'\x29'` are ignored.
+    assert out.spans.len() == 4
+    assert out.spans[0].byte == 123 && out.spans[0].slot == 0
+    assert out.spans[1].byte == 91 && out.spans[1].slot == 1
+    assert out.spans[2].byte == 93 && out.spans[2].slot == 1
+    assert out.spans[3].byte == 125 && out.spans[3].slot == 0
+
+    let js = "const s = 'hello world'; const t = 'a: b'; fn('([)]') + (1)"
+    query(scan(js), 0, 1, .None, Options {}, mut out)
+    assert out.spans.len() == 4
+    assert out.spans[0].byte == 40 && out.spans[1].byte == 41
+    assert out.spans[2].byte == 40 && out.spans[3].byte == 41
+
+    let label = "fn g<'a>(x: &'a str) { 'outer: loop { break 'outer; } }"
+    query(scan(label), 0, 1, .None, Options {}, mut out)
+    assert out.spans.len() == 6
+    assert out.spans[0].byte == 40 && out.spans[1].byte == 41
+    assert out.spans[2].byte == 123 && out.spans[3].byte == 123
+    assert out.spans[4].byte == 125 && out.spans[5].byte == 125
+
+    // Bound closing with `)` (impl Trait + 'static) and `&&` string guard in JS/C-like code.
+    let bound = "fn h(f: impl Fn() + 'static) { (1) }"
+    query(scan(bound), 0, 1, .None, Options {}, mut out)
+    assert out.spans.len() == 8
+    assert out.spans[0].byte == 40 && out.spans[3].byte == 41
+    assert out.spans[4].byte == 123 && out.spans[7].byte == 125
+
+    let logical = "if (a && 'hello (world)') { (2) }"
+    query(scan(logical), 0, 1, .None, Options {}, mut out)
+    assert out.spans.len() == 6
+    assert out.spans[0].byte == 40 && out.spans[1].byte == 41
+    assert out.spans[2].byte == 123 && out.spans[5].byte == 125
+}

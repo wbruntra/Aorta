@@ -1,0 +1,253 @@
+namespace aorta.restclient
+
+priv fn imported(command: str) -> Request {
+    match parse_curl(command) {
+        .Ok(req) => move req,
+        .Err(_) => { assert false; Request {} },
+    }
+}
+
+test "named and unnamed request sections have exact editor ranges" {
+    let file = parse_http("# preamble\n@host = example.test\n### first\n// before request\nPOST https://{{host}}/a HTTP/1.1\nContent-Type: text/plain\n\nbody\n###\nGET /b\n")
+    assert file.requests.len() == 2u64
+    let first = file.requests[0u64]
+    assert first.name == "first" && first.method == "POST" && first.http_version == "HTTP/1.1"
+    assert first.span.start_line == 4u64 && first.span.end_line == 8u64
+    assert (first.body ?? "") == "body\n"
+    let second = file.requests[1u64]
+    assert second.name == "" && second.url == "/b" && second.body is .None
+    assert second.span.start_line == 9u64 && second.span.end_line == 10u64
+}
+
+test "query continuations precede a URL fragment and preserve UTF-8" {
+    let file = parse_http("GET https://example.test/items#frag\n  ?city=Zürich\n// query note\n  &limit=2\nX-Next: yes\n")
+    let req = file.requests[0u64]
+    assert req.url == "https://example.test/items?city=Zürich&limit=2#frag"
+    assert req.headers.len() == 1u64
+    assert req.span.end_line == 5u64
+}
+
+test "query continuations extend an existing query without duplicate separators" {
+    let file = parse_http("GET /items?x=1&\n?y=2\n&z=3\n###\nGET /items\n&x=1\n")
+    assert file.requests[0u64].url == "/items?x=1&y=2&z=3"
+    assert file.requests[1u64].url == "/items?x=1"
+}
+
+test "UTF-8 BOM and CRLF keep source spans and body bytes intact" {
+    let file = parse_http("\u{feff}### round trip\r\nPOST /café\r\nX-Text: déjà\r\n\r\né\r\n\r\n  ## literal\r\n### next\r\nGET /next")
+    assert file.requests.len() == 2u64
+    let req = file.requests[0u64]
+    assert req.url == "/café" && req.headers[0u64].value == "déjà"
+    assert (req.body ?? "") == "é\r\n\r\n  ## literal\r\n"
+    assert req.span.start_line == 1u64 && req.span.end_line == 7u64
+    assert file.requests[1u64].span.start_line == 8u64 && file.requests[1u64].span.end_line == 9u64
+}
+
+test "body preserves comments declarations whitespace and missing final newline" {
+    let file = parse_http("POST /upload\rX-Blank:\r \t\r// literal\r@name = body\r  payload  ")
+    let req = file.requests[0u64]
+    assert req.headers[0u64].value == ""
+    assert (req.body ?? "") == "// literal\r@name = body\r  payload  "
+    assert file.variables.get_cloned_str("name") is .None
+    assert req.span.end_line == 6u64
+}
+
+test "duplicate headers and embedded colons are retained" {
+    let file = parse_http("PROPFIND / HTTP/2\nX-Test: first: part\nX-Test:\t second\t \n")
+    let req = file.requests[0u64]
+    assert req.method == "PROPFIND" && req.http_version == "HTTP/2"
+    assert req.headers.len() == 2u64
+    assert req.headers[0u64].name == "X-Test" && req.headers[0u64].value == "first: part"
+    assert req.headers[1u64].value == "second"
+}
+
+test "malformed sections and headers do not invalidate neighboring requests" {
+    let file = parse_http("###\nGET\nGET /bad HTTP/\nGET /extra HTTP/1.1 tail\n### ok\nGET /\nBad Header: nope\n:no name\n@ = nope\nX-Good: yes\n### end")
+    assert file.requests.len() == 1u64
+    let req = file.requests[0u64]
+    assert req.name == "ok" && req.span.start_line == 5u64 && req.span.end_line == 10u64
+    assert req.headers.len() == 1u64 && req.headers[0u64].value == "yes"
+    assert parse_http("").requests.is_empty()
+}
+
+test "file variables override environment values and the last declaration wins" {
+    let file = parse_http("@host = old\n@host = local\n@empty =\nGET {{ origin }}/{{ resource }}\n")
+    let env = Map.new<str, str>()
+    env.insert("host", "remote")
+    env.insert("empty", "fallback")
+    env.insert("origin", "https://{{host}}")
+    env.insert("resource", "status")
+    let req = resolve_request(file.requests[0u64], file.variables, env, DynamicVariables {})
+    assert req.url == "https://local/status"
+    assert resolve_text("a{{empty}}b", file.variables, env, DynamicVariables {}) == "ab"
+}
+
+test "resolve request URL headers and body without changing its source metadata" {
+    let file = parse_http("@id = 7\n### sample\nPOST /items/{{id}}\nX-Id: {{id}}\n\n{\"id\":{{id}}}")
+    let env = Map.new<str, str>()
+    let req = resolve_request(file.requests[0u64], file.variables, env, DynamicVariables {})
+    assert req.name == "sample" && req.url == "/items/7"
+    assert req.headers[0u64].value == "7" && (req.body ?? "") == "{\"id\":7}"
+    assert req.span.start_line == 2u64 && req.span.end_line == 6u64
+    assert file.requests[0u64].url == "/items/{{id}}"
+}
+
+test "cycles are guarded across both variable scopes and unrelated substitutions work" {
+    let file = parse_http("@a = {{b}}\n@self = {{self}}\n@fine = good")
+    let env = Map.new<str, str>()
+    env.insert("b", "{{a}}")
+    assert resolve_text("{{a}} {{self}} {{fine}}", file.variables, env, DynamicVariables {}) == "{{a}} {{self}} good"
+}
+
+test "unrecognized and incomplete placeholders preserve the original text" {
+    let variables = Map.new<str, str>()
+    assert resolve_text("{{ missing }} {{{{ never closes", variables, variables, DynamicVariables {}) == "{{ missing }} {{{{ never closes"
+    assert resolve_text("{{$$unsupported}} {{}}", variables, variables, DynamicVariables {}) == "{{$$unsupported}} {{}}"
+}
+
+test "expansion budget bounds large acyclic dependency graphs" {
+    let variables = Map.new<str, str>()
+    let name = "a"
+    variables.insert(name.clone(), "x")
+    for _ in 0u64..20u64 {
+        let value = std.text.Builder.new()
+        value.push_str("{{")
+        value.push_str(name)
+        value.push_str("}}{{")
+        value.push_str(name)
+        value.push_str("}}")
+        name.push("a")
+        variables.insert(name.clone(), value.finish())
+    }
+    let expression = "{{aaaaaaaaaaaaaaaaaaaaa}}"
+    assert resolve_text(expression, variables, variables, DynamicVariables {}) == expression
+}
+
+test "clock variables are deterministic and represent UTC" {
+    let vars = Map.new<str, str>()
+    assert resolve_text("{{$$timestamp}} {{$$isoTimestamp}}", vars, vars, DynamicVariables { unix_ns: 1704067200123000000i64 }) ==
+        "1704067200 2024-01-01T00:00:00.123Z"
+    assert resolve_text("{{$$timestamp}} {{$$isoTimestamp}}", vars, vars, DynamicVariables { unix_ns: -1i64 }) ==
+        "-1 1969-12-31T23:59:59.999999999Z"
+}
+
+test "seeded GUIDs are reproducible and use UUID version 4 and RFC variant bits" {
+    let vars = Map.new<str, str>()
+    let inputs = DynamicVariables { guid_seed: 42u64 }
+    let expression = "{{$$guid}}/{{$$guid}}"
+    let pair = resolve_text(expression, vars, vars, inputs)
+    assert pair == resolve_text(expression, vars, vars, inputs)
+    assert pair != resolve_text(expression, vars, vars, DynamicVariables { guid_seed: 43u64 })
+    assert pair.len() == 73u64 && pair.byte(36u64) == '/'
+    assert pair[0u64..36u64] != pair[37u64..73u64]
+    assert pair.byte(8u64) == '-' && pair.byte(13u64) == '-' && pair.byte(18u64) == '-' && pair.byte(23u64) == '-'
+    assert pair.byte(14u64) == '4'
+    let variant = pair.byte(19u64)
+    assert variant == '8' || variant == '9' || variant == 'a' || variant == 'b'
+}
+
+test "GUID state advances across URL headers and body" {
+    let file = parse_http("POST /{{$$guid}}\nX-Id: {{$$guid}}\n\n{{$$guid}}")
+    let req = resolve_request(file.requests[0u64], file.variables, file.variables, DynamicVariables {})
+    let body = req.body ?? ""
+    assert req.url.len() == 37u64 && body.len() == 36u64
+    assert req.url[1u64..37u64] != req.headers[0u64].value && req.headers[0u64].value != body
+}
+
+test "cURL round-trips apostrophes literal shell characters UTF-8 and multiline content" {
+    let file = parse_http("POST https://example.test/a?x='z'&y=é HTTP/1.1\nX-Quote: O'Neil $$HOME\nX-Empty:\n\n@literal\nit's \"JSON\" \\ with é")
+    let req = file.requests[0u64]
+    let command = to_curl(req)
+    assert (command.find("'X-Quote: O'\\''Neil $$HOME'") ?? command.len()) < command.len()
+    let roundtrip = imported(command)
+    assert roundtrip.method == req.method && roundtrip.url == req.url && roundtrip.http_version == req.http_version
+    assert roundtrip.headers.len() == 2u64 && roundtrip.headers[0u64].value == req.headers[0u64].value
+    assert roundtrip.headers[1u64].name == "X-Empty" && roundtrip.headers[1u64].value == ""
+    assert (roundtrip.body ?? "") == (req.body ?? "")
+}
+
+test "cURL handles attached short flags and equals-form long flags" {
+    let req = imported("curl -XPATCH -H'X-Greeting: hello' --header=\"X-Next: two words\" --url=https://example.test/ --data=one -d'two words' --data-raw=@literal")
+    assert req.method == "PATCH" && req.url == "https://example.test/"
+    assert req.headers.len() == 2u64 && req.headers[1u64].value == "two words"
+    assert (req.body ?? "") == "one&two words&@literal"
+}
+
+test "cURL supports double quotes escaped UTF-8 and LF or CRLF continuations" {
+    let req = imported("curl \\\r\n  --request PUT \\\n  -H \"X-Esc: \\\"hi\\\" \\$$HOME \\q\" https://example.test/\\é")
+    assert req.method == "PUT" && req.url == "https://example.test/é"
+    assert req.headers[0u64].value == "\"hi\" $$HOME \\q"
+}
+
+test "cURL distinguishes no data from empty data and infers the method" {
+    let get = imported("curl https://example.test/")
+    let post = imported("curl https://example.test/ --data-raw ''")
+    assert get.method == "GET" && get.body is .None
+    assert post.method == "POST" && post.body is .Some("")
+    assert imported(to_curl(post)).body is .Some("")
+}
+
+test "cURL rejects malformed input expansions and external data" {
+    assert parse_curl("") is .Err(.InvalidCommand)
+    assert parse_curl("curl 'unclosed") is .Err(.InvalidCommand)
+    assert parse_curl("curl https://example.test/\\") is .Err(.InvalidCommand)
+    assert parse_curl("curl https://example.test/; pwd") is .Err(.InvalidCommand)
+    assert parse_curl("curl \"$$HOME\"") is .Err(.InvalidCommand)
+    assert parse_curl("curl https://example.test/\n-H 'X: y'") is .Err(.InvalidCommand)
+    assert parse_curl("curl --url") is .Err(.InvalidArgument)
+    assert parse_curl("curl -é https://example.test/") is .Err(.UnsupportedOption)
+    assert parse_curl("curl -d @file https://example.test/") is .Err(.UnsupportedOption)
+    assert parse_curl("curl -H @file https://example.test/") is .Err(.InvalidArgument)
+    assert parse_curl("curl -X GET") is .Err(.MissingUrl)
+    assert parse_curl("curl https://one.test https://two.test") is .Err(.MultipleUrls)
+}
+
+test "cURL export refuses unrepresentable NUL data or header line breaks" {
+    assert to_curl(Request { url: "/x", body: .Some("a\u{0}b") }) == ""
+    let headers = Vec.new<Header>()
+    headers.push(Header { name: "X-Line", value: "one\r\ntwo" })
+    assert to_curl(Request { url: "/x", headers: move headers }) == ""
+}
+
+test "JSON pretty printing formats nested objects arrays and empty containers" {
+    assert format_json_pretty(" { \"a\":[1, {\"b\": [  ]}], \"c\": { } } \r\n", 2u64) ==
+        "{\n  \"a\": [\n    1,\n    {\n      \"b\": []\n    }\n  ],\n  \"c\": {}\n}"
+}
+
+test "JSON preserves UTF-8 and the exact spelling of string escapes and numbers" {
+    let data = "[\"☃, [é] \\\" \\\\ \\u00e9 \\ud83d\\ude80 \\t\",-0,1.2300e+08]"
+    assert format_json_pretty(data, 1u64) == "[\n \"☃, [é] \\\" \\\\ \\u00e9 \\ud83d\\ude80 \\t\",\n -0,\n 1.2300e+08\n]"
+    assert format_json_pretty(" \tfalse\r\n", 0u64) == "false"
+    assert format_json_pretty("[1]", 0u64) == "[\n1\n]"
+}
+
+test "JSON formatter leaves malformed input and multiple root values intact" {
+    assert format_json_pretty(" {\"unterminated\": \"abc\\", 2u64) == " {\"unterminated\": \"abc\\"
+    assert format_json_pretty(" {\"bad\": [1,]} ", 2u64) == " {\"bad\": [1,]} "
+    assert format_json_pretty("[1}", 2u64) == "[1}"
+    assert format_json_pretty("[\"bad\\x\"]", 2u64) == "[\"bad\\x\"]"
+    assert format_json_pretty("true false", 2u64) == "true false"
+    assert format_json_pretty(" \r\n ", 2u64) == " \r\n "
+}
+
+test "JSON formatter bounds indentation and deeply nested malformed input" {
+    assert format_json_pretty("[1]", 18446744073709551615u64) == "[\n                                1\n]"
+    let nested = std.text.Builder.new()
+    for _ in 0u64..129u64 { nested.push_str("[") }
+    nested.push_str("0")
+    for _ in 0u64..129u64 { nested.push_str("]") }
+    let too_deep = nested.finish()
+    assert format_json_pretty(too_deep, 2u64) == too_deep
+}
+
+test "response badge classes and display units cover boundaries" {
+    let ok = ResponseSummary.new(200u16, 999u64, 1023u64)
+    assert ok.status == 200u16 && ok.badge_class == "2xx" && ok.duration == "999 ms" && ok.size == "1023 B"
+    let redirect = ResponseSummary.new(399u16, 1000u64, 1024u64)
+    assert redirect.badge_class == "3xx" && redirect.duration == "1.00 s" && redirect.size == "1.00 KB"
+    let failure = ResponseSummary.new(400u16, 1234u64, 1048576u64)
+    assert failure.badge_class == "4xx" && failure.duration == "1.23 s" && failure.size == "1.00 MB"
+    let server = ResponseSummary.new(599u16, 1999u64, 1572864u64)
+    assert server.badge_class == "5xx" && server.duration == "2.00 s" && server.size == "1.50 MB"
+    assert ResponseSummary.new(100u16, 0u64, 0u64).badge_class == "other"
+}

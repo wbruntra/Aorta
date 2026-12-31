@@ -1,0 +1,221 @@
+/// Pure app adapter for the byte-backed Hex Editor and Data Inspector.
+namespace aorta.app
+
+@derive(Copy, Eq)
+pub enum HexEditorSearch { FromCursor, Next, Previous }
+
+pub struct HexInspectorRow {
+    pub label: str
+    pub little_endian: str
+    pub big_endian: str
+}
+
+pub fn HexInspectorRow.value(row: HexInspectorRow, order: aorta.hexview.Endianness) -> str {
+    if order is .Little { row.little_endian.clone() } else { row.big_endian.clone() }
+}
+
+/// Owns the editable bytes whether they came from a file read or a buffer snapshot.
+pub struct HexEditorAdapter {
+    priv data: std.bytes.Bytes
+    priv view: aorta.hexview.HexViewState
+}
+
+/// Adopt the raw bytes supplied by the file loader.
+pub fn HexEditorAdapter.from_file_bytes(move bytes: Vec<u8>) -> HexEditorAdapter {
+    HexEditorAdapter { data: std.bytes.Bytes.from_vec(move bytes), view: aorta.hexview.HexViewState.new() }
+}
+
+/// Open an independent editable snapshot of a buffer's bytes.
+pub fn HexEditorAdapter.from_buffer_bytes(bytes: [u8]) -> HexEditorAdapter {
+    let data = std.bytes.Bytes.with_capacity(bytes.len())
+    data.push_bytes(bytes)
+    HexEditorAdapter { data, view: aorta.hexview.HexViewState.new() }
+}
+
+pub fn HexEditorAdapter.set_viewport(mut h: HexEditorAdapter, first_row: u64, visible_rows: u64) {
+    h.view.viewport = aorta.hexview.Viewport { scroll_row: first_row, visible_rows }
+    h.view.viewport.clamp(h.data.len())
+}
+
+pub fn HexEditorAdapter.visible_rows(h: HexEditorAdapter) -> Vec<aorta.hexview.FormattedRow> {
+    aorta.hexview.format_visible_rows(h.data, h.view)
+}
+
+pub fn HexEditorAdapter.cursor(h: HexEditorAdapter) -> u64 { h.view.cursor }
+
+pub fn HexEditorAdapter.navigate(mut h: HexEditorAdapter, action: aorta.hexview.NavAction, extend: bool) -> u64 {
+    h.view.navigate(action, h.data.len(), extend)
+}
+
+pub fn HexEditorAdapter.toggle_pane(mut h: HexEditorAdapter) -> aorta.hexview.FocusPane {
+    h.view.toggle_pane()
+}
+
+pub fn HexEditorAdapter.type_byte(mut h: HexEditorAdapter, byte: u8) -> bool {
+    let edited = match h.view.pane {
+        .Hex => h.view.type_hex_char(mut h.data, byte)
+        .Ascii => byte <= 0x7Fu8 && h.view.write_ascii_byte(mut h.data, byte)
+    }
+    if edited { h.view.clear_search() }
+    edited
+}
+
+pub fn HexEditorAdapter.endianness(h: HexEditorAdapter) -> aorta.hexview.Endianness { h.view.endianness }
+
+pub fn HexEditorAdapter.toggle_endianness(mut h: HexEditorAdapter) -> aorta.hexview.Endianness {
+    h.view.toggle_endianness()
+}
+
+pub fn HexEditorAdapter.inspector_rows(h: HexEditorAdapter) -> Vec<HexInspectorRow> {
+    let little = aorta.hexview.format_inspector_fields(aorta.hexview.inspect_at(h.data, h.view.cursor, .Little))
+    let big = aorta.hexview.format_inspector_fields(aorta.hexview.inspect_at(h.data, h.view.cursor, .Big))
+    let rows: Vec<HexInspectorRow> = Vec.with_capacity(little.len())
+    for i in 0..little.len() {
+        rows.push(HexInspectorRow {
+            label: little[i].label.clone()
+            little_endian: little[i].value.clone()
+            big_endian: big[i].value.clone()
+        })
+    }
+    rows
+}
+
+priv fn HexEditorAdapter.search_bytes(mut h: HexEditorAdapter, needle: [u8], action: HexEditorSearch, wrap: bool) -> Option<u64> {
+    h.view.clear_search()
+    match action {
+        .Next => h.view.search_next(h.data, needle, wrap)
+        .Previous => h.view.search_prev(h.data, needle, wrap)
+        .FromCursor => {
+            let .Some(at) = aorta.hexview.find_next(h.data, h.view.cursor, needle, wrap) else { return .None }
+            let _ = h.navigate(.GotoOffset(at), false)
+            h.view.search_match = .Some(aorta.hexview.ByteRange { start: at, end: at + needle.len() })
+            .Some(at)
+        }
+    }
+}
+
+pub fn HexEditorAdapter.search_hex(mut h: HexEditorAdapter, query: str, action: HexEditorSearch, wrap: bool) -> Option<u64> {
+    let .Some(needle) = aorta.hexview.parse_hex_pattern(query) else {
+        h.view.clear_search()
+        return .None
+    }
+    h.search_bytes(needle, action, wrap)
+}
+
+/// Exact byte search, including UTF-8 query bytes.
+pub fn HexEditorAdapter.search_ascii(mut h: HexEditorAdapter, query: str, action: HexEditorSearch, wrap: bool) -> Option<u64> {
+    h.search_bytes(query, action, wrap)
+}
+
+pub fn HexEditorAdapter.dirty_badge(h: HexEditorAdapter) -> Option<str> {
+    let count = h.view.dirty_count()
+    if count == 0 { return .None }
+    let unit = if count == 1 { "byte" } else { "bytes" }
+    .Some("$count modified $unit")
+}
+
+/// Copy the bytes for the caller to write back to the source.
+pub fn HexEditorAdapter.save_bytes(h: HexEditorAdapter) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(h.data.len())
+    bytes.push_bytes(h.data)
+    bytes.into_vec()
+}
+
+/// Acknowledge a successful write of the current bytes.
+pub fn HexEditorAdapter.mark_saved(mut h: HexEditorAdapter, written: [u8]) -> bool {
+    if !std.bytes.eq(h.data, written) { return false }
+    h.view.mark_saved()
+    true
+}
+
+priv fn hex_editor_requires_storable<T: std.Storable>() {}
+
+test "hex_editor opens and saves raw bytes without text conversion" {
+    hex_editor_requires_storable<HexEditorAdapter>()
+    let data: Vec<u8> = [0xFFu8, 0x00u8, 0x0Du8, 0x0Au8]
+    let h = HexEditorAdapter.from_file_bytes(move data)
+    assert h.dirty_badge() is .None
+    assert std.bytes.eq(h.save_bytes(), b"\xFF\x00\r\n")
+}
+
+test "hex_editor types nibbles and ASCII and acknowledges only the written bytes" {
+    let h = HexEditorAdapter.from_buffer_bytes(b"\x12\x00\xFF")
+    assert h.type_byte(65u8)
+    assert h.cursor() == 0
+    assert !h.type_byte(120u8)
+    assert h.type_byte(98u8)
+    assert h.cursor() == 1
+    assert h.dirty_badge() == .Some("1 modified byte")
+    let previous = h.save_bytes()
+    assert h.toggle_pane() == .Ascii
+    assert !h.type_byte(0xFFu8)
+    assert h.type_byte(90u8)
+    assert h.cursor() == 2
+    assert h.dirty_badge() == .Some("2 modified bytes")
+    assert !h.mark_saved(previous)
+    let saved = h.save_bytes()
+    assert std.bytes.eq(saved, b"\xABZ\xFF")
+    assert h.mark_saved(saved)
+    assert h.dirty_badge() is .None
+    assert h.visible_rows()[0].dirty_mask == 0u16
+}
+
+test "hex_editor formats only viewport rows and keeps selection and cursor masks" {
+    let h = HexEditorAdapter.from_buffer_bytes(b"0123456789ABCDEF0123456789ABCDEFx")
+    h.set_viewport(0, 1)
+    assert h.navigate(.GotoOffset(16), false) == 16
+    assert h.navigate(.NextNibble, true) == 16
+    assert h.navigate(.NextNibble, true) == 17
+    let selected = h.visible_rows()
+    assert selected.len() == 1 && selected[0].offset_text == "00000010"
+    assert selected[0].cursor_col == 1i32 && selected[0].selection_mask == 0b11u16
+    assert h.navigate(.DocEnd, false) == 32
+    let last = h.visible_rows()
+    assert last.len() == 1 && last[0].offset_text == "00000020" && last[0].len == 1
+    h.set_viewport(0, 0)
+    assert h.visible_rows().is_empty()
+}
+
+test "hex_editor searches bytes from the cursor then wraps in both directions" {
+    let h = HexEditorAdapter.from_buffer_bytes(b"\xFF\x00x\xFF\x00")
+    assert h.search_hex("0xff 00", .FromCursor, false) == .Some(0)
+    assert h.search_hex("FF00", .Next, false) == .Some(3)
+    assert h.visible_rows()[0].match_mask == 0b11000u16
+    assert h.search_hex("ff_00", .Next, true) == .Some(0)
+    assert h.search_hex("ff 00", .Previous, true) == .Some(3)
+    assert h.search_hex("F", .FromCursor, true) is .None
+    assert h.visible_rows()[0].match_mask == 0u16
+}
+
+test "hex_editor ASCII search matches exact UTF-8 bytes and clears missing highlights" {
+    let h = HexEditorAdapter.from_buffer_bytes(b"Aa\xC3\xA9")
+    assert h.search_ascii("a", .FromCursor, false) == .Some(1)
+    assert h.search_ascii("\u{e9}", .Next, false) == .Some(2)
+    assert h.visible_rows()[0].match_mask == 0b1100u16
+    assert h.search_ascii("A", .Next, false) is .None
+    assert h.visible_rows()[0].match_mask == 0u16
+}
+
+test "hex_editor inspector pairs both byte orders and handles missing trailing bytes" {
+    let h = HexEditorAdapter.from_buffer_bytes(b"\x00\x00\x00\x00\x00\x00\xF0\x3F")
+    let rows = h.inspector_rows()
+    assert rows.len() == 12 && rows[1].label == "uint8"
+    assert rows[3].label == "uint16" && rows[5].label == "uint32" && rows[7].label == "uint64"
+    assert rows[9].label == "float32" && rows[10].label == "float64"
+    assert rows[10].value(h.endianness()) == "1.0"
+    assert h.toggle_endianness() == .Big
+    assert rows[10].value(h.endianness()) != "1.0"
+    assert h.navigate(.DocEnd, false) == 7
+    let tail = h.inspector_rows()
+    assert tail[1].big_endian == "63" && tail[3].big_endian == "-"
+    assert tail[11].label == "UTF-8" && tail[11].big_endian == "U+003F '?'"
+}
+
+test "hex_editor has safe empty-buffer operations" {
+    let h = HexEditorAdapter.from_buffer_bytes(b"")
+    assert h.navigate(.DocEnd, false) == 0
+    assert !h.type_byte(49u8)
+    assert h.search_ascii("", .Next, true) is .None
+    assert h.save_bytes().is_empty() && h.visible_rows().is_empty()
+    assert h.inspector_rows()[1].little_endian == "-"
+}

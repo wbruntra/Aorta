@@ -87,6 +87,26 @@ priv fn keyui_chord_from_registry(chord: str, os: aorta.keyui.Os) -> Option<aort
     .Some(aorta.keyui.Keybinding { chords })
 }
 
+/// One registry row as a keyui default item: extension rows carry the bare extension id so the
+/// Extension source badge and `@ext:` search work, and every row is a non-system-wide default.
+pub fn keyui_registry_item(k: aorta.registry.KeyBinding, os: aorta.keyui.Os) -> Option<aorta.keyui.ResolvedItem> {
+    let kb = match keyui_chord_from_registry(k.chord.clone(), os) {
+        .Some(kb) => kb
+        .None => return .None
+    }
+    let item = aorta.keyui.ResolvedItem.make(.Some(kb), k.command.clone(), k.when.clone(), true)
+    if k.source.starts_with("ext:") {
+        let id = k.source[4..k.source.len()].clone()
+        if !id.is_empty() {
+            item.extension_id = id.clone()
+            item.extension_label = id
+            item.is_builtin_extension = true
+        }
+    }
+    item.system_wide = false
+    .Some(item)
+}
+
 /// Build the filterable page once from the registry union table and app command titles.
 pub fn App.keyui_ensure(mut s: App) needs { std.sys.Env, std.sys.Fs } {
     if s.keyui_ready { return }
@@ -95,13 +115,7 @@ pub fn App.keyui_ensure(mut s: App) needs { std.sys.Env, std.sys.Fs } {
     let defaults: Vec<aorta.keyui.ResolvedItem> = []
     for k in s.registry.keybindings_for(platform) {
         if !app_supports_vscode(k.command.clone()) { continue }
-        if keyui_chord_from_registry(k.chord.clone(), os) is .Some(kb) {
-            let item = aorta.keyui.ResolvedItem.make(.Some(kb), k.command.clone(), k.when.clone(), true)
-            if k.source.starts_with("ext:") {
-                item.extension_id = k.source.clone()
-                item.extension_label = k.source[4..k.source.len()].clone()
-            }
-            item.system_wide = false
+        if keyui_registry_item(k, os) is .Some(item) {
             defaults.push(item)
         }
     }
@@ -128,6 +142,7 @@ pub fn App.keyui_ensure(mut s: App) needs { std.sys.Env, std.sys.Fs } {
     let text = s.keymap.user_text.clone()
     p.user_text = text.clone()
     p.file_exists = !text.is_empty()
+    if !text.is_empty() { p.rebuild() }
     p.open = false
     s.keyui = move p
     s.keyui_ready = true
@@ -158,6 +173,7 @@ pub fn App.open_shortcuts(mut s: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs
     s.keyui.menu_open = false
     s.keyui.caret_on = true
     s.keyui.open = true
+    s.sync_binding_context()
     cmds.focus(aorta.keyui.search_field_id(ui.key("root")))
     cmds.after(std.time.Duration { ns: 530000000 }, .KeyuiCaret)
 }
@@ -172,6 +188,7 @@ pub fn App.keyui_act(mut s: App, move m: aorta.keyui.Msg, mut cmds: ui.Cmds<Msg>
         if !dir.is_empty() { let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () } }
     }
     let effect = s.keyui.apply(move m)
+    if s.keyui.open != was_open { s.sync_binding_context() }
     if s.keyui.user_text != before {
         s.keymap_set_user(s.keyui.user_text.clone(), s.keyui.user_path.clone())
     }
@@ -250,6 +267,7 @@ pub fn App.open_keybindings_json_at(mut s: App, path: str, mut cmds: ui.Cmds<Msg
         s.keyui.rebuild()
     }
     s.keyui.open = false
+    s.sync_binding_context()
     s.open_path(path.clone())
     s.settle(false)
     cmds.focus(code_id())
@@ -270,6 +288,11 @@ pub fn keyui_look(pal: aorta.themes.Palette) -> aorta.keyui.Look {
     let stripe = if c.dark { ui.Color.mix_srgb(bg, fg, 0.04) } else { ui.Color.mix_srgb(bg, ui.Color.from_rgb(0x000000, 1.0), 0.035) }
     let code_fg = ui.Color.mix_srgb(bg, fg, 0.8)
     let chip = ui.Color.mix_srgb(bg, fg, if c.dark { 0.15 } else { 0.10 })
+    let chip_bottom = if c.dark {
+        ui.Color.mix_srgb(c.border, fg, 0.14)
+    } else {
+        ui.Color.mix_srgb(c.border, ui.Color.from_rgb(0x000000, 1.0), 0.16)
+    }
     aorta.keyui.Look {
         bg, modal_bg: sl.bg, modal_border: sl.widget_border, overlay: sl.scrim
         title_bg: sl.title_bg, title_fg: sl.title_fg, title_border: sl.title_border
@@ -280,7 +303,7 @@ pub fn keyui_look(pal: aorta.themes.Palette) -> aorta.keyui.Look {
         hover_bg: c.row_hover, hover_fg: c.fg
         highlight: c.accent, link: c.focus
         header_bg: stripe, rows_bg: stripe
-        chip_bg: chip, chip_fg: fg, chip_border: c.border, chip_bottom: c.border
+        chip_bg: chip, chip_fg: fg, chip_border: c.border, chip_bottom: chip_bottom
         code_fg: code_fg, badge_bg: c.badge_bg, badge_fg: c.badge_fg
         widget_bg: c.tooltip_bg, widget_fg: c.tooltip_fg, widget_border: c.tooltip_border
         option_active_bg: c.activity_active_bg, option_active_border: c.border, option_active_fg: c.fg
@@ -341,4 +364,134 @@ test "shortcut chord decoding handles aliases, case, plus key and rejects unknow
     assert keyui_chord_step("ctrlcmd+opt+s", .Windows) is .Some(aorta.keyui.Chord { key: "s", ctrl: true, alt: true })
     assert keyui_chord_step("ctrl++", .Windows) is .Some(aorta.keyui.Chord { key: "+", ctrl: true })
     assert keyui_chord_step("hyper+s", .Windows) is .None
+}
+
+
+test "app shortcut page carries source badges, normalized when clauses and conflict flags" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        // Registry row mapping: system rows read Default; extension rows carry the bare id and
+        // render the Extension badge.
+        let os = aorta.keyui.Os.Windows
+        let sys_row = aorta.registry.KeyBinding {
+            platform: 0u64, command: "workbench.action.files.save", chord: "ctrl+s", when: "  editorTextFocus &&\n\t!editorReadonly  "
+            weight: 0, weight2: 0, args_json: "", source: "workbench/contrib/files"
+        }
+        let sys_item = keyui_registry_item(sys_row, os) ?? aorta.keyui.ResolvedItem {}
+        assert sys_item.extension_id.is_empty()
+        assert aorta.keyui.source_badge_label(.System) == "Default"
+        let empty_ext_row = aorta.registry.KeyBinding {
+            platform: 0u64, command: "workbench.action.files.save", chord: "ctrl+s", when: ""
+            weight: 0, weight2: 0, args_json: "", source: "ext:"
+        }
+        let empty_ext_item = keyui_registry_item(empty_ext_row, os) ?? aorta.keyui.ResolvedItem {}
+        assert empty_ext_item.extension_id.is_empty()
+        let ext_row = aorta.registry.KeyBinding {
+            platform: 0u64, command: "workbench.action.files.save", chord: "ctrl+shift+s", when: ""
+            weight: 0, weight2: 0, args_json: "", source: "ext:github.vscode-pull-request-github"
+        }
+        let ext_item = keyui_registry_item(ext_row, os) ?? aorta.keyui.ResolvedItem {}
+        assert ext_item.extension_id == "github.vscode-pull-request-github"
+        assert ext_item.extension_label == ext_item.extension_id
+        assert ext_item.is_builtin_extension
+        let labels: Vec<aorta.keyui.CommandLabel> = [aorta.keyui.CommandLabel.new("workbench.action.files.save", "File: Save")]
+        let ext_model = aorta.keyui.KeybindingsEditorModel.new([ext_item.clone()], [], labels.clone(), labels.clone(), os)
+        assert ext_model.by_precedence.len() == 1
+        assert ext_model.by_precedence[0].source is .Extension
+        assert aorta.keyui.source_badge_label(ext_model.by_precedence[0].source.clone()) == "Extension"
+
+        // The app page: a user override on the same key as a default becomes a User row and both
+        // rows are flagged for the conflict accent rail; when clauses format for the monospace pill.
+        let s = App {}
+        s.new_file()
+        let save_chord = if std.os.target() is .MacOs { "cmd+k cmd+s" } else { "ctrl+k ctrl+s" }
+        let user_text = "[{\"key\":\"${save_chord}\",\"command\":\"workbench.action.files.saveAs\",\"when\":\"  editorTextFocus  &&\\n !inKeybindings \"}]"
+        s.keymap.user_text = user_text.clone()
+        s.keyui_ensure()
+        assert s.keyui.entries.len() > 0
+        let defaults_seen = false
+        let user_seen = false
+        let when_ok = false
+        for e in s.keyui.entries {
+            if e.item.source is .System { defaults_seen = true }
+            if e.item.source is .User && e.item.command == "workbench.action.files.saveAs" {
+                user_seen = true
+                if aorta.keyui.format_when(e.item.when.clone()) == "editorTextFocus && !inKeybindings" { when_ok = true }
+            }
+        }
+        assert defaults_seen && user_seen && when_ok
+        // Every displayed row sharing a key with another row gets the rail flag, unbound rows do not.
+        let flags = aorta.keyui.conflict_flags(s.keyui.entries.clone(), s.keyui.os)
+        assert flags.len() == s.keyui.entries.len()
+        let save_as_flagged = false
+        let default_flagged = false
+        for i in 0..s.keyui.entries.len() {
+            let e = s.keyui.entries[i].clone()
+            if e.item.chords.is_empty() { assert !flags[i] }
+            if e.item.command == "workbench.action.files.saveAs" && e.item.source is .User {
+                save_as_flagged = flags[i]
+                assert aorta.keyui.conflict_key(e, s.keyui.os) == save_chord
+            }
+            if e.item.command == "workbench.action.openGlobalKeybindings" && e.item.source is .System {
+                default_flagged = flags[i]
+            }
+        }
+        assert save_as_flagged && default_flagged
+        // Empty search results leave the page ready for the centered empty state.
+        s.keyui.set_search("no-such-command-xyz")
+        assert s.keyui.entries.is_empty()
+    }
+}
+
+test "keyui_look keeps keycap bevel and distinct source badge colors across dark and light themes" {
+    for pal in [aorta.themes.dark_2026(), aorta.themes.light_2026()] {
+        let look = keyui_look(pal)
+        assert look.chip_bottom != look.chip_border
+        assert look.error.a > 0.5
+        let (ubg, _, _) = aorta.keyui.source_badge_colors(.User, look)
+        let (sbg, _, _) = aorta.keyui.source_badge_colors(.System, look)
+        let (ebg, _, _) = aorta.keyui.source_badge_colors(.Extension, look)
+        assert ubg != sbg && ubg != ebg && sbg != ebg
+    }
+}
+
+test "app shortcut modal renders centered empty state and syncs inKeybindings on open and close" {
+    provide { std.sys.Host } {
+        let s = App {}
+        s.new_file()
+        s.sync_binding_context()
+        assert !s.context_when("inKeybindings") && !s.keys.truthy("inKeybindings")
+        let cmds = ui.Cmds.new<Msg>()
+        s.open_shortcuts(mut cmds)
+        assert s.keyui.open
+        assert s.context_when("inKeybindings") && s.keys.truthy("inKeybindings")
+
+        // Populated table renders rows without the empty state.
+        let sc = ui.Scene.open<Msg>(256u64, 1200.0, 800.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = sc.step_with(s, mut sh, text, |s, mut v| {
+            aorta.keyui.keyui_view(mut v, s.keyui, keyui_look(s.pal), |move m| .Keyui { m: move m })
+        })
+        let root = ui.Id.root()
+        assert sc.rect_of(aorta.keyui.empty_state_id(root)).is_none()
+        assert sc.rect_of(aorta.keyui.row_id(root, 0)).is_some()
+
+        // Empty search draws the centered empty state inside the modal.
+        s.keyui.set_search("no-such-command-xyz")
+        let sc2 = ui.Scene.open<Msg>(256u64, 1200.0, 800.0)
+        let sh2 = ui.Window.headless(.Dark)
+        let text2 = ui.OutlineText {}
+        let _ = sc2.step_with(s, mut sh2, text2, |s, mut v| {
+            aorta.keyui.keyui_view(mut v, s.keyui, keyui_look(s.pal), |move m| .Keyui { m: move m })
+        })
+        let .Some(modal) = sc2.rect_of(aorta.keyui.modal_id(root)) else { assert false; return }
+        let .Some(er) = sc2.rect_of(aorta.keyui.empty_state_id(root)) else { assert false; return }
+        assert er.w > 0.0 && er.x >= modal.x - 0.5 && er.x + er.w <= modal.x + modal.w + 0.5
+        assert sc2.rect_of(aorta.keyui.row_id(root, 0)).is_none()
+
+        // Closing through keyui_act immediately clears inKeybindings in both context bags.
+        s.keyui_act(.CloseModal, mut cmds)
+        assert !s.keyui.open
+        assert !s.context_when("inKeybindings") && !s.keys.truthy("inKeybindings")
+    }
 }

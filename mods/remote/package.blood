@@ -1,0 +1,9 @@
+/// `aorta.remote`: VS Code Remote SSH, WSL, and Dev Containers configuration,
+/// URI codec, status-bar authority badges, and safe argv/tunnel planning.
+/// Pure data & validation: never spawns processes, opens sockets, or alters user config.
+Package {
+    name: "aorta.remote"
+    src: "."
+    caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs]
+}

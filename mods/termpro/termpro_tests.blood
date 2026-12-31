@@ -1,0 +1,694 @@
+namespace aorta.termpro
+
+// ---------------------------------------------------------------------------------------------
+// 1. Terminal sticky scroll tests
+// ---------------------------------------------------------------------------------------------
+
+test "sticky: empty tracker hides header and reports empty" {
+    let s = TerminalSticky.new()
+    assert is_empty(s)
+    assert count(s) == 0u64
+    assert s.max_sticky_lines == DEFAULT_MAX_STICKY_LINES
+    assert active_index(s, 0u64) is .None
+    assert active_index(s, 42u64) is .None
+    assert header(s, 10u64, 24u64) is .None
+    assert sticky_lines(s, 10u64, 24u64).len() == 0u64
+    assert span_at(s, 0u64) is .None
+}
+
+test "sticky: hides when prompt is visible and pins when scrolled into output" {
+    let s = TerminalSticky.new()
+    assert add(mut s, CommandSpan {
+        prompt_row: 10u64,
+        output_start_row: 11u64,
+        output_end_row: 30u64,
+        command_text: "cargo test --workspace",
+        exit_code: .Some(0),
+        running: false,
+    })
+    // Above prompt and on prompt row itself: prompt is visible, so stay hidden.
+    assert header(s, 0u64, 20u64) is .None
+    assert header(s, 10u64, 20u64) is .None
+    assert active_index(s, 10u64) is .None
+
+    // First scrolled-off row and last output row both pin the command.
+    let h1 = header(s, 11u64, 20u64)
+    assert h1 is .Some(_)
+    match h1 {
+        .Some(h) => {
+            assert h.index == 0u64
+            assert h.pill == "OK"
+            assert !h.running
+            assert h.exit_code == .Some(0)
+            assert h.lines.len() == 1u64
+            assert h.lines[0] == "cargo test --workspace"
+            assert header_text(h) == "cargo test --workspace [OK]"
+        }
+        .None => assert false
+    }
+    assert active_index(s, 30u64) == .Some(0u64)
+
+    // Past output_end_row: hidden again.
+    assert active_index(s, 31u64) is .None
+    assert header(s, 31u64, 20u64) is .None
+}
+
+test "sticky: running vs exited vs missing exit code pills" {
+    let s = TerminalSticky.new()
+    let i0 = begin_command(mut s, 0u64, "make build")
+    assert on_output(mut s, i0, 12u64)
+    match header(s, 5u64, 20u64) {
+        .Some(h) => {
+            assert h.running
+            assert h.pill == "RUNNING"
+            assert h.exit_code is .None
+            assert header_text(h) == "make build [RUNNING]"
+        }
+        .None => assert false
+    }
+
+    // Finish with non-zero exit code.
+    assert finish_command(mut s, i0, 20u64, .Some(2))
+    match header(s, 15u64, 20u64) {
+        .Some(h) => {
+            assert !h.running
+            assert h.pill == "EXIT 2"
+            assert h.exit_code == .Some(2)
+            assert header_text(h) == "make build [EXIT 2]"
+        }
+        .None => assert false
+    }
+
+    // Finish with exit code 0 -> OK pill.
+    assert finish_command(mut s, i0, 25u64, .Some(0))
+    match header(s, 22u64, 20u64) {
+        .Some(h) => assert h.pill == "OK"
+        .None => assert false
+    }
+
+    // Finish with no reported exit code -> empty pill, no brackets in header_text.
+    assert finish_command(mut s, i0, 26u64, .None)
+    match header(s, 22u64, 20u64) {
+        .Some(h) => {
+            assert h.pill == ""
+            assert header_text(h) == "make build"
+        }
+        .None => assert false
+    }
+
+    // Negative exit code (signal convention).
+    assert status_pill(CommandSpan {
+        prompt_row: 0u64,
+        output_start_row: 0u64,
+        output_end_row: 1u64,
+        command_text: "kill -9",
+        exit_code: .Some(-15),
+        running: false,
+    }) == "EXIT -15"
+}
+
+test "sticky: short viewport and zero budget auto-hide or clamp" {
+    let s = TerminalSticky.new()
+    assert add(mut s, CommandSpan {
+        prompt_row: 0u64,
+        output_start_row: 1u64,
+        output_end_row: 50u64,
+        command_text: "line1\nline2\nline3\nline4\nline5\nline6",
+        exit_code: .Some(0),
+        running: false,
+    })
+    // Viewport shorter than MIN_VIEWPORT_ROWS (3) never pins.
+    assert header(s, 10u64, 0u64) is .None
+    assert header(s, 10u64, 1u64) is .None
+    assert header(s, 10u64, 2u64) is .None
+
+    // Viewport of 3 rows allows at most 2 sticky rows (leaves 1 content row).
+    match header(s, 10u64, 3u64) {
+        .Some(h) => {
+            assert h.lines.len() == 2u64
+            assert h.lines[0] == "line1"
+            assert h.lines[1] == "line2..."
+        }
+        .None => assert false
+    }
+
+    // Default max_sticky_lines = 5 caps 6 physical lines to 5 with ellipsis on the last.
+    let lines = sticky_lines(s, 10u64, 24u64)
+    assert lines.len() == 5u64
+    assert lines[0] == "line1"
+    assert lines[3] == "line4"
+    assert lines[4] == "line5..."
+
+    // Zero budget disables pinning even in a tall viewport.
+    let disabled = TerminalSticky.with_max(0u64)
+    assert add(mut disabled, CommandSpan {
+        prompt_row: 0u64,
+        output_start_row: 1u64,
+        output_end_row: 10u64,
+        command_text: "echo hi",
+        exit_code: .Some(0),
+        running: false,
+    })
+    assert header(disabled, 5u64, 30u64) is .None
+}
+
+test "sticky: truncation and UTF-8 boundary safety" {
+    assert truncate_line("hello", 0u64) == ""
+    assert truncate_line("hello", 5u64) == "hello"
+    assert truncate_line("hello", 10u64) == "hello"
+    assert truncate_line("hello world", 3u64) == "hel"
+    assert truncate_line("hello world", 8u64) == "hello..."
+
+    // Multi-byte UTF-8: "a\u{00E9}b" is 4 bytes (0x61, 0xC3, 0xA9, 0x62).
+    // Cutting to max_width=2 must not emit orphan lead byte 0xC3.
+    let accented = "a\u{00E9}b"
+    let cut = truncate_line(accented, 2u64)
+    assert cut == "a"
+    assert cut.len() == 1u64
+
+    // Wide command capped to 1 line with width=12 truncates with ellipsis.
+    let s = TerminalSticky.with_max(1u64)
+    assert add(mut s, CommandSpan {
+        prompt_row: 0u64,
+        output_start_row: 1u64,
+        output_end_row: 10u64,
+        command_text: "git status --short --branch --ignored",
+        exit_code: .Some(0),
+        running: false,
+    })
+    match header_with(s, 3u64, 20u64, 1u64, 12u64) {
+        .Some(h) => {
+            assert h.lines.len() == 1u64
+            assert h.lines[0].len() == 12u64
+            assert h.lines[0] == "git statu..."
+        }
+        .None => assert false
+    }
+}
+
+test "sticky: span validation, deduplication, out-of-order insert and clear" {
+    let s = TerminalSticky.new()
+    // Inverted spans rejected.
+    assert !add(mut s, CommandSpan {
+        prompt_row: 10u64,
+        output_start_row: 15u64,
+        output_end_row: 12u64,
+        command_text: "bad",
+    })
+    assert !add(mut s, CommandSpan {
+        prompt_row: 10u64,
+        output_start_row: 9u64,
+        output_end_row: 20u64,
+        command_text: "bad",
+    })
+    assert count(s) == 0u64
+
+    // Insert out of order; table stays sorted by prompt_row.
+    assert add(mut s, CommandSpan {
+        prompt_row: 20u64,
+        output_start_row: 21u64,
+        output_end_row: 30u64,
+        command_text: "second",
+        exit_code: .Some(0),
+    })
+    assert add(mut s, CommandSpan {
+        prompt_row: 5u64,
+        output_start_row: 6u64,
+        output_end_row: 15u64,
+        command_text: "first",
+        exit_code: .Some(0),
+    })
+    assert count(s) == 2u64
+    match span_at(s, 0u64) {
+        .Some(sp) => assert sp.command_text == "first" && sp.prompt_row == 5u64
+        .None => assert false
+    }
+    match span_at(s, 1u64) {
+        .Some(sp) => assert sp.command_text == "second" && sp.prompt_row == 20u64
+        .None => assert false
+    }
+
+    // Replacing existing prompt_row updates in place without growing count.
+    assert add(mut s, CommandSpan {
+        prompt_row: 5u64,
+        output_start_row: 6u64,
+        output_end_row: 18u64,
+        command_text: "first-updated",
+        exit_code: .Some(1),
+    })
+    assert count(s) == 2u64
+    match span_at(s, 0u64) {
+        .Some(sp) => {
+            assert sp.command_text == "first-updated"
+            assert sp.output_end_row == 18u64
+            assert sp.exit_code == .Some(1)
+        }
+        .None => assert false
+    }
+
+    clear(mut s)
+    assert is_empty(s)
+    assert active_index(s, 10u64) is .None
+}
+
+test "sticky: OSC 133 and 633 full lifecycle and invalid marks" {
+    let s = TerminalSticky.new()
+    // Reject short, wrong OSC number, missing semicolon, or marks with no active span.
+    assert !on_osc(mut s, "133", 0u64)
+    assert !on_osc(mut s, "134;B", 0u64)
+    assert !on_osc(mut s, "133:B", 0u64)
+    assert !on_osc(mut s, "133;C", 0u64)
+    assert !on_osc(mut s, "633;E;ls", 0u64)
+    assert !on_osc(mut s, "633;D;0", 0u64)
+
+    // OSC 633 command lifecycle.
+    assert on_osc(mut s, "633;A", 0u64)
+    assert on_osc(mut s, "633;B", 0u64)
+    assert on_osc(mut s, "633;E;pwsh -File build.ps1", 0u64)
+    assert on_osc(mut s, "633;C", 1u64)
+    assert on_output(mut s, 0u64, 15u64)
+    match header(s, 10u64, 24u64) {
+        .Some(h) => {
+            assert h.running
+            assert h.pill == "RUNNING"
+            assert h.lines[0] == "pwsh -File build.ps1"
+        }
+        .None => assert false
+    }
+    assert on_osc(mut s, "633;D;0", 20u64)
+    match header(s, 18u64, 24u64) {
+        .Some(h) => {
+            assert !h.running
+            assert h.pill == "OK"
+            assert h.exit_code == .Some(0)
+        }
+        .None => assert false
+    }
+
+    // OSC 133 command with non-zero exit code.
+    assert on_osc(mut s, "133;B", 22u64)
+    assert on_osc(mut s, "133;E;grep needle haystack", 22u64)
+    assert on_osc(mut s, "133;C", 23u64)
+    assert on_osc(mut s, "133;D;127", 40u64)
+    match header(s, 30u64, 24u64) {
+        .Some(h) => {
+            assert h.index == 1u64
+            assert h.pill == "EXIT 127"
+            assert h.exit_code == .Some(127)
+        }
+        .None => assert false
+    }
+
+    // OSC 133;D with no exit code leaves exit_code None.
+    assert on_osc(mut s, "133;B", 42u64)
+    assert on_osc(mut s, "133;E;echo ok", 42u64)
+    assert on_osc(mut s, "133;C", 43u64)
+    assert on_osc(mut s, "133;D", 50u64)
+    match span_at(s, 2u64) {
+        .Some(sp) => {
+            assert !sp.running
+            assert sp.exit_code is .None
+        }
+        .None => assert false
+    }
+}
+
+test "sticky: O(log n) lookup across 10,000 commands" {
+    let s = TerminalSticky.new()
+    let total: u64 = 10_000
+    let i: u64 = 0
+    // Each command occupies 10 rows: prompt at 10*i, output at 10*i+1..10*i+8, gap at 10*i+9.
+    while i < total {
+        let p = i * 10u64
+        assert add(mut s, CommandSpan {
+            prompt_row: p,
+            output_start_row: p + 1u64,
+            output_end_row: p + 8u64,
+            command_text: "cmd-${i}",
+            exit_code: .Some((i % 3u64).to_i32()),
+            running: false,
+        })
+        i += 1u64
+    }
+    assert count(s) == total
+
+    // Probe start, middle, end, prompt rows, and gap rows.
+    assert active_index(s, 0u64) is .None
+    assert active_index(s, 1u64) == .Some(0u64)
+    assert active_index(s, 8u64) == .Some(0u64)
+    assert active_index(s, 9u64) is .None
+
+    let q: u64 = 0
+    while q < 500u64 {
+        let idx = (q * 19u64) % total
+        let p = idx * 10u64
+        assert active_index(s, p) is .None
+        assert active_index(s, p + 4u64) == .Some(idx)
+        assert active_index(s, p + 9u64) is .None
+        q += 1u64
+    }
+
+    match header(s, 99_995u64, 24u64) {
+        .Some(h) => {
+            assert h.index == 9_999u64
+            assert h.lines[0] == "cmd-9999"
+            assert h.pill == "OK"
+        }
+        .None => assert false
+    }
+    assert active_index(s, 99_999u64) is .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Cross-platform terminal profiles tests
+// ---------------------------------------------------------------------------------------------
+
+test "profiles: Windows built-ins and default" {
+    let r = ProfileRegistry.for_os(.Windows)
+    assert count_profiles(r) == 5u64
+    assert r.default_name == "PowerShell 7"
+    assert profile_named(r, "PowerShell 7") is .Some(_)
+    assert profile_named(r, "Windows PowerShell") is .Some(_)
+    assert profile_named(r, "Git Bash") is .Some(_)
+    assert profile_named(r, "Command Prompt") is .Some(_)
+    assert profile_named(r, "WSL") is .Some(_)
+    match default_profile(r) {
+        .Some(p) => {
+            assert p.name == "PowerShell 7"
+            assert p.path == "pwsh"
+            assert p.os == .Windows
+        }
+        .None => assert false
+    }
+}
+
+test "profiles: macOS built-ins and default" {
+    let r = ProfileRegistry.for_os(.MacOS)
+    assert count_profiles(r) == 3u64
+    assert r.default_name == "zsh"
+    assert profile_named(r, "zsh") is .Some(_)
+    assert profile_named(r, "bash") is .Some(_)
+    assert profile_named(r, "fish") is .Some(_)
+    match default_profile(r) {
+        .Some(p) => {
+            assert p.name == "zsh"
+            assert p.path == "/bin/zsh"
+            assert p.os == .MacOS
+        }
+        .None => assert false
+    }
+}
+
+test "profiles: Linux built-ins and default" {
+    let r = ProfileRegistry.for_os(.Linux)
+    assert count_profiles(r) == 4u64
+    assert r.default_name == "bash"
+    assert profile_named(r, "bash") is .Some(_)
+    assert profile_named(r, "zsh") is .Some(_)
+    assert profile_named(r, "fish") is .Some(_)
+    assert profile_named(r, "sh") is .Some(_)
+    match default_profile(r) {
+        .Some(p) => {
+            assert p.name == "bash"
+            assert p.path == "/bin/bash"
+            assert p.os == .Linux
+            assert p.args.len() == 1u64
+            assert p.args[0] == "--login"
+        }
+        .None => assert false
+    }
+}
+
+test "profiles: custom register, replace, unregister and default selection" {
+    let r = ProfileRegistry.for_os(.Linux)
+    let custom = ShellProfile {
+        name: "nushell",
+        path: "/usr/bin/nu",
+        args: ["--login"],
+        env: [EnvVar { key: "NU_THEME", value: "dark" }],
+        os: .Linux,
+        icon: "flame",
+        color: 0x2EA043u32,
+    }
+    assert register(mut r, custom)
+    assert count_profiles(r) == 5u64
+
+    // Re-registering same name replaces in place and returns false.
+    let updated = ShellProfile {
+        name: "nushell",
+        path: "/opt/nu/bin/nu",
+        args: [],
+        env: [],
+        os: .Linux,
+        icon: "flame",
+        color: 0x2EA043u32,
+    }
+    assert !register(mut r, updated)
+    assert count_profiles(r) == 5u64
+    match profile_named(r, "nushell") {
+        .Some(p) => assert p.path == "/opt/nu/bin/nu"
+        .None => assert false
+    }
+
+    // Setting unknown default fails without changing current default.
+    assert !set_default(mut r, "nonexistent")
+    assert r.default_name == "bash"
+    assert set_default(mut r, "nushell")
+    assert r.default_name == "nushell"
+
+    // Unregistering the default clears default_name.
+    assert unregister(mut r, "nushell")
+    assert r.default_name == ""
+    assert default_profile(r) is .None
+    assert !unregister(mut r, "nushell")
+}
+
+test "profiles: resolve falls back to default and handles empty registry" {
+    let empty = ProfileRegistry.new()
+    assert resolve(empty, .None) is .None
+    assert resolve(empty, .Some("bash")) is .None
+
+    let r = ProfileRegistry.for_os(.Windows)
+    match resolve(r, .Some("WSL")) {
+        .Some(p) => assert p.name == "WSL" && p.path == "wsl.exe"
+        .None => assert false
+    }
+    match resolve(r, .Some("Missing")) {
+        .Some(p) => assert p.name == "PowerShell 7"
+        .None => assert false
+    }
+    match resolve(r, .None) {
+        .Some(p) => assert p.name == "PowerShell 7"
+        .None => assert false
+    }
+    let names = profile_names(r)
+    assert names.len() == 5u64
+    assert names[0] == "PowerShell 7"
+    assert names[4] == "WSL"
+}
+
+test "profiles: merged_env overrides in place and appends new keys" {
+    let r = ProfileRegistry.for_os(.Windows)
+    let p = match profile_named(r, "Git Bash") {
+        .Some(v) => v
+        .None => ShellProfile {}
+    }
+    let overrides: Vec<EnvVar> = [
+        EnvVar { key: "TERM_PROGRAM", value: "custom-term" },
+        EnvVar { key: "FOO", value: "bar" },
+        EnvVar { key: "COLORTERM", value: "truecolor" },
+    ]
+    let env = merged_env(p, overrides)
+    assert env.len() == 3u64
+    assert env[0].key == "TERM_PROGRAM" && env[0].value == "custom-term"
+    assert env[1].key == "FOO" && env[1].value == "bar"
+    assert env[2].key == "COLORTERM" && env[2].value == "truecolor"
+    // Original profile env is untouched.
+    assert p.env.len() == 1u64
+    assert p.env[0].value == "aorta-termpro"
+}
+
+test "profiles: argv builds path plus profile args plus extra args" {
+    let r = ProfileRegistry.for_os(.Windows)
+    let git_bash = match profile_named(r, "Git Bash") {
+        .Some(v) => v
+        .None => ShellProfile {}
+    }
+    let cmd = argv(git_bash, ["-c", "echo hi"])
+    assert cmd.len() == 5u64
+    assert cmd[0] == "C:\\Program Files\\Git\\bin\\bash.exe"
+    assert cmd[1] == "--login"
+    assert cmd[2] == "-i"
+    assert cmd[3] == "-c"
+    assert cmd[4] == "echo hi"
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Editor-area & split terminal placement tests
+// ---------------------------------------------------------------------------------------------
+
+test "host: add, title fallback, rename and color/icon badges" {
+    let m = TerminalHostManager.new()
+    assert terminal_count(m) == 0u64
+    assert focused_id(m) is .None
+
+    let t1 = add_terminal(mut m, "", "PowerShell 7", .Panel)
+    let t2 = add_terminal(mut m, "", "", .EditorArea(1u64))
+    assert terminal_count(m) == 2u64
+    assert focused_id(m) == .Some(t2)
+
+    match terminal(m, t1) {
+        .Some(e) => assert display_title(e) == "PowerShell 7"
+        .None => assert false
+    }
+    match terminal(m, t2) {
+        .Some(e) => assert display_title(e) == "terminal ${t2}"
+        .None => assert false
+    }
+
+    assert rename(mut m, t1, "Build")
+    assert set_color(mut m, t1, 0x33AAFFu32)
+    assert set_icon(mut m, t1, "hammer")
+    assert !rename(mut m, 999u64, "Ghost")
+    assert !set_color(mut m, 999u64, 0u32)
+    assert !set_icon(mut m, 999u64, "x")
+
+    match badge(m, t1) {
+        .Some(b) => {
+            assert b.label == "Build"
+            assert b.color == 0x33AAFFu32
+            assert b.icon == "hammer"
+        }
+        .None => assert false
+    }
+}
+
+test "host: move terminal between Panel and EditorArea groups" {
+    let m = TerminalHostManager.new()
+    let t1 = add_terminal(mut m, "Shell", "zsh", .Panel)
+    let t2 = add_terminal(mut m, "Logs", "bash", .Panel)
+    assert count_at(m, .Panel) == 2u64
+    assert count_at(m, .EditorArea(1u64)) == 0u64
+
+    // Move t1 from Panel to EditorArea(1).
+    assert move_to_editor(mut m, t1, 1u64)
+    assert !move_to_editor(mut m, t1, 1u64)
+    assert !move_terminal(mut m, 999u64, .Panel)
+    assert location_of(m, t1) == .Some(.EditorArea(1u64))
+    assert count_at(m, .Panel) == 1u64
+    assert count_at(m, .EditorArea(1u64)) == 1u64
+    assert terminals_at(m, .Panel).len() == 1u64
+    assert terminals_at(m, .Panel)[0] == t2
+
+    // Move between editor groups, then back to Panel.
+    assert move_to_editor(mut m, t1, 2u64)
+    assert location_of(m, t1) == .Some(.EditorArea(2u64))
+    assert move_to_panel(mut m, t1)
+    assert !move_to_panel(mut m, t1)
+    assert location_of(m, t1) == .Some(.Panel)
+    assert count_at(m, .Panel) == 2u64
+}
+
+test "host: horizontal and vertical splits plus unsplit" {
+    let m = TerminalHostManager.new()
+    let t1 = add_terminal(mut m, "Main", "PowerShell 7", .EditorArea(3u64))
+    assert set_color(mut m, t1, 0x5391FEu32)
+    assert set_icon(mut m, t1, "powershell")
+    assert !is_split(m, t1)
+    assert axis_of(m, t1) == .None
+    assert split_terminal(mut m, t1, .None) is .None
+    assert split_terminal(mut m, 999u64, .Horizontal) is .None
+
+    let t2 = match split_terminal(mut m, t1, .Horizontal) {
+        .Some(id) => id
+        .None => 0u64
+    }
+    assert t2 != 0u64
+    assert is_split(m, t1)
+    assert is_split(m, t2)
+    assert axis_of(m, t1) == .Horizontal
+    assert axis_of(m, t2) == .Horizontal
+    assert focused_id(m) == .Some(t2)
+    assert split_group_of(m, t1) == split_group_of(m, t2)
+    assert location_of(m, t2) == .Some(.EditorArea(3u64))
+    match terminal(m, t2) {
+        .Some(e) => {
+            assert e.profile_name == "PowerShell 7"
+            assert e.color == 0x5391FEu32
+            assert e.icon == "powershell"
+        }
+        .None => assert false
+    }
+
+    // Splitting again with Vertical updates the shared group axis.
+    let t3 = match split_terminal(mut m, t2, .Vertical) {
+        .Some(id) => id
+        .None => 0u64
+    }
+    assert group_members(m, t1).len() == 3u64
+    assert axis_of(m, t1) == .Vertical
+    assert axis_of(m, t2) == .Vertical
+    assert axis_of(m, t3) == .Vertical
+
+    // Unsplitting t3 leaves t1 & t2 still split.
+    assert unsplit_terminal(mut m, t3)
+    assert !is_split(m, t3)
+    assert axis_of(m, t3) == .None
+    assert is_split(m, t1)
+    assert group_members(m, t1).len() == 2u64
+    assert !unsplit_terminal(mut m, t3)
+
+    // Unsplitting t2 leaves t1 solo and clears its axis.
+    assert unsplit_terminal(mut m, t2)
+    assert !is_split(m, t1)
+    assert axis_of(m, t1) == .None
+}
+
+test "host: focus cycling wraps forward and backward" {
+    let m = TerminalHostManager.new()
+    assert focus_next(mut m) is .None
+    assert focus_prev(mut m) is .None
+
+    let t1 = add_terminal(mut m, "one", "sh", .Panel)
+    let t2 = add_terminal(mut m, "two", "sh", .EditorArea(1u64))
+    let t3 = add_terminal(mut m, "three", "sh", .EditorArea(2u64))
+    assert focused_id(m) == .Some(t3)
+
+    assert focus_next(mut m) == .Some(t1)
+    assert focus_next(mut m) == .Some(t2)
+    assert focus_next(mut m) == .Some(t3)
+    assert focus_prev(mut m) == .Some(t2)
+    assert focus_prev(mut m) == .Some(t1)
+    assert focus_prev(mut m) == .Some(t3)
+    assert focus(mut m, t2)
+    assert focused_id(m) == .Some(t2)
+    assert !focus(mut m, 999u64)
+}
+
+test "host: kill transfers focus and unsplits remaining sibling" {
+    let m = TerminalHostManager.new()
+    let t1 = add_terminal(mut m, "one", "bash", .Panel)
+    let t2 = match split_terminal(mut m, t1, .Horizontal) {
+        .Some(id) => id
+        .None => 0u64
+    }
+    let t3 = add_terminal(mut m, "three", "bash", .Panel)
+    assert focus(mut m, t2)
+    assert is_split(m, t1)
+
+    // Kill middle focused terminal t2 -> focus moves to t3; t1 becomes solo.
+    assert kill_terminal(mut m, t2)
+    assert !kill_terminal(mut m, t2)
+    assert focused_id(m) == .Some(t3)
+    assert !is_split(m, t1)
+    assert axis_of(m, t1) == .None
+    assert terminal_count(m) == 2u64
+
+    // Kill last focused terminal t3 -> focus moves to t1.
+    assert kill_terminal(mut m, t3)
+    assert focused_id(m) == .Some(t1)
+    // Kill final terminal -> focus becomes None.
+    assert kill_terminal(mut m, t1)
+    assert focused_id(m) is .None
+    assert terminal_count(m) == 0u64
+}

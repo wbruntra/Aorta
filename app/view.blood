@@ -37,6 +37,82 @@ pub fn fill(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, color: ui.Color
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: color })
 }
 
+/// Theme-aware colours for the workbench banner (`mods/banner`): keeps Dark 2026's exact
+/// measured palette, adapts Light 2026 and custom themes with a readable severity accent
+/// stripe, primary action chip, crisp bottom edge and top hairline highlight.
+pub fn banner_look(pal: aorta.themes.Palette) -> aorta.banner.BannerLook {
+    if pal.name == "Dark 2026" { return aorta.banner.BannerLook {} }
+    let accent = col(pal.accent)
+    let warning = if pal.dark { ui.Color.from_rgb(0xCCA700, 1.0) } else { ui.Color.from_rgb(0xB69500, 1.0) }
+    if pal.name == "Light 2026" {
+        return aorta.banner.BannerLook {
+            background: ui.Color.mix_srgb(col(pal.bg), accent, 0.11).with_alpha(1.0)
+            foreground: col(pal.text)
+            icon_foreground: accent
+            focus_border: accent
+            hover_background: ui.Color.from_rgb(0x000000, 0.08)
+            neutral_background: col(pal.side)
+            neutral_foreground: col(pal.muted)
+            neutral_border: col(pal.edge)
+            border: col(pal.edge)
+            accent_info: accent
+            accent_warning: warning
+            primary_background: ui.Color.from_rgb(0x000000, 0.06)
+            primary_border: ui.Color.from_rgb(0x000000, 0.16)
+            top_highlight: ui.Color.from_rgb(0xFFFFFF, 0.60)
+        }
+    }
+    let bg = if pal.dark {
+        ui.Color.mix_srgb(col(pal.bg), col(pal.text), 0.14).with_alpha(1.0)
+    } else {
+        ui.Color.mix_srgb(col(pal.bg), accent, 0.11).with_alpha(1.0)
+    }
+    let hover = if pal.dark { ui.Color.from_rgb(0xFFFFFF, 0.10) } else { ui.Color.from_rgb(0x000000, 0.08) }
+    let primary_bg = if pal.dark { ui.Color.from_rgb(0xFFFFFF, 0.10) } else { ui.Color.from_rgb(0x000000, 0.06) }
+    let primary_border = if pal.dark { ui.Color.from_rgb(0xFFFFFF, 0.18) } else { ui.Color.from_rgb(0x000000, 0.16) }
+    let top_hi = if pal.dark { ui.Color.from_rgb(0xFFFFFF, 0.07) } else { ui.Color.from_rgb(0xFFFFFF, 0.60) }
+    aorta.banner.BannerLook {
+        background: bg
+        foreground: col(pal.text)
+        icon_foreground: accent
+        focus_border: accent
+        hover_background: hover
+        neutral_background: col(pal.side)
+        neutral_foreground: col(pal.muted)
+        neutral_border: col(pal.edge)
+        border: col(pal.edge)
+        accent_info: accent
+        accent_warning: warning
+        primary_background: primary_bg
+        primary_border: primary_border
+        top_highlight: top_hi
+    }
+}
+
+/// Severity accent colour for a banner icon in the active palette.
+pub fn banner_accent_for(pal: aorta.themes.Palette, icon: aorta.banner.BannerIcon) -> ui.Color {
+    icon.accent_color(banner_look(pal))
+}
+
+/// Action emphasis for banner link `index` out of `count` (first link primary, rest secondary).
+pub fn banner_action_kind(index: u64, count: u64) -> aorta.banner.BannerActionEmphasis {
+    aorta.banner.banner_action_emphasis(index, count)
+}
+
+/// Responsive horizontal layout for the active banner at the window's current width.
+pub fn banner_row_layout(s: App, action_widths: Vec<f32>) -> aorta.banner.BannerLayout {
+    let has_icon = match s.banner.active() {
+        .Some(item) => item.icon is .Shield || item.icon is .Warning
+        .None => false
+    }
+    aorta.banner.banner_layout(s.w, has_icon, action_widths)
+}
+
+/// Grapheme-safe ellipsis helper wired from `mods/banner`.
+pub fn banner_fit_label(text: str, max_graphemes: u64) -> str {
+    aorta.banner.banner_ellipsize(text, max_graphemes)
+}
+
 /// Overlay draw order: root stack, then the floating debug toolbar above everything else.
 pub fn draw(s: App, mut v: ui.View<Msg>) needs { std.sys.Fs } {
     let perf_on = s.perf.on
@@ -52,7 +128,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) needs { std.sys.Fs } {
             }
             // --- workspace trust: the Restricted Mode banner sits under the title bar ---
             if s.banner.height() > 0.0 {
-                aorta.banner.banner_part(mut v, "banner", s.banner, s.w, aorta.banner.BannerLook {}, |act| .Banner { act })
+                aorta.banner.banner_part(mut v, "banner", s.banner, s.w, banner_look(s.pal), |act| .Banner { act })
             }
             v.row("top", ui.Box { h: .Fill }) { mut v =>
                 if activity_bar_cache_hit(s) {
@@ -85,6 +161,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) needs { std.sys.Fs } {
                     else if s.diff_active() { draw_diff_app(s, mut v) }
                     else if s.diff_merge_active() { draw_merge_editor(s, mut v) }
                     else if s.is_welcome_active() { draw_welcome_tab(s, mut v) }
+                    else if !(s.viewers_pro.active_kind is .None) { draw_active_viewer(s, mut v) }
                     else if s.has_file() { draw_main(s, s.bufs[s.active], mut v) } else { draw_watermark_view(s, mut v) }
                     // diffmerge end
                     }
@@ -400,6 +477,107 @@ priv fn draw_problem_summary(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// Indent guides for a live Explorer row from `mods/explorer/tree_visual.blood`, including
+/// active compact-folder chain depth.
+pub fn explorer_row_guides(depth: u64, parts_len: u64, active_part: u64, side_width: f32) -> Vec<f32> {
+    aorta.explorer.live_indent_guides(depth, parts_len, active_part, side_width)
+}
+
+/// Complete live Explorer row geometry (twistie, Seti icon, label origin, guides, row pill).
+pub fn explorer_row_geometry(depth: u64, side_width: f32, parts_len: u64, active_part: u64) -> aorta.explorer.TreeRowGeometry {
+    aorta.explorer.live_tree_row_geometry(depth, side_width, parts_len, active_part)
+}
+
+/// Right-aligned git decoration layout `[letter] [count pill] [dot]` aligned with the row's
+/// label origin and centre line.
+pub fn explorer_decoration_align(side_width: f32, depth: u64, letter_w: f32, count: u64, count_text_w: f32, has_dot: bool) -> aorta.explorer.TreeDecorationLayout {
+    let geo = explorer_row_geometry(depth, side_width, 1u64, 0u64)
+    aorta.explorer.tree_decoration_layout(side_width, geo.label_x, geo.center_y, letter_w, count, count_text_w, has_dot)
+}
+
+/// Visual state flags for one Explorer row from `mods/explorer/tree_visual.blood`.
+pub fn explorer_row_state(selected: bool, hovered: bool, focused: bool, list_focused: bool, drop: bool, cut: bool, input: bool) -> aorta.explorer.TreeRowVisual {
+    aorta.explorer.tree_row_visual(selected, hovered, focused, list_focused, drop, cut, input)
+}
+
+/// Empty-state description for the current Explorer folder state.
+pub fn explorer_empty_view(s: App) -> aorta.explorer.TreeEmptyState {
+    let is_open = !s.root.is_empty()
+    let entries = explorer_files_count(s)
+    let kind = aorta.explorer.explorer_empty_kind(is_open, false, entries, 0u64)
+    let name = if is_open { base_name(s.root) } else { "".clone() }
+    aorta.explorer.tree_empty_state(kind, name, 0u64)
+}
+
+priv fn explorer_files_count(s: App) -> u64 {
+    let start = explorer_files_start(s.explorer.tree)
+    if s.explorer.tree.rows.len() > start { s.explorer.tree.rows.len() - start } else { 0u64 }
+}
+
+/// Matches `mods/chrome/sidebar.blood` `live_top` so overlay indent guides track scrolled rows.
+priv fn explorer_live_top(sections: Vec<aorta.chrome.SideSection>, height: f32, scroll: f32) -> f32 {
+    let top = aorta.chrome.sidebar_clamp(sections, height, scroll)
+    let y: f32 = 0.0
+    for section in sections {
+        y += aorta.chrome.SIDE_SECTION_H
+        if top <= y { return top }
+        if !section.expanded { continue }
+        let end = y + section.rows.len().to_f32() * aorta.explorer.TREE_ROW_H
+        if top < end { return y + ((top - y) / aorta.explorer.TREE_ROW_H).ceil() * aorta.explorer.TREE_ROW_H }
+        y = end
+    }
+    top
+}
+
+/// Paint active and compact-folder indent guides over the live tree rows.
+priv fn paint_explorer_extra_guides(mut v: ui.View<Msg>, sections: Vec<aorta.chrome.SideSection>, scroll_y: f32, focused: bool, side_width: f32, box_h: f32, colors: aorta.chrome.Colors) {
+    let first_guide = aorta.explorer.TREE_LIVE_BASE + aorta.explorer.TREE_TWISTIE_LEAF * 0.5
+    let guide_room = side_width - first_guide - aorta.explorer.TREE_GUIDE_W
+    if !(box_h > 0.0) || !(guide_room > 0.0) { return }
+    // Only guides whose right edge is strictly inside the sidebar fit.
+    let width_count = (guide_room / aorta.explorer.TREE_INDENT).ceil().to_u64()
+    let top = explorer_live_top(sections, box_h, scroll_y)
+    let y: f32 = 0.0
+    for si in 0..sections.len() {
+        let sec = sections[si]
+        let sec_h = if sec.expanded { aorta.chrome.SIDE_SECTION_H + sec.rows.len().to_f32() * aorta.explorer.TREE_ROW_H } else { aorta.chrome.SIDE_SECTION_H }
+        if sec_h <= 0.0 { continue }
+        if sec.expanded && y + sec_h > top + 0.01 && y < top + box_h {
+            let rows_y = y + aorta.chrome.SIDE_SECTION_H
+            for i in 0..sec.rows.len() {
+                let ry_content = rows_y + i.to_f32() * aorta.explorer.TREE_ROW_H
+                if ry_content >= top + box_h { break }
+                if ry_content + aorta.explorer.TREE_ROW_H <= top + 0.01 { continue }
+                let row = sec.rows[i]
+                if row.input { continue }
+                let has_compact = row.parts.len() > 1u64 && row.active_part > 0u32
+                let highlight_active = focused && row.focused && row.depth > 0u32 && row.seti_cp == 0u32
+                if !has_compact && !highlight_active { continue }
+                let ry = ry_content - top
+                let y0 = if ry < 0.0 { 0.0 } else { ry }
+                let y1 = if ry + aorta.explorer.TREE_ROW_H > box_h { box_h } else { ry + aorta.explorer.TREE_ROW_H }
+                let gh = y1 - y0
+                if !(gh > 0.0) { continue }
+                let base_count = row.depth.to_u64()
+                let label_x = aorta.explorer.TREE_LIVE_BASE + row.depth.to_f32() * aorta.explorer.TREE_INDENT + aorta.explorer.TREE_LABEL_SHIFT
+                let guide_count = aorta.explorer.indent_guide_count(base_count, row.parts.len(), row.active_part.to_u64())
+                let fit_count = std.num.min<u64>(guide_count, width_count)
+                if fit_count == 0u64 { continue }
+                let last = fit_count - 1u64
+                let first = if has_compact { base_count } else { last }
+                for g in first..fit_count {
+                    let gx = first_guide + g.to_f32() * aorta.explorer.TREE_INDENT
+                    if gx + aorta.explorer.TREE_GUIDE_W >= label_x { break }
+                    let ink = if focused && row.focused && g == last { colors.indent_guide_active } else { colors.indent_guide }
+                    fill(mut v, gx, y0, aorta.explorer.TREE_GUIDE_W, gh, ink)
+                }
+            }
+        }
+        y = y + sec_h
+        if y >= top + box_h { break }
+    }
+}
+
 /// Explorer: the composite title ("Explorer" + actions), the folder tree in its own pane and the
 /// Outline and Timeline pane headers pinned at the bottom, all from `aorta.chrome.sidebar_view`.
 priv fn draw_explorer_sections(mut v: ui.View<Msg>, side_width: f32, header: aorta.chrome.SideHeader, main_sections: Vec<aorta.chrome.SideSection>, bottom_sections: Vec<aorta.chrome.SideSection>, scroll_y: f32, focused: bool, colors: aorta.chrome.Colors, rest: f32, skip: u64, folder: u64, edit_row: u64, edit_field: ui.TextField) {
@@ -421,10 +599,16 @@ priv fn draw_explorer_sections(mut v: ui.View<Msg>, side_width: f32, header: aor
     let show_divider = tree_h >= divider_h
     let tree_st = v.style(ui.Style { bg: .Some(colors.side_bg), clip_children: true })
     let tree_box_h = if show_divider { tree_h - divider_h } else { 0.0 }
-    v.col("side-tree", ui.Box { w: .Fixed(side_width), h: .Fixed(tree_box_h), style: tree_st }) { mut v =>
+    v.stack("side-tree", ui.Box { w: .Fixed(side_width), h: .Fixed(tree_box_h), style: tree_st }) { mut v =>
+        // A zero height selects unbounded rendering in the live tree.
+        if !(tree_box_h > 0.0) { return }
         // >>> explorer integration: live tree rows (keys, inline edit, drag, cut/drop highlight)
-        aorta.chrome.side_sections_live_view(mut v, main_sections, scroll_y, focused, side_width, tree_h, colors, folder, edit_row, edit_field, |act| .LookSide { act: explorer_window_act(act, folder, skip) })
+        aorta.chrome.side_sections_live_view(mut v, main_sections, scroll_y, focused, side_width, tree_box_h, colors, folder, edit_row, edit_field, |act| .LookSide { act: explorer_window_act(act, folder, skip) })
         // <<< explorer integration
+        v.stack("side-tree-guides", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            paint_explorer_extra_guides(mut v, main_sections, scroll_y, focused, side_width, tree_box_h, colors)
+        }
+        v.decorative()
     }
     if show_divider {
         let divider_st = v.style(ui.Style { bg: .Some(colors.border) })
@@ -509,22 +693,23 @@ priv fn draw_tabs(s: App, base_colors: aorta.chrome.Colors, mut v: ui.View<Msg>)
         if s.diff_active() {
             s.diff_tab_actions(mut v)
         } else {
-            tab_action_btn(mut v, "tab-act-Split Editor Right", "Split Editor Right", .Split, col(s.pal.muted), motion, .SplitRight)
-            tab_action_btn(mut v, "tab-act-More Actions...", "More Actions...", .More, col(s.pal.muted), motion, .Nothing)
+            tab_action_btn(mut v, "tab-act-Split Editor Right", "Split Editor Right", .Split, col(s.pal.muted), s.pal.dark, motion, .SplitRight)
+            tab_action_btn(mut v, "tab-act-More Actions...", "More Actions...", .More, col(s.pal.muted), s.pal.dark, motion, .Nothing)
         }
         // diffmerge end
     }
 }
 
 /// 28px-wide editor action in the tab strip (multieditortabscontrol.css `.editor-actions .action-item`).
-priv fn tab_action_btn(mut v: ui.View<Msg>, key: str, label: str, icon: aorta.icons.Icon, tint: ui.Color, motion: bool, move msg: Msg) {
+priv fn tab_action_btn(mut v: ui.View<Msg>, key: str, label: str, icon: aorta.icons.Icon, tint: ui.Color, dark: bool, motion: bool, move msg: Msg) {
+    let hover_rgb: u32 = if dark { 0xFFFFFF } else { 0x000000 }
     let stack = v.open_stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(TAB_H) })
     if motion {
         let hit_id = v.scope_id().child("hit")
         let hovered = v.is_hovered(hit_id)
         let alpha = v.spring("hover", if hovered { 0.10 } else { 0.0 }, ui.motion.LEAD)
         if alpha > 0.0 {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 28.0, TAB_H), fill: ui.Color.from_rgb(0xFFFFFF, alpha), radius: 4.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 28.0, TAB_H), fill: ui.Color.from_rgb(hover_rgb, alpha), radius: 4.0 })
         }
     }
     v.col("icbox", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
@@ -532,7 +717,7 @@ priv fn tab_action_btn(mut v: ui.View<Msg>, key: str, label: str, icon: aorta.ic
         v.decorative()
     }
     let hit = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()), hover_bg: .Some(if motion { ui.Color.clear() } else { ui.Color.from_rgb(0xFFFFFF, 0.10) })
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(if motion { ui.Color.clear() } else { ui.Color.from_rgb(hover_rgb, 0.10) })
         font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 4.0
     })
     v.button_box("hit", label, .Fill, .Fill, hit, move msg)
@@ -641,6 +826,19 @@ pub fn draw_code(s: App, b: Buffer, mut v: ui.View<Msg>) needs { std.sys.Fs } {
     draw_code_in(s, b, mut v, s.code_w(), true)
 }
 
+priv fn draw_active_viewer(s: App, mut v: ui.View<Msg>) {
+    let w = s.code_w()
+    let h = s.code_h()
+    match s.viewers_pro.active_kind {
+        .CsvTable => draw_csv_table_viewer(mut v, s.viewers_pro, w, h)
+        .SvgPreview => draw_svg_preview_viewer(mut v, s.viewers_pro, w, h)
+        .Notebook => draw_notebook_viewer(mut v, s.viewers_pro, w, h)
+        .RestClient => draw_restclient_viewer(mut v, s.viewers_pro, w, h)
+        .HexEditor => draw_hex_viewer(mut v, s.viewers_pro, w, h)
+        .None => ()
+    }
+}
+
 /// Draw buffer `b` in a pane `width` points wide. Inactive split panes pass `interactive = false`:
 /// they show their group's remembered file but register no input, so clicks in them can never edit
 /// the active group's buffer. The editor surface painter (editor_surface.blood) is the only painter.
@@ -653,4 +851,120 @@ pub fn draw_code_in(s: App, b: Buffer, mut v: ui.View<Msg>, width: f32, interact
 pub fn draw_code_in_box(s: App, b: Buffer, mut v: ui.View<Msg>, width: f32, height: f32, interactive: bool) needs { std.sys.Fs } {
     if b.media.preview { draw_media(s, b, mut v, width, interactive); return }
     s.surface_draw_code_in_box(b, mut v, width, height, interactive)
+}
+
+// ---- Tests -----------------------------------------------------------------------------------
+
+test "banner view wires theme-aware accent stripe, action hierarchy and responsive ellipsis" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dark = banner_look(aorta.themes.dark_2026())
+        let light = banner_look(aorta.themes.light_2026())
+        assert dark.background == aorta.banner.BannerLook {}.background
+        assert light.background != dark.background && light.foreground != dark.foreground
+        assert banner_accent_for(aorta.themes.dark_2026(), .Warning) == dark.accent_warning
+        assert banner_accent_for(aorta.themes.dark_2026(), .Shield) == dark.accent_info
+        assert banner_accent_for(aorta.themes.light_2026(), .Warning) == light.accent_warning
+        assert banner_accent_for(aorta.themes.light_2026(), .Shield) == light.accent_info
+        assert banner_action_kind(0u64, 2u64) is .Primary
+        assert banner_action_kind(1u64, 2u64) is .Secondary
+        let ell = banner_fit_label("Restricted Mode disables automatic tasks", 12u64)
+        assert ell != "Restricted Mode disables automatic tasks" && ell.contains("…")
+
+        let s = App { w: 900.0, h: 640.0 }
+        s.banner.show(aorta.banner.BannerItem {
+            id: "test.banner"
+            icon: .Warning
+            message: "Restricted Mode is intended for safe code browsing."
+            actions: [
+                aorta.banner.BannerLink { label: "Manage", href: "command:workbench.trust.manage" }
+                aorta.banner.BannerLink { label: "Learn More", href: "https://example.com" }
+            ]
+        })
+        let wide = banner_row_layout(s, [54.0, 74.0])
+        assert !wide.compact && wide.show_icon && wide.accent_w == aorta.banner.ACCENT_W
+        s.w = 200.0
+        let narrow = banner_row_layout(s, [54.0, 74.0])
+        assert narrow.compact && !narrow.show_icon && narrow.actions_room < narrow.actions_w
+
+        // Draw through the real app view and verify exact banner scene keys.
+        s.w = 900.0
+        let w = ui.Scene.open<Msg>(512u64, 900.0, 640.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let banner = ui.key("root").child("body").child("banner")
+        let .Some(b_rect) = w.rect_of(banner) else { assert false; return }
+        assert (b_rect.h - aorta.banner.BANNER_HEIGHT).abs() < 0.01
+        let content = banner.child("content")
+        let .Some(accent) = w.rect_of(content.child("accent")) else { assert false; return }
+        assert (accent.w - aorta.banner.ACCENT_W).abs() < 0.01
+        let .Some(link0) = w.rect_of(content.child("actions").child("link-0")) else { assert false; return }
+        let .Some(link1) = w.rect_of(content.child("actions").child("link-1")) else { assert false; return }
+        assert link0.x < link1.x && link0.h == aorta.banner.LINK_H && link1.h == aorta.banner.LINK_H
+        assert w.rect_of(content.child("close-box").child("close").child("action")) is .Some(_)
+    }
+}
+
+test "explorer view wires tree_visual indent guides, decoration alignment and empty state" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let g = explorer_row_guides(2u64, 1u64, 0u64, 240.0)
+        assert g.len() == 2u64 && (g[0] - 16.0).abs() < 0.01 && (g[1] - 24.0).abs() < 0.01
+        let compact = explorer_row_guides(1u64, 3u64, 2u64, 240.0)
+        assert compact.len() == 3u64 && (compact[2] - 32.0).abs() < 0.01
+        let geo = explorer_row_geometry(1u64, 240.0, 1u64, 0u64)
+        assert (geo.twistie_x - 16.0).abs() < 0.01 && (geo.label_x - 35.0).abs() < 0.01
+        let deco = explorer_decoration_align(240.0, 1u64, 10.0, 120u64, 12.0, true)
+        assert deco.visible && deco.count_text == "99+"
+        assert deco.letter_x < deco.pill_x && deco.pill_x < deco.dot_x
+        assert deco.dot_x + deco.dot_w <= 240.0 - aorta.explorer.TREE_DECO_RIGHT_PAD + 0.01
+        let st = explorer_row_state(true, false, true, true, false, true, false)
+        assert st.background is .SelectedFocused && st.focus_ring && st.ink is .Cut
+        let empty = explorer_empty_view(App {})
+        assert empty.kind is .NoFolder && empty.title == "No Folder Open" && empty.show_action
+
+        let s = App { side: true, w: 1024.0, h: 720.0, root: "workspace", look_side_focus: true }
+        let folder = aorta.explorer.norm_path("workspace/parent/child")
+        s.explorer.tree.root = s.root.clone()
+        s.explorer.tree.expanded.push(s.root.clone())
+        s.explorer.tree.focus = .Some(folder.clone())
+        s.explorer.tree.rows.push(aorta.explorer.Row { key: folder.clone(), path: folder, name: "child", kind: .Dir, depth: 1u64 })
+        let w = ui.Scene.open<Msg>(512u64, 1024.0, 720.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let tree = ui.key("root").child("body").child("top").child("side-frame").child("side").child("side-tree")
+        let body = tree.child("side-body")
+        let guides = tree.child("side-tree-guides")
+        let .Some(body_rect) = w.rect_of(body) else { assert false; return }
+        let .Some(guides_rect) = w.rect_of(guides) else { assert false; return }
+        let expected_h = explorer_tree_h(s) - aorta.explorer.TREE_GUIDE_W
+        assert (body_rect.h - expected_h).abs() < 0.01
+        assert (guides_rect.h - expected_h).abs() < 0.01 && (guides_rect.y - body_rect.y).abs() < 0.01
+        let decl = w.slab.v.decl
+        let tree_ix = decl.id.len()
+        let body_ix = decl.id.len()
+        let guides_ix = decl.id.len()
+        for i in 0..decl.id.len() {
+            if decl.id[i] == tree { tree_ix = i }
+            if decl.id[i] == body { body_ix = i }
+            if decl.id[i] == guides { guides_ix = i }
+        }
+        assert tree_ix < body_ix && body_ix < guides_ix && guides_ix < decl.id.len()
+        assert decl.parent[guides_ix].to_u64() == tree_ix && decl.end[guides_ix] == decl.end[tree_ix]
+        let decorative = false
+        for mark in decl.marks {
+            if !mark.decorative { continue }
+            assert mark.node.to_u64() != tree_ix
+            if mark.node.to_u64() == guides_ix { decorative = true }
+        }
+        let guide_paints = 0u64
+        for paint in decl.paints {
+            assert paint.node.to_u64() != tree_ix
+            if paint.node.to_u64() == guides_ix {
+                assert paint.mark.at == ui.Rect.new(16.0, aorta.chrome.SIDE_SECTION_H, aorta.explorer.TREE_GUIDE_W, aorta.explorer.TREE_ROW_H)
+                guide_paints += 1u64
+            }
+        }
+        assert decorative && guide_paints == 1u64
+    }
 }

@@ -1269,7 +1269,8 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
     uint32_t keep = n;
     UINT16 ell_gid = 0u;
     float ell_adv = 0.0f;
-    if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
+    bool no_ellipsis = (tr->align & 0x03u) == UI_RUN_NO_ELLIPSIS;
+    if (!no_ellipsis && tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
         if (!slot->ell_loaded) {
             slot->ell_loaded = true;
             slot->ell_gid = 0u;

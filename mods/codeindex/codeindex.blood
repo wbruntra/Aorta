@@ -1,0 +1,1615 @@
+/// In-memory workspace search. Confirm candidate hits against the original text.
+/// File IDs survive edits and are never reassigned until the index is cleared.
+namespace aorta.codeindex
+
+/// Default maximum file byte length indexed (`1 MiB`).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 1_048_576
+/// Default cap on unique trigrams stored per file so minified bundles stay bounded.
+pub const DEFAULT_MAX_TRIGRAMS_PER_FILE: u64 = 16_384
+
+/// Language recognized for top-level symbol extraction.
+@derive(Copy, Eq, Show)
+pub enum Lang {
+    Unknown
+    Blood
+    Rust
+    TypeScript
+    JavaScript
+    Python
+    Go
+    C
+    Cpp
+}
+
+/// Kind of extracted top-level symbol.
+@derive(Copy, Eq, Show)
+pub enum SymbolKind {
+    Function
+    Struct
+    Class
+    Interface
+    Enum
+    Trait
+    Constant
+    Type
+    Module
+}
+
+/// Outcome of `CodeIndex.index_file`.
+@derive(Copy, Eq, Show)
+pub enum IndexStatus {
+    Indexed
+    SkippedTooLarge
+    SkippedBinary
+}
+
+/// Configurable caps and extraction options for `CodeIndex`.
+@derive(Copy, Eq, Show)
+pub struct IndexConfig {
+    pub max_file_bytes: u64 = DEFAULT_MAX_FILE_BYTES
+    pub max_trigrams_per_file: u64 = DEFAULT_MAX_TRIGRAMS_PER_FILE
+    pub extract_symbols: bool = true
+}
+
+/// Metadata tracked per indexed file slot.
+@derive(Eq)
+pub struct FileEntry {
+    pub id: u32
+    pub path: str
+    pub byte_len: u64
+    pub trigram_count: u64
+    pub symbol_count: u64
+    pub trigrams_capped: bool
+    pub active: bool
+}
+
+/// One extracted top-level symbol with its owning file path.
+@derive(Eq)
+pub struct SymbolEntry {
+    pub file_id: u32
+    pub path: str
+    pub name: str
+    pub kind: SymbolKind
+    pub line: u64
+    pub col: u64
+}
+
+/// One ranked symbol search result.
+@derive(Eq)
+pub struct SymbolHit {
+    pub file_id: u32
+    pub path: str
+    pub name: str
+    pub kind: SymbolKind
+    pub line: u64
+    pub col: u64
+    pub score: i64
+}
+
+/// Summary statistics for a `CodeIndex`.
+@derive(Copy, Eq, Show)
+pub struct IndexStats {
+    pub active_files: u64
+    pub total_slots: u64
+    pub unique_trigrams: u64
+    pub total_postings: u64
+    pub total_symbols: u64
+    pub capped_files: u64
+}
+
+/// Internal per-file symbol record omitting `path` so indexing does not clone paths per symbol.
+@derive(Eq)
+priv struct StoredSymbol {
+    name: str
+    kind: SymbolKind
+    line: u64
+    col: u64
+}
+
+/// Internal `(slot, len)` pair for ordering trigram posting lists smallest-first.
+@derive(Copy)
+priv struct PostingRef {
+    slot: u64
+    len: u64
+}
+
+/// Internal compact candidate reference for zero-allocation bounded top-K ranking.
+@derive(Copy)
+priv struct RankedRef {
+    file_id: u32
+    sym_idx: u32
+    score: i64
+    name_len: u64
+}
+
+/// Incremental trigram + workspace symbol index. Plain owned data (`std.Storable`).
+pub struct CodeIndex {
+    pub config: IndexConfig = IndexConfig {}
+    priv files: Vec<FileEntry> = []
+    priv path_to_id: std.Map<str, u32> = std.Map.new<str, u32>()
+    priv trigram_slot: std.Map<u32, u32> = std.Map.new<u32, u32>()
+    priv postings: Vec<Vec<u32>> = []
+    priv file_trigrams: Vec<Vec<u32>> = []
+    priv file_symbols: Vec<Vec<StoredSymbol>> = []
+    priv active_count: u64 = 0
+    priv total_posting_entries: u64 = 0
+    priv total_symbol_count: u64 = 0
+    priv capped_ids: Vec<u32> = []
+    priv posting_keys: Vec<u32> = []
+    priv symbol_masks: Vec<u64> = []
+}
+
+// =============================================================================================
+// Byte & trigram helpers
+
+@inline
+priv fn fold_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline
+priv fn ascii_eq_fold(a: u8, b: u8) -> bool {
+    fold_ascii(a) == fold_ascii(b)
+}
+
+/// Pack three bytes into a case-folded `u32` trigram key `(b0 << 16) | (b1 << 8) | b2`.
+@inline
+pub fn pack_trigram(b0: u8, b1: u8, b2: u8) -> u32 {
+    (fold_ascii(b0).to_u32() << 16u32) | (fold_ascii(b1).to_u32() << 8u32) | fold_ascii(b2).to_u32()
+}
+
+/// True when `bs` contains a NUL byte (`0u8`), indicating binary content.
+@inline
+priv fn has_nul_byte(bs: [u8]) -> bool {
+    std.bytes.find_byte(bs, 0u64, bs.len, 0u8) < bs.len
+}
+
+/// Extract sorted, deduplicated case-folded trigrams from `text`, capped at `max_trigrams`
+/// (`0` = unlimited). Returns `(trigrams, was_capped)`.
+pub fn extract_trigrams(text: str, max_trigrams: u64) -> (Vec<u32>, bool) {
+    let bs: [u8] = text
+    let n = bs.len
+    if n < 3u64 {
+        return (Vec.new<u32>(), false)
+    }
+    let total = n - 2u64
+    // Small inputs can be sorted directly. For large or tightly capped files,
+    // keep only unique keys and stop at the first actual overflow.
+    if total <= 32_768u64 && (max_trigrams == 0u64 || total <= max_trigrams) {
+        let tris = Vec.with_capacity<u32>(total)
+        for i in 0..total {
+            tris.push(pack_trigram(bs[i], bs[i + 1u64], bs[i + 2u64]))
+        }
+        tris.sort_unstable()
+        tris.dedup()
+        if tris.len() * 2u64 < total { return (tris.clone(), false) }
+        return (move tris, false)
+    }
+    let seen = std.Set.new<u32>()
+    let tris: Vec<u32> = []
+    let capped = false
+    for i in 0..total {
+        let tri = pack_trigram(bs[i], bs[i + 1u64], bs[i + 2u64])
+        if !seen.insert(tri) { continue }
+        if max_trigrams != 0u64 && tris.len() == max_trigrams {
+            capped = true
+            break
+        }
+        tris.push(tri)
+    }
+    tris.sort_unstable()
+    (move tris, capped)
+}
+
+/// Insert `doc_id` into sorted, deduplicated posting list `list`. Returns `true` if newly added.
+priv fn insert_doc_sorted(mut list: Vec<u32>, doc_id: u32) -> bool {
+    let n = list.len()
+    if n == 0u64 {
+        list.push(doc_id)
+        return true
+    }
+    let last = list[n - 1u64]
+    if last < doc_id {
+        list.push(doc_id)
+        return true
+    }
+    if last == doc_id { return false }
+    let v: [u32] = list.view_of()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let x = v[mid]
+        if x < doc_id { lo = mid + 1u64 }
+        else if x > doc_id { hi = mid }
+        else { return false }
+    }
+    let _ = try list.insert_copy(lo, doc_id)
+    true
+}
+
+/// Remove `doc_id` from sorted posting list `list`. Returns `true` if removed.
+priv fn remove_doc_sorted(mut list: Vec<u32>, doc_id: u32) -> bool {
+    let v: [u32] = list.view_of()
+    let lo: u64 = 0
+    let hi: u64 = v.len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let x = v[mid]
+        if x < doc_id { lo = mid + 1u64 }
+        else if x > doc_id { hi = mid }
+        else {
+            let _ = try list.remove_copy(mid)
+            return true
+        }
+    }
+    false
+}
+
+/// Binary search `needle` in sorted slice `hay[from..hay.len]`. Returns `(found, next_pos)`.
+@inline
+priv fn bsearch_from(hay: [u32], from: u64, needle: u32) -> (bool, u64) {
+    let lo = from
+    let hi = hay.len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let x = hay[mid]
+        if x < needle { lo = mid + 1u64 }
+        else if x > needle { hi = mid }
+        else { return (true, mid + 1u64) }
+    }
+    (false, lo)
+}
+
+/// Intersect sorted `cand` in place against sorted slice `other`.
+priv fn intersect_in_place(mut cand: Vec<u32>, other: [u32]) {
+    let nc = cand.len()
+    let no = other.len
+    if nc == 0u64 || no == 0u64 {
+        cand.clear()
+        return
+    }
+    let w: u64 = 0
+    if no > nc * 8u64 {
+        let j: u64 = 0
+        for i in 0..nc {
+            let x = cand[i]
+            let hit = bsearch_from(other, j, x)
+            j = hit.1
+            if hit.0 {
+                if w != i { cand[w] = x }
+                w += 1u64
+            }
+            if j >= no { break }
+        }
+        cand.truncate(w)
+        return
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < nc && j < no {
+        let vc = cand[i]
+        let vo = other[j]
+        if vc == vo {
+            if w != i { cand[w] = vc }
+            w += 1u64
+            i += 1u64
+            j += 1u64
+        } else if vc < vo {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    cand.truncate(w)
+}
+
+// =============================================================================================
+// CodeIndex lifecycle & trigram operations
+
+pub fn CodeIndex.new() -> CodeIndex {
+    CodeIndex {}
+}
+
+pub fn CodeIndex.with_config(config: IndexConfig) -> CodeIndex {
+    CodeIndex { config }
+}
+
+/// Pre-reserve capacity for an expected workspace size.
+pub fn CodeIndex.reserve(mut idx: CodeIndex, files_hint: u64, trigrams_hint: u64) {
+    if files_hint > 0u64 {
+        idx.files.reserve(files_hint)
+        idx.file_trigrams.reserve(files_hint)
+        idx.file_symbols.reserve(files_hint)
+        idx.symbol_masks.reserve(files_hint)
+        idx.path_to_id.reserve(files_hint)
+    }
+    if trigrams_hint > 0u64 {
+        idx.trigram_slot.reserve(trigrams_hint)
+        idx.postings.reserve(trigrams_hint)
+        idx.posting_keys.reserve(trigrams_hint)
+    }
+}
+
+priv fn add_trigram_posting(mut idx: CodeIndex, tri: u32, doc_id: u32) {
+    if idx.trigram_slot.get_cloned(tri) is .Some(slot) {
+        let su = slot.to_u64()
+        if insert_doc_sorted(mut idx.postings[su], doc_id) {
+            idx.total_posting_entries += 1u64
+        }
+    } else {
+        let su = idx.postings.len()
+        let plist: Vec<u32> = Vec.with_capacity<u32>(4u64)
+        plist.push(doc_id)
+        idx.postings.push(move plist)
+        idx.posting_keys.push(tri)
+        idx.trigram_slot.insert(tri, su.to_u32())
+        idx.total_posting_entries += 1u64
+    }
+}
+
+priv fn remove_trigram_posting(mut idx: CodeIndex, tri: u32, doc_id: u32) {
+    if idx.trigram_slot.get_cloned(tri) is .Some(slot) {
+        let su = slot.to_u64()
+        if !remove_doc_sorted(mut idx.postings[su], doc_id) { return }
+        idx.total_posting_entries -= 1u64
+        if idx.postings[su].is_empty() {
+            // Compact both vectors together and repair the moved key's slot.
+            let _ = idx.trigram_slot.remove(tri)
+            let _ = try idx.postings.swap_remove(su)
+            let _ = try idx.posting_keys.swap_remove(su)
+            if su < idx.postings.len() {
+                idx.trigram_slot.insert(idx.posting_keys[su], slot)
+            }
+        }
+    }
+}
+
+/// Update posting lists incrementally using sorted two-pointer diff between `old_tris` and `new_tris`.
+priv fn apply_trigram_diff(mut idx: CodeIndex, doc_id: u32, old_tris: [u32], new_tris: [u32]) {
+    let i: u64 = 0
+    let j: u64 = 0
+    let no = old_tris.len
+    let nn = new_tris.len
+    while i < no && j < nn {
+        let o = old_tris[i]
+        let n = new_tris[j]
+        if o == n {
+            i += 1u64
+            j += 1u64
+        } else if o < n {
+            remove_trigram_posting(mut idx, o, doc_id)
+            i += 1u64
+        } else {
+            add_trigram_posting(mut idx, n, doc_id)
+            j += 1u64
+        }
+    }
+    while i < no {
+        remove_trigram_posting(mut idx, old_tris[i], doc_id)
+        i += 1u64
+    }
+    while j < nn {
+        add_trigram_posting(mut idx, new_tris[j], doc_id)
+        j += 1u64
+    }
+}
+
+priv fn clear_file_slot(mut idx: CodeIndex, doc_id: u32) {
+    let du = doc_id.to_u64()
+    if du >= idx.files.len() { return }
+    let old_tris = std.mem.take(mut idx.file_trigrams[du])
+    for t in old_tris {
+        remove_trigram_posting(mut idx, t, doc_id)
+    }
+    idx.total_symbol_count -= idx.file_symbols[du].len()
+    idx.file_symbols[du] = []
+    idx.symbol_masks[du] = 0u64
+    idx.active_count -= 1u64
+    if idx.files[du].trigrams_capped {
+        let _ = remove_doc_sorted(mut idx.capped_ids, doc_id)
+    }
+    idx.files[du].path = ""
+    idx.files[du].active = false
+    idx.files[du].byte_len = 0u64
+    idx.files[du].trigram_count = 0u64
+    idx.files[du].symbol_count = 0u64
+    idx.files[du].trigrams_capped = false
+}
+
+/// Remove `path` from the index. Returns `true` if `path` was active and removed.
+pub fn CodeIndex.remove_file(mut idx: CodeIndex, path: str) -> bool {
+    let .Some(doc_id) = idx.path_to_id.remove(path) else { return false }
+    clear_file_slot(mut idx, doc_id)
+    true
+}
+
+/// Clear all indexed files, trigrams, and symbols while keeping `config`.
+pub fn CodeIndex.clear(mut idx: CodeIndex) {
+    idx.files.clear()
+    idx.path_to_id.clear()
+    idx.trigram_slot.clear()
+    idx.postings.clear()
+    idx.file_trigrams.clear()
+    idx.file_symbols.clear()
+    idx.active_count = 0u64
+    idx.total_posting_entries = 0u64
+    idx.total_symbol_count = 0u64
+    idx.capped_ids.clear()
+    idx.posting_keys.clear()
+    idx.symbol_masks.clear()
+}
+
+/// Add or incrementally update `path` with `text`.
+///
+/// Skips files larger than `config.max_file_bytes` or containing NUL bytes; if `path` was
+/// previously indexed and becomes binary/oversized, its prior entries are removed.
+pub fn CodeIndex.index_file(mut idx: CodeIndex, path: str, text: str) -> IndexStatus {
+    let bs: [u8] = text
+    let blen = bs.len
+    if idx.config.max_file_bytes > 0u64 && blen > idx.config.max_file_bytes {
+        let _ = idx.remove_file(path)
+        return .SkippedTooLarge
+    }
+    if has_nul_byte(bs) {
+        let _ = idx.remove_file(path)
+        return .SkippedBinary
+    }
+
+    let extracted = extract_trigrams(text, idx.config.max_trigrams_per_file)
+    let new_tris = move extracted.0
+    let capped = extracted.1
+
+    let new_syms: Vec<StoredSymbol> = if idx.config.extract_symbols {
+        extract_stored_symbols(lang_for_path(path), text)
+    } else {
+        Vec.new<StoredSymbol>()
+    }
+    let mask: u64 = 0
+    for sym in new_syms { mask = mask | symbol_mask(sym.name) }
+    let sym_count = new_syms.len()
+    let tri_count = new_tris.len()
+
+    if idx.path_to_id.get_cloned_str(path) is .Some(doc_id) {
+        let du = doc_id.to_u64()
+        let old_tris = std.mem.take(mut idx.file_trigrams[du])
+        apply_trigram_diff(mut idx, doc_id, old_tris.view_of(), new_tris.view_of())
+        idx.file_trigrams[du] = move new_tris
+
+        idx.total_symbol_count -= idx.file_symbols[du].len()
+        idx.total_symbol_count += sym_count
+        idx.file_symbols[du] = move new_syms
+        idx.symbol_masks[du] = mask
+        if idx.files[du].trigrams_capped != capped {
+            if capped { let _ = insert_doc_sorted(mut idx.capped_ids, doc_id) }
+            else { let _ = remove_doc_sorted(mut idx.capped_ids, doc_id) }
+        }
+        idx.files[du].byte_len = blen
+        idx.files[du].trigram_count = tri_count
+        idx.files[du].symbol_count = sym_count
+        idx.files[du].trigrams_capped = capped
+        return .Indexed
+    }
+
+    let doc_id = idx.files.len().to_u32()
+    idx.path_to_id.insert(path.clone(), doc_id)
+    for t in new_tris {
+        add_trigram_posting(mut idx, t, doc_id)
+    }
+    idx.file_trigrams.push(move new_tris)
+    idx.file_symbols.push(move new_syms)
+    idx.files.push(FileEntry {
+        id: doc_id,
+        path: path.clone(),
+        byte_len: blen,
+        trigram_count: tri_count,
+        symbol_count: sym_count,
+        trigrams_capped: capped,
+        active: true,
+    })
+    idx.active_count += 1u64
+    idx.total_symbol_count += sym_count
+    idx.symbol_masks.push(mask)
+    if capped { idx.capped_ids.push(doc_id) }
+    .Indexed
+}
+
+pub fn CodeIndex.contains_path(idx: CodeIndex, path: str) -> bool {
+    idx.path_to_id.contains_str(path)
+}
+
+pub fn CodeIndex.file_id(idx: CodeIndex, path: str) -> Option<u32> {
+    idx.path_to_id.get_cloned_str(path)
+}
+
+pub fn CodeIndex.file_path(idx: CodeIndex, id: u32) -> Option<str> {
+    let du = id.to_u64()
+    if du >= idx.files.len() || !idx.files[du].active { return .None }
+    .Some(idx.files[du].path.clone())
+}
+
+pub fn CodeIndex.file_entry(idx: CodeIndex, id: u32) -> Option<FileEntry> {
+    let du = id.to_u64()
+    if du >= idx.files.len() || !idx.files[du].active { return .None }
+    let f = idx.files[du]
+    .Some(FileEntry {
+        id: f.id,
+        path: f.path.clone(),
+        byte_len: f.byte_len,
+        trigram_count: f.trigram_count,
+        symbol_count: f.symbol_count,
+        trigrams_capped: f.trigrams_capped,
+        active: f.active,
+    })
+}
+
+pub fn CodeIndex.file_symbols_of(idx: CodeIndex, path: str) -> Vec<SymbolEntry> {
+    let .Some(doc_id) = idx.path_to_id.get_cloned_str(path) else { return Vec.new<SymbolEntry>() }
+    let du = doc_id.to_u64()
+    let syms = idx.file_symbols[du]
+    let out: Vec<SymbolEntry> = Vec.with_capacity<SymbolEntry>(syms.len())
+    for s in syms {
+        out.push(SymbolEntry {
+            file_id: doc_id,
+            path: idx.files[du].path.clone(),
+            name: s.name.clone(),
+            kind: s.kind,
+            line: s.line,
+            col: s.col,
+        })
+    }
+    out
+}
+
+pub fn CodeIndex.stats(idx: CodeIndex) -> IndexStats {
+    IndexStats {
+        active_files: idx.active_count,
+        total_slots: idx.files.len(),
+        unique_trigrams: idx.trigram_slot.len(),
+        total_postings: idx.total_posting_entries,
+        total_symbols: idx.total_symbol_count,
+        capped_files: idx.capped_ids.len(),
+    }
+}
+
+/// Returns the sorted, deduplicated doc-ID posting list for packed trigram `tri`.
+pub fn CodeIndex.posting_list(idx: CodeIndex, tri: u32) -> Vec<u32> {
+    let .Some(slot) = idx.trigram_slot.get_cloned(tri) else { return Vec.new<u32>() }
+    idx.postings[slot.to_u64()].clone()
+}
+
+/// Query candidate `file_id`s for `needle` using smallest-posting-list-first sorted intersection.
+///
+/// - Empty `needle` returns `[]`.
+/// - 1-2 byte `needle` returns all active files with `byte_len >= needle.len()` (0 false negatives).
+/// - `>= 3` byte `needle` intersects the posting lists for every trigram in `needle` in ascending
+///   posting-list length order. Include length-eligible capped files conservatively.
+pub fn CodeIndex.query_candidates(idx: CodeIndex, needle: str) -> Vec<u32> {
+    let nb: [u8] = needle
+    let nlen = nb.len
+    if nlen == 0u64 { return Vec.new<u32>() }
+    if nlen < 3u64 {
+        let out: Vec<u32> = Vec.with_capacity<u32>(idx.active_count)
+        for f in idx.files {
+            if f.active && f.byte_len >= nlen {
+                out.push(f.id)
+            }
+        }
+        return out
+    }
+
+    let hits = intersect_postings(idx, needle)
+    if idx.capped_ids.is_empty() { return hits }
+
+    // A truncated trigram set can only prove presence. Merge the fallback
+    // IDs even if a key was absent from every posting list.
+    let out = Vec.with_capacity<u32>(hits.len() + idx.capped_ids.len())
+    let i: u64 = 0
+    for id in idx.capped_ids {
+        while i < hits.len() && hits[i] < id {
+            out.push(hits[i])
+            i += 1u64
+        }
+        if i < hits.len() && hits[i] == id { i += 1u64 }
+        if idx.files[id.to_u64()].byte_len >= nlen { out.push(id) }
+    }
+    while i < hits.len() {
+        out.push(hits[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn intersect_postings(idx: CodeIndex, needle: str) -> Vec<u32> {
+    let qtris = extract_trigrams(needle, 0u64).0
+    let m = qtris.len()
+    if m == 0u64 { return Vec.new<u32>() }
+
+    let refs: Vec<PostingRef> = Vec.with_capacity<PostingRef>(m)
+    for t in qtris {
+        let .Some(slot) = idx.trigram_slot.get_cloned(t) else { return Vec.new<u32>() }
+        let su = slot.to_u64()
+        let plen = idx.postings[su].len()
+        if plen == 0u64 { return Vec.new<u32>() }
+        refs.push(PostingRef { slot: su, len: plen })
+    }
+
+    refs.sort_unstable_by(|a: PostingRef, b: PostingRef| -> std.Ordering { a.len.cmp(b.len) })
+    let cand = idx.postings[refs[0].slot].clone()
+    for k in 1..refs.len() {
+        intersect_in_place(mut cand, idx.postings[refs[k].slot].view_of())
+        if cand.is_empty() { return cand }
+    }
+    cand
+}
+
+/// Convenience helper returning active file paths for `query_candidates(needle)`.
+pub fn CodeIndex.query_paths(idx: CodeIndex, needle: str) -> Vec<str> {
+    let ids = idx.query_candidates(needle)
+    let out: Vec<str> = Vec.with_capacity<str>(ids.len())
+    for id in ids {
+        let du = id.to_u64()
+        if du < idx.files.len() && idx.files[du].active {
+            out.push(idx.files[du].path.clone())
+        }
+    }
+    out
+}
+
+// =============================================================================================
+// Language detection & single-pass multi-language symbol extractor
+
+priv fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let tb: [u8] = suffix
+    if sb.len < tb.len { return false }
+    let off = sb.len - tb.len
+    for i in 0..tb.len {
+        if fold_ascii(sb[off + i]) != fold_ascii(tb[i]) { return false }
+    }
+    true
+}
+
+/// Detect source language from file extension.
+pub fn lang_for_path(path: str) -> Lang {
+    if ends_with_ascii_ci(path, ".blood") { return .Blood }
+    if ends_with_ascii_ci(path, ".rs") { return .Rust }
+    if ends_with_ascii_ci(path, ".ts") || ends_with_ascii_ci(path, ".tsx")
+        || ends_with_ascii_ci(path, ".mts") || ends_with_ascii_ci(path, ".cts") {
+        return .TypeScript
+    }
+    if ends_with_ascii_ci(path, ".js") || ends_with_ascii_ci(path, ".jsx")
+        || ends_with_ascii_ci(path, ".mjs") || ends_with_ascii_ci(path, ".cjs") {
+        return .JavaScript
+    }
+    if ends_with_ascii_ci(path, ".py") || ends_with_ascii_ci(path, ".pyw")
+        || ends_with_ascii_ci(path, ".pyi") {
+        return .Python
+    }
+    if ends_with_ascii_ci(path, ".go") { return .Go }
+    if ends_with_ascii_ci(path, ".c") || ends_with_ascii_ci(path, ".h") { return .C }
+    if ends_with_ascii_ci(path, ".cpp") || ends_with_ascii_ci(path, ".cc")
+        || ends_with_ascii_ci(path, ".cxx") || ends_with_ascii_ci(path, ".hpp")
+        || ends_with_ascii_ci(path, ".hh") || ends_with_ascii_ci(path, ".hxx") {
+        return .Cpp
+    }
+    .Unknown
+}
+
+@inline priv fn is_space(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 13u8 }
+@inline priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+@inline priv fn is_upper(c: u8) -> bool { c >= 65u8 && c <= 90u8 }
+@inline priv fn is_lower(c: u8) -> bool { c >= 97u8 && c <= 122u8 }
+@inline priv fn is_alpha(c: u8) -> bool { is_upper(c) || is_lower(c) || c >= 128u8 }
+@inline priv fn is_ident_start(c: u8) -> bool { is_alpha(c) || c == 95u8 || c == 36u8 }
+@inline priv fn is_ident(c: u8) -> bool { is_ident_start(c) || is_digit(c) }
+@inline priv fn is_sym_name(c: u8) -> bool { is_ident(c) || c == 46u8 || c == 58u8 }
+
+@inline
+priv fn skip_ws(bs: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && is_space(bs[i]) { i += 1u64 }
+    i
+}
+
+@inline
+priv fn scan_word_end(bs: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && is_ident(bs[i]) { i += 1u64 }
+    i
+}
+
+@inline
+priv fn scan_sym_end(bs: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && is_sym_name(bs[i]) {
+        // Avoid trailing `::` or `.` or single `:` (e.g. `const X: u64`).
+        if bs[i] == 58u8 {
+            if i + 1u64 < end && bs[i + 1u64] == 58u8 {
+                i += 2u64
+                continue
+            }
+            break
+        }
+        if bs[i] == 46u8 && (i + 1u64 >= end || !is_ident_start(bs[i + 1u64])) {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+@inline
+priv fn tok_eq(bs: [u8], a: u64, b: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if b - a != lb.len { return false }
+    for i in 0..lb.len {
+        if bs[a + i] != lb[i] { return false }
+    }
+    true
+}
+
+priv fn find_balanced_paren_end(bs: [u8], open_pos: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    let i = open_pos
+    while i < end {
+        let c = bs[i]
+        if c == 40u8 { depth += 1u64 }
+        else if c == 41u8 {
+            if depth <= 1u64 { return i + 1u64 }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    open_pos
+}
+
+priv fn is_all_caps_ident(bs: [u8], a: u64, b: u64) -> bool {
+    if b <= a { return false }
+    let has_upper = false
+    for i in a..b {
+        let c = bs[i]
+        if is_lower(c) { return false }
+        if is_upper(c) { has_upper = true }
+    }
+    has_upper
+}
+
+priv fn has_arrow_after(bs: [u8], from: u64, end: u64) -> bool {
+    let i = from
+    while i + 1u64 < end {
+        if bs[i] == 47u8 && bs[i + 1u64] == 47u8 { return false }
+        if bs[i] == 61u8 && bs[i + 1u64] == 62u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_byte_in(bs: [u8], a: u64, b: u64, needle: u8) -> bool {
+    std.bytes.find_byte(bs, a, b, needle) < b
+}
+
+priv fn is_c_control_word(bs: [u8], a: u64, b: u64) -> bool {
+    tok_eq(bs, a, b, "if") || tok_eq(bs, a, b, "else") || tok_eq(bs, a, b, "for")
+        || tok_eq(bs, a, b, "while") || tok_eq(bs, a, b, "switch") || tok_eq(bs, a, b, "return")
+        || tok_eq(bs, a, b, "case") || tok_eq(bs, a, b, "sizeof") || tok_eq(bs, a, b, "typeof")
+        || tok_eq(bs, a, b, "decltype") || tok_eq(bs, a, b, "typedef") || tok_eq(bs, a, b, "using")
+        || tok_eq(bs, a, b, "catch") || tok_eq(bs, a, b, "alignas")
+}
+
+priv fn ends_with_semicolon(bs: [u8], ls: u64, le: u64) -> bool {
+    let i = le
+    while i > ls {
+        i -= 1u64
+        if !is_space(bs[i]) { return bs[i] == 59u8 }
+    }
+    false
+}
+
+priv fn has_c_expr_punct(bs: [u8], a: u64, b: u64) -> bool {
+    for i in a..b {
+        let c = bs[i]
+        if c == 61u8 || c == 59u8 || c == 44u8 || c == 40u8 || c == 46u8 || c == 63u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Extract a symbol from a top-level brace-language line slice `bs[p..le]`.
+priv fn parse_brace_top_line(
+    lang: Lang,
+    text: str,
+    bs: [u8],
+    ls: u64,
+    p0: u64,
+    le: u64,
+    line_num: u64,
+    mut go_const_block: bool,
+    mut out: Vec<StoredSymbol>,
+) {
+    let p = p0
+    // Go `const ( A = 1 ... )` block handling at brace_depth == 0.
+    if lang == .Go && go_const_block {
+        if bs[p] == 41u8 {
+            go_const_block = false
+            return
+        }
+        if is_ident_start(bs[p]) {
+            let ne = scan_word_end(bs, p, le)
+            if ne > p && !tok_eq(bs, p, ne, "_") {
+                out.push(StoredSymbol { name: text[p..ne].clone(), kind: .Constant, line: line_num, col: p - ls })
+            }
+        }
+        return
+    }
+
+    // C/C++ preprocessor `#define NAME`.
+    if (lang == .C || lang == .Cpp) && bs[p] == 35u8 {
+        let q = skip_ws(bs, p + 1u64, le)
+        let e = scan_word_end(bs, q, le)
+        if tok_eq(bs, q, e, "define") {
+            let n0 = skip_ws(bs, e, le)
+            if n0 < le && is_ident_start(bs[n0]) {
+                let n1 = scan_word_end(bs, n0, le)
+                let kind = if n1 < le && bs[n1] == 40u8 { SymbolKind.Function } else { SymbolKind.Constant }
+                out.push(StoredSymbol { name: text[n0..n1].clone(), kind, line: line_num, col: n0 - ls })
+            }
+        }
+        return
+    }
+
+    // Skip Blood/Rust `@attr` or `#` attribute lines that don't carry declarations inline.
+    if bs[p] == 64u8 { return }
+
+    // Strip leading visibility / storage / async modifiers in one loop.
+    let mod_pos = p
+    while mod_pos < le && is_ident_start(bs[mod_pos]) {
+        let me = scan_word_end(bs, mod_pos, le)
+        if tok_eq(bs, mod_pos, me, "pub") || tok_eq(bs, mod_pos, me, "priv") {
+            let next = skip_ws(bs, me, le)
+            if next < le && bs[next] == 40u8 {
+                next = skip_ws(bs, find_balanced_paren_end(bs, next, le), le)
+            }
+            mod_pos = next
+            continue
+        }
+        if tok_eq(bs, mod_pos, me, "export") || tok_eq(bs, mod_pos, me, "default")
+            || tok_eq(bs, mod_pos, me, "declare") || tok_eq(bs, mod_pos, me, "async")
+            || tok_eq(bs, mod_pos, me, "unsafe") || tok_eq(bs, mod_pos, me, "inline")
+            || tok_eq(bs, mod_pos, me, "virtual") || tok_eq(bs, mod_pos, me, "abstract")
+            || tok_eq(bs, mod_pos, me, "override") {
+            mod_pos = skip_ws(bs, me, le)
+            continue
+        }
+        if tok_eq(bs, mod_pos, me, "extern") {
+            let next = skip_ws(bs, me, le)
+            if next < le && bs[next] == 34u8 {
+                next += 1u64
+                while next < le && bs[next] != 34u8 { next += 1u64 }
+                if next < le { next += 1u64 }
+                next = skip_ws(bs, next, le)
+            }
+            mod_pos = next
+            continue
+        }
+        break
+    }
+
+    if mod_pos >= le || !is_ident_start(bs[mod_pos]) { return }
+    let kw_end = scan_word_end(bs, mod_pos, le)
+
+    // `fn` / `func` / `function`
+    if tok_eq(bs, mod_pos, kw_end, "fn")
+        || tok_eq(bs, mod_pos, kw_end, "func")
+        || tok_eq(bs, mod_pos, kw_end, "function") {
+        let q = skip_ws(bs, kw_end, le)
+        if tok_eq(bs, mod_pos, kw_end, "function") && q < le && bs[q] == 42u8 {
+            q = skip_ws(bs, q + 1u64, le)
+        }
+        if tok_eq(bs, mod_pos, kw_end, "func") && q < le && bs[q] == 40u8 {
+            q = skip_ws(bs, find_balanced_paren_end(bs, q, le), le)
+        }
+        if q < le && is_ident_start(bs[q]) {
+            let ne = if lang == .Blood { scan_sym_end(bs, q, le) } else { scan_word_end(bs, q, le) }
+            if ne > q {
+                out.push(StoredSymbol { name: text[q..ne].clone(), kind: .Function, line: line_num, col: q - ls })
+            }
+        }
+        return
+    }
+
+    // `struct` / `class` / `interface` / `enum` / `trait`
+    if tok_eq(bs, mod_pos, kw_end, "struct")
+        || tok_eq(bs, mod_pos, kw_end, "class")
+        || tok_eq(bs, mod_pos, kw_end, "interface")
+        || tok_eq(bs, mod_pos, kw_end, "enum")
+        || tok_eq(bs, mod_pos, kw_end, "trait") {
+        let q = skip_ws(bs, kw_end, le)
+        if tok_eq(bs, mod_pos, kw_end, "enum") && q < le && is_ident_start(bs[q]) {
+            let e1 = scan_word_end(bs, q, le)
+            if tok_eq(bs, q, e1, "class") || tok_eq(bs, q, e1, "struct") {
+                q = skip_ws(bs, e1, le)
+            }
+        }
+        if q < le && is_ident_start(bs[q]) {
+            let ne = if lang == .Blood { scan_sym_end(bs, q, le) } else { scan_word_end(bs, q, le) }
+            if ne > q {
+                let kind = if tok_eq(bs, mod_pos, kw_end, "struct") { SymbolKind.Struct }
+                    else if tok_eq(bs, mod_pos, kw_end, "class") { SymbolKind.Class }
+                    else if tok_eq(bs, mod_pos, kw_end, "interface") { SymbolKind.Interface }
+                    else if tok_eq(bs, mod_pos, kw_end, "enum") { SymbolKind.Enum }
+                    else { SymbolKind.Trait }
+                out.push(StoredSymbol { name: text[q..ne].clone(), kind, line: line_num, col: q - ls })
+            }
+        }
+        return
+    }
+
+    // `namespace` / `mod` / `module`
+    if tok_eq(bs, mod_pos, kw_end, "namespace")
+        || tok_eq(bs, mod_pos, kw_end, "mod")
+        || tok_eq(bs, mod_pos, kw_end, "module") {
+        let q = skip_ws(bs, kw_end, le)
+        if q < le && is_ident_start(bs[q]) {
+            let ne = if lang == .Blood { scan_sym_end(bs, q, le) } else { scan_word_end(bs, q, le) }
+            if ne > q {
+                out.push(StoredSymbol { name: text[q..ne].clone(), kind: .Module, line: line_num, col: q - ls })
+            }
+        }
+        return
+    }
+
+    // `type` (Go `type Foo struct/interface`, TS/Rust/Blood `type Foo = ...`)
+    if tok_eq(bs, mod_pos, kw_end, "type") {
+        let q = skip_ws(bs, kw_end, le)
+        if q < le && is_ident_start(bs[q]) {
+            let ne = scan_word_end(bs, q, le)
+            let r = skip_ws(bs, ne, le)
+            let re = scan_word_end(bs, r, le)
+            let kind = if tok_eq(bs, r, re, "struct") { SymbolKind.Struct }
+                else if tok_eq(bs, r, re, "interface") { SymbolKind.Interface }
+                else { SymbolKind.Type }
+            if ne > q {
+                out.push(StoredSymbol { name: text[q..ne].clone(), kind, line: line_num, col: q - ls })
+            }
+        }
+        return
+    }
+
+    // `const` / `constexpr` / `static`
+    if tok_eq(bs, mod_pos, kw_end, "const")
+        || tok_eq(bs, mod_pos, kw_end, "constexpr")
+        || tok_eq(bs, mod_pos, kw_end, "static") {
+        let q = skip_ws(bs, kw_end, le)
+        if q < le && bs[q] == 40u8 && lang == .Go && tok_eq(bs, mod_pos, kw_end, "const") {
+            go_const_block = true
+            return
+        }
+        if q < le && is_ident_start(bs[q]) {
+            let e1 = scan_word_end(bs, q, le)
+            // `const fn` / `const async fn`
+            if tok_eq(bs, q, e1, "fn") {
+                let fn_q = skip_ws(bs, e1, le)
+                if fn_q < le && is_ident_start(bs[fn_q]) {
+                    let ne = if lang == .Blood { scan_sym_end(bs, fn_q, le) } else { scan_word_end(bs, fn_q, le) }
+                    if ne > fn_q {
+                        out.push(StoredSymbol { name: text[fn_q..ne].clone(), kind: .Function, line: line_num, col: fn_q - ls })
+                    }
+                }
+                return
+            }
+            if tok_eq(bs, q, e1, "mut") {
+                q = skip_ws(bs, e1, le)
+                e1 = scan_word_end(bs, q, le)
+            }
+            // C/C++: `static const int MAX = 10;` or `static int add(...) {`
+            if lang == .C || lang == .Cpp {
+                if tok_eq(bs, q, e1, "const") || tok_eq(bs, q, e1, "constexpr") {
+                    q = skip_ws(bs, e1, le)
+                    e1 = scan_word_end(bs, q, le)
+                }
+                let op = std.bytes.find_byte(bs, mod_pos, le, 40u8)
+                let eq = std.bytes.find_byte(bs, mod_pos, le, 61u8)
+                if op < eq && op < le {
+                    // Looks like a C/C++ function: fall through to C function detector below.
+                } else {
+                    // `const int NAME = ...`: advance past type words before `=` or `;`.
+                    let cur_a = q
+                    let cur_b = e1
+                    while cur_b < le {
+                        let nx = skip_ws(bs, cur_b, le)
+                        if nx >= le || bs[nx] == 61u8 || bs[nx] == 59u8 || bs[nx] == 58u8 || bs[nx] == 123u8 {
+                            break
+                        }
+                        if bs[nx] == 42u8 || bs[nx] == 38u8 {
+                            cur_a = skip_ws(bs, nx + 1u64, le)
+                            cur_b = scan_word_end(bs, cur_a, le)
+                            continue
+                        }
+                        if is_ident_start(bs[nx]) {
+                            cur_a = nx
+                            cur_b = scan_word_end(bs, cur_a, le)
+                            continue
+                        }
+                        break
+                    }
+                    if cur_b > cur_a {
+                        out.push(StoredSymbol { name: text[cur_a..cur_b].clone(), kind: .Constant, line: line_num, col: cur_a - ls })
+                    }
+                    return
+                }
+            } else {
+                // JS/TS `const foo = (...) =>` vs `const MAX = 1`
+                let kind = SymbolKind.Constant
+                if (lang == .TypeScript || lang == .JavaScript) && has_arrow_after(bs, e1, le) {
+                    kind = SymbolKind.Function
+                }
+                if e1 > q {
+                    out.push(StoredSymbol { name: text[q..e1].clone(), kind, line: line_num, col: q - ls })
+                }
+                return
+            }
+        }
+    }
+
+    // C / C++ top-level function definitions: `<ret-type> <name>(...) {` (not ending with `;`).
+    if (lang == .C || lang == .Cpp) && !is_c_control_word(bs, mod_pos, kw_end) {
+        let op = std.bytes.find_byte(bs, mod_pos, le, 40u8)
+        if op < le && op > mod_pos && !ends_with_semicolon(bs, ls, le) {
+            let i = op
+            while i > mod_pos && is_space(bs[i - 1u64]) { i -= 1u64 }
+            let name_end = i
+            while i > mod_pos && is_sym_name(bs[i - 1u64]) { i -= 1u64 }
+            let name_start = i
+            if name_end > name_start && name_start > mod_pos
+                && !is_c_control_word(bs, name_start, name_end)
+                && !has_c_expr_punct(bs, mod_pos, name_start) {
+                out.push(StoredSymbol {
+                    name: text[name_start..name_end].clone(),
+                    kind: .Function,
+                    line: line_num,
+                    col: name_start - ls,
+                })
+            }
+        }
+    }
+}
+
+/// Extract top-level Python symbols in a single linear pass over `bs`.
+priv fn extract_python_symbols(text: str, bs: [u8]) -> Vec<StoredSymbol> {
+    let out: Vec<StoredSymbol> = []
+    let n = bs.len
+    let pos: u64 = 0
+    let line_num: u64 = 0
+    let triple: u8 = 0u8
+    while pos < n {
+        let nl = std.bytes.find_byte(bs, pos, n, 10u8)
+        let le = if nl > pos && bs[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+
+        if triple == 0u8 && pos < le && bs[pos] != 32u8 && bs[pos] != 9u8 && bs[pos] != 35u8 && bs[pos] != 64u8 {
+            let p = pos
+            let e = scan_word_end(bs, p, le)
+            if tok_eq(bs, p, e, "async") {
+                p = skip_ws(bs, e, le)
+                e = scan_word_end(bs, p, le)
+            }
+            if tok_eq(bs, p, e, "def") || tok_eq(bs, p, e, "class") {
+                let q = skip_ws(bs, e, le)
+                if q < le && is_ident_start(bs[q]) {
+                    let ne = scan_word_end(bs, q, le)
+                    if ne > q {
+                        let kind = if tok_eq(bs, p, e, "def") { SymbolKind.Function } else { SymbolKind.Class }
+                        out.push(StoredSymbol { name: text[q..ne].clone(), kind, line: line_num, col: q - pos })
+                    }
+                }
+            } else if p < le && is_ident_start(bs[p]) && is_all_caps_ident(bs, p, e) {
+                let a = skip_ws(bs, e, le)
+                if a < le && (bs[a] == 61u8 || (bs[a] == 58u8 && has_byte_in(bs, a, le, 61u8))) {
+                    out.push(StoredSymbol { name: text[p..e].clone(), kind: .Constant, line: line_num, col: p - pos })
+                }
+            }
+        }
+
+        // Track triple-quoted string state across lines without allocating.
+        let i = pos
+        while i < le {
+            let c = bs[i]
+            if triple != 0u8 {
+                if c == 92u8 {
+                    i += 2u64
+                    continue
+                }
+                if c == triple && i + 2u64 < le && bs[i + 1u64] == triple && bs[i + 2u64] == triple {
+                    triple = 0u8
+                    i += 3u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+            if c == 35u8 { break }
+            if (c == 34u8 || c == 39u8) && i + 2u64 < le && bs[i + 1u64] == c && bs[i + 2u64] == c {
+                triple = c
+                i += 3u64
+                continue
+            }
+            if c == 34u8 || c == 39u8 {
+                let q = c
+                i += 1u64
+                while i < le {
+                    if bs[i] == 92u8 { i += 2u64; continue }
+                    if bs[i] == q { i += 1u64; break }
+                    i += 1u64
+                }
+                continue
+            }
+            i += 1u64
+        }
+
+        pos = if nl < n { nl + 1u64 } else { n }
+        line_num += 1u64
+    }
+    out
+}
+
+/// Extract top-level symbols for brace-delimited languages in a single linear pass.
+priv fn extract_brace_symbols(lang: Lang, text: str, bs: [u8]) -> Vec<StoredSymbol> {
+    let out: Vec<StoredSymbol> = []
+    let n = bs.len
+    let pos: u64 = 0
+    let line_num: u64 = 0
+    let brace_depth: u64 = 0
+    let block_comment_depth: u64 = 0
+    let in_backtick = false
+    let go_const_block = false
+    let nested_comments = lang == .Blood || lang == .Rust
+    let sq_strings = lang == .TypeScript || lang == .JavaScript
+
+    while pos < n {
+        let nl = std.bytes.find_byte(bs, pos, n, 10u8)
+        let le = if nl > pos && bs[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+
+        if brace_depth == 0u64 && block_comment_depth == 0u64 && !in_backtick {
+            let p = skip_ws(bs, pos, le)
+            if p < le {
+                let c0 = bs[p]
+                let is_comment = c0 == 47u8 && p + 1u64 < le && (bs[p + 1u64] == 47u8 || bs[p + 1u64] == 42u8)
+                if !is_comment && c0 != 123u8 && c0 != 125u8 {
+                    parse_brace_top_line(lang, text, bs, pos, p, le, line_num, mut go_const_block, mut out)
+                }
+            }
+        }
+
+        // Single scan of `bs[pos..le]` to update comment, string, and brace depth state.
+        let i = pos
+        while i < le {
+            let c = bs[i]
+            if block_comment_depth > 0u64 {
+                if nested_comments && c == 47u8 && i + 1u64 < le && bs[i + 1u64] == 42u8 {
+                    block_comment_depth += 1u64
+                    i += 2u64
+                    continue
+                }
+                if c == 42u8 && i + 1u64 < le && bs[i + 1u64] == 47u8 {
+                    block_comment_depth -= 1u64
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+            if in_backtick {
+                if c == 92u8 && (lang == .TypeScript || lang == .JavaScript) {
+                    i += 2u64
+                    continue
+                }
+                if c == 96u8 { in_backtick = false }
+                i += 1u64
+                continue
+            }
+            if c == 47u8 && i + 1u64 < le {
+                if bs[i + 1u64] == 47u8 { break }
+                if bs[i + 1u64] == 42u8 {
+                    block_comment_depth = 1u64
+                    i += 2u64
+                    continue
+                }
+            }
+            if c == 34u8 {
+                i += 1u64
+                while i < le {
+                    if bs[i] == 92u8 { i += 2u64; continue }
+                    if bs[i] == 34u8 { i += 1u64; break }
+                    i += 1u64
+                }
+                continue
+            }
+            if c == 96u8 && (lang == .TypeScript || lang == .JavaScript || lang == .Go) {
+                in_backtick = true
+                i += 1u64
+                continue
+            }
+            if c == 39u8 {
+                if sq_strings {
+                    i += 1u64
+                    while i < le {
+                        if bs[i] == 92u8 { i += 2u64; continue }
+                        if bs[i] == 39u8 { i += 1u64; break }
+                        i += 1u64
+                    }
+                    continue
+                } else {
+                    // Char literal `'x'` or `'\n'` vs Rust lifetime `'a`.
+                    if i + 2u64 < le && bs[i + 1u64] != 92u8 && bs[i + 2u64] == 39u8 {
+                        i += 3u64
+                        continue
+                    }
+                    if i + 3u64 < le && bs[i + 1u64] == 92u8 && bs[i + 3u64] == 39u8 {
+                        i += 4u64
+                        continue
+                    }
+                }
+            }
+            if c == 123u8 { brace_depth += 1u64 }
+            else if c == 125u8 && brace_depth > 0u64 { brace_depth -= 1u64 }
+            i += 1u64
+        }
+
+        pos = if nl < n { nl + 1u64 } else { n }
+        line_num += 1u64
+    }
+    out
+}
+
+priv fn extract_stored_symbols(lang: Lang, text: str) -> Vec<StoredSymbol> {
+    if lang == .Unknown { return Vec.new<StoredSymbol>() }
+    let bs: [u8] = text
+    if lang == .Python {
+        return extract_python_symbols(text, bs)
+    }
+    extract_brace_symbols(lang, text, bs)
+}
+
+/// Extract top-level symbols for `path` (inferring language from extension) in one linear pass.
+pub fn extract_symbols(path: str, text: str) -> Vec<SymbolEntry> {
+    extract_symbols_lang(lang_for_path(path), path, text)
+}
+
+/// Extract top-level symbols for an explicit `lang` in one linear pass.
+pub fn extract_symbols_lang(lang: Lang, path: str, text: str) -> Vec<SymbolEntry> {
+    let raw = extract_stored_symbols(lang, text)
+    let out: Vec<SymbolEntry> = Vec.with_capacity<SymbolEntry>(raw.len())
+    for s in raw {
+        out.push(SymbolEntry {
+            file_id: 0u32,
+            path: path.clone(),
+            name: s.name.clone(),
+            kind: s.kind,
+            line: s.line,
+            col: s.col,
+        })
+    }
+    out
+}
+
+// =============================================================================================
+// CamelCase / snake_case symbol scoring & bounded top-K search
+
+@inline
+priv fn is_sym_sep(b: u8) -> bool {
+    b == 95u8 || b == 46u8 || b == 58u8 || b == 45u8 || b == 47u8 || b == 36u8
+}
+
+/// True when byte offset `pos` starts a camelCase or snake_case word inside `bs`.
+@inline
+priv fn is_boundary_at(bs: [u8], pos: u64) -> bool {
+    if pos == 0u64 { return true }
+    if pos >= bs.len { return false }
+    let prev = bs[pos - 1u64]
+    let cur = bs[pos]
+    if is_sym_sep(prev) && !is_sym_sep(cur) { return true }
+    if is_upper(cur) {
+        if is_lower(prev) || is_digit(prev) || prev >= 128u8 { return true }
+        if is_upper(prev) && pos + 1u64 < bs.len && is_lower(bs[pos + 1u64]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_exact_case(nb: [u8], qb: [u8]) -> bool {
+    if nb.len != qb.len { return false }
+    for i in 0..qb.len {
+        if nb[i] != qb[i] { return false }
+    }
+    true
+}
+
+priv fn match_exact_fold(nb: [u8], qb: [u8]) -> bool {
+    if nb.len != qb.len { return false }
+    for i in 0..qb.len {
+        if !ascii_eq_fold(nb[i], qb[i]) { return false }
+    }
+    true
+}
+
+priv fn match_prefix_case(nb: [u8], qb: [u8]) -> bool {
+    if nb.len < qb.len { return false }
+    for i in 0..qb.len {
+        if nb[i] != qb[i] { return false }
+    }
+    true
+}
+
+priv fn match_prefix_fold(nb: [u8], qb: [u8]) -> bool {
+    if nb.len < qb.len { return false }
+    for i in 0..qb.len {
+        if !ascii_eq_fold(nb[i], qb[i]) { return false }
+    }
+    true
+}
+
+/// Find first ASCII case-insensitive occurrence of `qb` in `nb`, returning `(pos, exact_case)`.
+priv fn find_sub_fold(nb: [u8], qb: [u8]) -> (u64, bool) {
+    if qb.len == 0u64 { return (0u64, true) }
+    if nb.len < qb.len { return (nb.len, false) }
+    let limit = nb.len - qb.len + 1u64
+    let q0 = fold_ascii(qb[0])
+    for i in 0..limit {
+        if fold_ascii(nb[i]) == q0 {
+            let ok = true
+            let exact = nb[i] == qb[0]
+            for j in 1..qb.len {
+                let a = nb[i + j]
+                let b = qb[j]
+                if fold_ascii(a) != fold_ascii(b) {
+                    ok = false
+                    break
+                }
+                if a != b { exact = false }
+            }
+            if ok { return (i, exact) }
+        }
+    }
+    (nb.len, false)
+}
+
+/// Recursive-free greedy camelCase / snake_case boundary & segment-prefix scorer.
+/// Matches each query char either as a continuation of the current matched word segment or
+/// by jumping to the next word boundary in `nb`.
+priv fn score_camel_segments(nb: [u8], qb: [u8]) -> i64 {
+    let qn = qb.len
+    let nn = nb.len
+    if qn == 0u64 || nn < qn { return -1i64 }
+
+    let qi: u64 = 0
+    let ni: u64 = 0
+    let started_at_zero = false
+    let exact_case = true
+    let boundary_hits: i64 = 0
+    let cont_hits: i64 = 0
+    let skipped_boundaries: i64 = 0
+    let can_continue = false
+
+    while qi < qn {
+        let qc = qb[qi]
+        // Prefer continuing consecutively inside the current word segment when the next byte matches
+        // and we have already matched a boundary, unless `qc` is explicitly uppercase at a boundary.
+        if can_continue && ni < nn && ascii_eq_fold(nb[ni], qc) && !(is_upper(qc) && !is_upper(nb[ni])) {
+            if nb[ni] != qc { exact_case = false }
+            if is_boundary_at(nb, ni) { boundary_hits += 1i64 }
+            else { cont_hits += 1i64 }
+            ni += 1u64
+            qi += 1u64
+            continue
+        }
+
+        // Otherwise advance to the next word boundary matching `qc`.
+        let found = false
+        let scan = ni
+        while scan < nn {
+            if is_boundary_at(nb, scan) {
+                if ascii_eq_fold(nb[scan], qc) {
+                    if qi == 0u64 && scan == 0u64 { started_at_zero = true }
+                    if nb[scan] != qc { exact_case = false }
+                    boundary_hits += 1i64
+                    ni = scan + 1u64
+                    can_continue = true
+                    found = true
+                    break
+                }
+                skipped_boundaries += 1i64
+            }
+            scan += 1u64
+        }
+        if !found { return -1i64 }
+        qi += 1u64
+    }
+
+    if boundary_hits < 2i64 { return -1i64 }
+    let excess = (nn - qn).to_i64()
+    if excess > 80i64 { excess = 80i64 }
+    let skip_pen = skipped_boundaries * 15i64
+    if skip_pen > 180i64 { skip_pen = 180i64 }
+    let bonus: i64 = (if exact_case { 300i64 } else { 0i64 })
+        + (if started_at_zero { 200i64 } else { 0i64 })
+        + boundary_hits * 40i64
+        + cont_hits * 20i64
+    let score = 7_000i64 + bonus - skip_pen - excess
+    if score > 7_799i64 { 7_799i64 } else { score }
+}
+
+/// Fuzzy subsequence score in `1_000..=3_999`, or `-1` if `qb` is not a subsequence of `nb`.
+priv fn score_subsequence(nb: [u8], qb: [u8]) -> i64 {
+    let qn = qb.len
+    let nn = nb.len
+    if qn == 0u64 || nn < qn { return -1i64 }
+    let ni: u64 = 0
+    let score: i64 = 2_000i64
+    let exact = true
+    let prev_end: u64 = 0
+    let first = true
+    for qi in 0..qn {
+        let qc = qb[qi]
+        let hit = nn
+        let j = ni
+        while j < nn {
+            if ascii_eq_fold(nb[j], qc) {
+                hit = j
+                break
+            }
+            j += 1u64
+        }
+        if hit == nn { return -1i64 }
+        if nb[hit] != qc { exact = false }
+        if first {
+            if is_boundary_at(nb, hit) { score += 150i64 }
+            first = false
+        } else if hit == prev_end {
+            score += 45i64
+        } else {
+            let gap = (hit - prev_end).to_i64()
+            if gap > 16i64 { gap = 16i64 }
+            score -= gap * 10i64
+            if is_boundary_at(nb, hit) { score += 60i64 }
+        }
+        prev_end = hit + 1u64
+        ni = prev_end
+    }
+    if exact { score += 120i64 }
+    if score < 1_000i64 { score = 1_000i64 }
+    if score > 3_999i64 { score = 3_999i64 }
+    score
+}
+
+/// Score `query` against symbol `name`. Returns `-1` when `query` does not match.
+///
+/// Tiers (strictly ordered):
+/// - Exact (case-sensitive): `10_000`
+/// - Exact (case-insensitive): `9_500`
+/// - Prefix (case-sensitive): `8_500` minus length penalty
+/// - Prefix (case-insensitive): `8_000` minus length penalty
+/// - CamelCase / snake_case boundary match: `6_700..=7_799`
+/// - Substring at word boundary: `5_500+`
+/// - Interior substring: `4_500+`
+/// - Fuzzy subsequence: `1_000..=3_999`
+pub fn score_symbol(query: str, name: str) -> i64 {
+    let qb: [u8] = query
+    let nb: [u8] = name
+    if qb.len == 0u64 { return 0i64 }
+    if nb.len < qb.len { return -1i64 }
+
+    if match_exact_case(nb, qb) { return 10_000i64 }
+    if match_exact_fold(nb, qb) { return 9_500i64 }
+
+    let len_pen = (nb.len - qb.len).to_i64()
+    if len_pen > 200i64 { len_pen = 200i64 }
+
+    if match_prefix_case(nb, qb) { return 8_500i64 - len_pen }
+    if match_prefix_fold(nb, qb) { return 8_000i64 - len_pen }
+
+    let camel = score_camel_segments(nb, qb)
+    if camel >= 0i64 { return camel }
+
+    let sub = find_sub_fold(nb, qb)
+    if sub.0 < nb.len {
+        let pos_pen = (sub.0 * 2u64).to_i64()
+        if pos_pen > 200i64 { pos_pen = 200i64 }
+        let case_bonus = if sub.1 { 150i64 } else { 0i64 }
+        if is_boundary_at(nb, sub.0) {
+            return 5_500i64 + case_bonus - pos_pen - len_pen
+        }
+        return 4_500i64 + case_bonus - pos_pen - len_pen
+    }
+
+    score_subsequence(nb, qb)
+}
+
+@inline
+priv fn ranked_beats(a: RankedRef, b: RankedRef) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.name_len != b.name_len { return a.name_len < b.name_len }
+    if a.file_id != b.file_id { return a.file_id < b.file_id }
+    a.sym_idx < b.sym_idx
+}
+
+/// A missing folded byte rules out even subsequence matches. Collisions
+/// can only send an extra file to the scorer.
+priv fn symbol_mask(name: str) -> u64 {
+    let bs: [u8] = name
+    let mask: u64 = 0
+    for i in 0..bs.len {
+        mask = mask | (1u64 << (fold_ascii(bs[i]).to_u64() & 63u64))
+    }
+    mask
+}
+
+/// Search indexed symbols with camelCase / snake_case boundary scoring and bounded top-K ranking.
+///
+/// Uses `std.Vec.insert_top_k` over compact `RankedRef` structs so non-winning symbols never
+/// allocate or clone `name` / `path`.
+pub fn CodeIndex.search_symbols(idx: CodeIndex, query: str, limit: u64) -> Vec<SymbolHit> {
+    let capacity = if limit < idx.total_symbol_count { limit } else { idx.total_symbol_count }
+    if capacity == 0u64 { return Vec.new<SymbolHit>() }
+    let fcount = idx.files.len()
+    if query.len() == 0u64 {
+        let out: Vec<SymbolHit> = Vec.with_capacity<SymbolHit>(capacity)
+        for fi in 0..fcount {
+            if !idx.files[fi].active { continue }
+            let syms = idx.file_symbols[fi]
+            for si in 0..syms.len() {
+                let s = syms[si]
+                out.push(SymbolHit {
+                    file_id: fi.to_u32(),
+                    path: idx.files[fi].path.clone(),
+                    name: s.name.clone(),
+                    kind: s.kind,
+                    line: s.line,
+                    col: s.col,
+                    score: 0i64,
+                })
+                if out.len() >= limit { return out }
+            }
+        }
+        return out
+    }
+
+    let required = symbol_mask(query)
+    let top: Vec<RankedRef> = Vec.with_capacity<RankedRef>(capacity)
+    for fi in 0..fcount {
+        if (idx.symbol_masks[fi] & required) != required { continue }
+        let syms = idx.file_symbols[fi]
+        let scount = syms.len()
+        for si in 0..scount {
+            let s = syms[si]
+            let sc = score_symbol(query, s.name)
+            if sc >= 0i64 {
+                let cand = RankedRef {
+                    file_id: fi.to_u32(),
+                    sym_idx: si.to_u32(),
+                    score: sc,
+                    name_len: s.name.len(),
+                }
+                top.insert_top_k(cand, limit, |a: RankedRef, b: RankedRef| -> bool { ranked_beats(a, b) })
+            }
+        }
+    }
+
+    let out: Vec<SymbolHit> = Vec.with_capacity<SymbolHit>(top.len())
+    for r in top {
+        let fu = r.file_id.to_u64()
+        let su = r.sym_idx.to_u64()
+        let s = idx.file_symbols[fu][su]
+        out.push(SymbolHit {
+            file_id: r.file_id,
+            path: idx.files[fu].path.clone(),
+            name: s.name.clone(),
+            kind: s.kind,
+            line: s.line,
+            col: s.col,
+            score: r.score,
+        })
+    }
+    out
+}

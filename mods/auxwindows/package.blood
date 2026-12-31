@@ -1,0 +1,5 @@
+/// `aorta.auxwindows`: detached/floating auxiliary editor windows over one shared buffer
+/// and LSP lifecycle -- tear-off, redock, multi-monitor clamping and layout persistence.
+Package {
+    name: "aorta.auxwindows"
+}

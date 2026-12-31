@@ -32,6 +32,9 @@ Package {
         Dep { name: "aorta.commenttoggle" }
         Dep { name: "aorta.cursors" }
         Dep { name: "aorta.graphemes" }
+        Dep { name: "aorta.vim" }
+        Dep { name: "aorta.hexview" }
+        Dep { name: "aorta.bracketcolor" }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.app", allow_ffi: true }
         Dep { name: "ui.desktop", allow_ffi: true }
@@ -152,5 +155,27 @@ Package {
         Dep { name: "aorta.terminal" }
         Dep { name: "aorta.testtree" }
         Dep { name: "aorta.workspaces" }
+        // --- Wave 18 pro modules ---
+        Dep { name: "aorta.editorpro" }
+        Dep { name: "aorta.smartnav" }
+        Dep { name: "aorta.colselect" }
+        Dep { name: "aorta.codelens" }
+        Dep { name: "aorta.semantictokens" }
+        Dep { name: "aorta.dataview" }
+        Dep { name: "aorta.notebook" }
+        Dep { name: "aorta.restclient" }
+        Dep { name: "aorta.gitgraph" }
+        Dep { name: "aorta.gitops" }
+        Dep { name: "aorta.merge3" }
+        Dep { name: "aorta.timeline", caps: [.Env, .Fs] }
+        Dep { name: "aorta.debugpro" }
+        Dep { name: "aorta.termpro" }
+        Dep { name: "aorta.coverage" }
+        Dep { name: "aorta.portsync" }
+        Dep { name: "aorta.codeindex" }
+        Dep { name: "aorta.hierarchy" }
+        Dep { name: "aorta.profiles" }
+        Dep { name: "aorta.remote", caps: [.Env, .Fs] }
+        Dep { name: "aorta.auxwindows" }
     ]
 }

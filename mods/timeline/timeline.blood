@@ -1,0 +1,324 @@
+/// Owned snapshot bytes, a serializable metadata index, and per-file timeline rows.
+namespace aorta.timeline
+
+@derive(Copy, Eq, Show)
+pub struct HistoryLimits {
+    pub max_entries_per_file: u64 = 50
+    pub max_file_bytes: u64 = 2_097_152
+    pub max_total_bytes: u64 = 33_554_432
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HistorySource {
+    Save
+    BeforeRefactor
+    Manual
+    External
+}
+
+pub fn HistorySource.label(source: HistorySource) -> str {
+    match source {
+        .Save => "Save",
+        .BeforeRefactor => "Before Refactor",
+        .Manual => "Manual",
+        .External => "External",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Snapshot {
+    pub id: u64
+    pub path: str
+    pub timestamp_s: i64
+    pub source: HistorySource
+    pub label: str
+    pub size_bytes: u64
+    pub content_hash: u64
+}
+
+struct StoredSnapshot {
+    meta: Snapshot
+    bytes: Vec<u8>
+}
+
+/// Snapshots ordered by access, least recently used first. The event timestamp and ID are
+/// fixed at insertion. The total accounts for snapshot payload bytes.
+pub struct HistoryStore {
+    priv limits: HistoryLimits = HistoryLimits {}
+    priv entries: Vec<StoredSnapshot> = []
+    priv total_bytes: u64 = 0
+    priv last_id: u64 = 0
+}
+
+pub fn HistoryStore.new(limits: HistoryLimits) -> HistoryStore {
+    HistoryStore { limits }
+}
+
+pub fn HistoryStore.len(store: HistoryStore) -> u64 { store.entries.len() }
+
+pub fn HistoryStore.total_bytes(store: HistoryStore) -> u64 { store.total_bytes }
+
+priv fn HistoryStore.index_of(store: HistoryStore, id: u64) -> Option<u64> {
+    for i in 0..store.entries.len() {
+        if store.entries[i].meta.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn HistoryStore.remove_at(mut store: HistoryStore, index: u64) -> bool {
+    let .Some(entry) = store.entries.try_remove(index) else { return false }
+    store.total_bytes -= entry.meta.size_bytes
+    true
+}
+
+priv fn HistoryStore.touch(mut store: HistoryStore, index: u64) {
+    if index + 1 == store.entries.len() { return }
+    if store.entries.try_remove(index) is .Some(entry) { store.entries.push(entry) }
+}
+
+priv fn HistoryStore.make_room(mut store: HistoryStore, size: u64) {
+    let remaining = store.limits.max_total_bytes - size
+    let count: u64 = 0
+    while store.total_bytes > remaining {
+        store.total_bytes -= store.entries[count].meta.size_bytes
+        count += 1
+    }
+    store.entries.drop_front(count)
+}
+
+priv fn matches_content(entry: StoredSnapshot, bytes: [u8], hash: u64) -> bool {
+    entry.meta.content_hash == hash && std.bytes.eq(entry.bytes, bytes)
+}
+
+/// Records a snapshot, or returns the newest recorded ID for the path if the bytes are
+/// identical. Reusing an ID refreshes its access order and preserves its original metadata.
+/// Empty paths and snapshots that cannot fit are skipped before hashing or eviction.
+pub fn HistoryStore.record(
+    mut store: HistoryStore, path: str, bytes: [u8], timestamp_s: i64,
+    source: HistorySource, label: str,
+) -> Option<u64> {
+    let size = bytes.len()
+    if path.is_empty() || store.limits.max_entries_per_file == 0
+        || size > store.limits.max_file_bytes || size > store.limits.max_total_bytes {
+        return .None
+    }
+
+    let file_count: u64 = 0
+    let oldest: u64 = 0
+    let latest_id: u64 = 0
+    let latest_index: u64 = 0
+    for i in 0..store.entries.len() {
+        let meta = store.entries[i].meta
+        if meta.path != path { continue }
+        if file_count == 0 { oldest = i }
+        file_count += 1
+        if meta.id > latest_id {
+            latest_id = meta.id
+            latest_index = i
+        }
+    }
+    let hash = std.hash.fnv1a(bytes)
+    if latest_id != 0 && matches_content(store.entries[latest_index], bytes, hash) {
+        store.touch(latest_index)
+        return .Some(latest_id)
+    }
+    if store.last_id == u64.MAX { return .None }
+
+    if file_count == store.limits.max_entries_per_file { let _ = store.remove_at(oldest) }
+    store.make_room(size)
+    store.last_id += 1
+    let id = store.last_id
+    let owned = Vec.with_capacity<u8>(size)
+    owned.push_bytes(bytes)
+    store.entries.push(StoredSnapshot {
+        meta: Snapshot {
+            id, path: path.clone(), timestamp_s, source, label: label.clone(),
+            size_bytes: size, content_hash: hash,
+        },
+        bytes: owned,
+    })
+    store.total_bytes += size
+    .Some(id)
+}
+
+pub fn HistoryStore.record_text(
+    mut store: HistoryStore, path: str, text: str, timestamp_s: i64,
+    source: HistorySource, label: str,
+) -> Option<u64> {
+    store.record(path, std.bytes.of_str(text), timestamp_s, source, label)
+}
+
+/// Returns an owned copy of the bytes and refreshes the entry's access order.
+pub fn HistoryStore.restore(mut store: HistoryStore, entry_id: u64) -> Option<Vec<u8>> {
+    let .Some(index) = store.index_of(entry_id) else { return .None }
+    let bytes = store.entries[index].bytes.clone()
+    store.touch(index)
+    .Some(bytes)
+}
+
+pub fn HistoryStore.delete(mut store: HistoryStore, entry_id: u64) -> bool {
+    let .Some(index) = store.index_of(entry_id) else { return false }
+    store.remove_at(index)
+}
+
+/// Deletes the snapshots for this path and returns the number removed.
+pub fn HistoryStore.clear_file(mut store: HistoryStore, path: str) -> u64 {
+    let count = store.entries.len()
+    let freed: u64 = 0
+    for entry in store.entries {
+        if entry.meta.path == path { freed += entry.meta.size_bytes }
+    }
+    store.entries.retain { entry => entry.meta.path != path }
+    store.total_bytes -= freed
+    count - store.entries.len()
+}
+
+/// Returns one file's metadata in newest-recorded order. Viewing metadata does not affect LRU.
+pub fn HistoryStore.snapshots(store: HistoryStore, path: str) -> Vec<Snapshot> {
+    let out: Vec<Snapshot> = []
+    for entry in store.entries {
+        if entry.meta.path == path { out.push(entry.meta.clone()) }
+    }
+    out.sort_by { (a: Snapshot, b: Snapshot) -> std.Ordering => b.id.cmp(a.id) }
+    out
+}
+
+/// Compares text using Aorta's bounded line diff.
+pub fn diff_summary(a: str, b: str) -> aorta.history.DiffSummary {
+    aorta.history.diff_summary(a, b)
+}
+
+/// Compares two retained snapshot IDs (old, new). Missing IDs return none. Non-UTF-8
+/// snapshots report a binary comparison with exact byte equality.
+pub fn HistoryStore.diff_summary(store: HistoryStore, a: u64, b: u64) -> Option<aorta.history.DiffSummary> {
+    let .Some(old) = store.index_of(a) else { return .None }
+    let .Some(new) = store.index_of(b) else { return .None }
+    let old_bytes = store.entries[old].bytes.view_of()
+    let new_bytes = store.entries[new].bytes.view_of()
+    let old_text: Option<str> = try std.text.from_utf8_slice(old_bytes)
+    let new_text: Option<str> = try std.text.from_utf8_slice(new_bytes)
+    if old_text is .Some(x) && new_text is .Some(y) { return .Some(diff_summary(x, y)) }
+    .Some(aorta.history.DiffSummary {
+        added: 0, removed: 0, kept: 0, old_lines: 0, new_lines: 0,
+        same: std.bytes.eq(old_bytes, new_bytes), binary: true,
+    })
+}
+
+@derive(Eq, Show)
+pub struct GitCommit {
+    pub sha: str
+    pub author: str
+    pub summary: str
+    pub timestamp_s: i64
+}
+
+@derive(Eq, Show)
+pub enum TimelineItem {
+    LocalHistory(Snapshot)
+    GitCommit(GitCommit)
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimelineFilter { All, LocalOnly, GitOnly }
+
+@derive(Eq, Show)
+pub struct TimelineRow {
+    pub item: TimelineItem
+    pub relative_time: str
+}
+
+pub fn TimelineItem.timestamp_s(item: TimelineItem) -> i64 {
+    match item {
+        .LocalHistory(snapshot) => snapshot.timestamp_s,
+        .GitCommit(commit) => commit.timestamp_s,
+    }
+}
+
+pub fn relative_time(timestamp_s: i64, now_s: i64) -> str {
+    let age = std.i64.saturating_sub(now_s, timestamp_s)
+    if age < 60 { return "just now" }
+    if age < 3600 { return "${age / 60}m ago" }
+    if age < 86400 { return "${age / 3600}h ago" }
+    "${age / 86400}d ago"
+}
+
+priv fn compare_items(a: TimelineItem, b: TimelineItem) -> std.Ordering {
+    let date = b.timestamp_s().cmp(a.timestamp_s())
+    if date != .Equal { return date }
+    match a {
+        .LocalHistory(x) => match b {
+            .LocalHistory(y) => y.id.cmp(x.id),
+            .GitCommit(_) => .Less,
+        },
+        .GitCommit(x) => match b {
+            .LocalHistory(_) => .Greater,
+            .GitCommit(y) => {
+                let sha = x.sha.cmp(y.sha)
+                if sha != .Equal { return sha }
+                let author = x.author.cmp(y.author)
+                if author != .Equal { return author }
+                x.summary.cmp(y.summary)
+            },
+        },
+    }
+}
+
+/// Builds one file's timeline from its local metadata and caller-supplied Git log. At a
+/// timestamp tie, local snapshots come first (higher ID first), then Git in ascending SHA order.
+/// Search is a case-insensitive substring across local labels/paths/sources or Git metadata.
+pub fn merge_timeline(
+    local: [Snapshot], git: [GitCommit], filter: TimelineFilter, query: str, now_s: i64,
+) -> Vec<TimelineRow> {
+    let rows: Vec<TimelineRow> = []
+    let needle = query.lower()
+    if filter != .GitOnly {
+        for snapshot in local {
+            if needle.is_empty() || snapshot.label.lower().contains(needle)
+                || snapshot.path.lower().contains(needle) || snapshot.source.label().lower().contains(needle) {
+                rows.push(TimelineRow {
+                    item: .LocalHistory(snapshot.clone()),
+                    relative_time: relative_time(snapshot.timestamp_s, now_s),
+                })
+            }
+        }
+    }
+    if filter != .LocalOnly {
+        for commit in git {
+            if needle.is_empty() || commit.sha.lower().contains(needle)
+                || commit.author.lower().contains(needle) || commit.summary.lower().contains(needle) {
+                rows.push(TimelineRow {
+                    item: .GitCommit(commit.clone()), relative_time: relative_time(commit.timestamp_s, now_s),
+                })
+            }
+        }
+    }
+    rows.sort_by { (a: TimelineRow, b: TimelineRow) -> std.Ordering => compare_items(a.item, b.item) }
+    rows
+}
+
+const INDEX_VERSION: u64 = 1
+
+@derive(std.Json)
+struct Index {
+    version: u64
+    entries: Vec<Snapshot>
+}
+
+/// Encodes metadata in least-to-most-recently-used order. Snapshot payloads are kept separately.
+pub fn HistoryStore.serialize_index(store: HistoryStore) -> str {
+    let entries = Vec.with_capacity<Snapshot>(store.entries.len())
+    for entry in store.entries { entries.push(entry.meta.clone()) }
+    std.json.encode(Index { version: INDEX_VERSION, entries })
+}
+
+/// Decodes a versioned metadata index. Invalid syntax, versions, paths or snapshot IDs fail
+/// the entire decode. This function alone cannot make a snapshot restorable.
+pub fn deserialize_index(raw: str) -> Option<Vec<Snapshot>> {
+    let parsed = std.json.decode<Index>(raw) catch { _ => return .None }
+    if parsed.version != INDEX_VERSION { return .None }
+    let seen = Set.new<u64>()
+    for entry in parsed.entries {
+        if entry.id == 0 || entry.path.is_empty() || !seen.insert(entry.id) { return .None }
+    }
+    .Some(move parsed.entries)
+}

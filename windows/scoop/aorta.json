@@ -1,11 +1,11 @@
 {
-  "version": "0.1.2",
+  "version": "0.1.7",
   "description": "Native code editor written in Blood with familiar VS Code shortcuts, themes, and settings",
   "homepage": "https://github.com/aarushvan/Aorta",
   "license": "MIT|Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/aarushvan/Aorta/releases/download/v0.1.2/Aorta-0.1.2-windows-x64.zip",
+      "url": "https://github.com/aarushvan/Aorta/releases/download/v0.1.7/Aorta-0.1.7-windows-x64.zip",
       "hash": "1b0159a7489b33e89f5dfd591cf71c71906240e6f0de1800ac63d1e20c435d7d",
       "extract_dir": "Aorta"
     }

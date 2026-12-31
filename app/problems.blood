@@ -245,30 +245,27 @@ priv fn problems_message(s: App, mut v: ui.View<Msg>, all_total: u64, visible_to
     }
 }
 
-priv fn count_badge(s: App, mut v: ui.View<Msg>, n: u64) {
-    let pill = v.style(ui.Style { bg: .Some(panel_badge_bg(s)), radius: 9.5, pad: ui.Insets.xy(6.0, 0.0) })
+priv fn count_badge(s: App, mut v: ui.View<Msg>, text: str) {
+    let bg = panel_badge_bg(s)
+    let pill = v.style(ui.Style { bg: .Some(bg), radius: aorta.problems.UI_PILL_RADIUS, pad: ui.Insets.xy(6.0, 0.0) })
     v.row("count-pill", ui.Box { w: .Hug, h: .Fixed(19.0), min_w: 19.0, align: .Center, style: pill }) { mut v =>
-        let st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)), font: ui.Font.sized(10.0, ui.FACE_REGULAR), pad: ui.Insets.zero() })
-        v.text_box("count", "${n}", .Hug, .Fixed(19.0), st)
+        let st = v.style(ui.Style { color: .Some(aorta.chrome.ink_on(bg)), font: ui.Font.sized(10.0, ui.FACE_REGULAR), pad: ui.Insets.zero() })
+        v.text_box("count", text, .Hug, .Fixed(19.0), st)
+    }
+}
+
+priv fn location_pill(s: App, mut v: ui.View<Msg>, key: str, location: str) {
+    let bg = if s.pal.dark { ui.Color.from_rgb(0xFFFFFF, 0.07) } else { ui.Color.from_rgb(0x000000, 0.06) }
+    let edge = if s.pal.dark { ui.Color.from_rgb(0xFFFFFF, 0.14) } else { col(s.pal.edge) }
+    let pill = v.style(ui.Style { bg: .Some(bg), border: .Some(edge), border_w: 1.0, radius: aorta.problems.UI_PILL_RADIUS, pad: ui.Insets.xy(6.0, 0.0) })
+    let st = v.style(ui.Style { color: .Some(col(s.pal.muted)), font: ui.Font.sized(10.5, ui.FACE_REGULAR), pad: ui.Insets.zero() })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: pill }) { mut v =>
+        v.text_box("txt", location, .Hug, .Fixed(18.0), st)
     }
 }
 
 priv fn status_cell_color(s: App, sev: aorta.problems.Severity) -> ui.Color {
-    if s.pal.dark {
-        match sev {
-            .Error => ui.Color.from_rgb(0xF48771, 1.0)
-            .Warning => ui.Color.from_rgb(0xE2B93D, 1.0)
-            .Info => ui.Color.from_rgb(0x75BEFF, 1.0)
-            .Hint => panel_input_placeholder(s)
-        }
-    } else {
-        match sev {
-            .Error => ui.Color.from_rgb(0xC72E0F, 1.0)
-            .Warning => ui.Color.from_rgb(0x8A6100, 1.0)
-            .Info => ui.Color.from_rgb(0x1A6FB0, 1.0)
-            .Hint => col(s.pal.muted)
-        }
-    }
+    ui.Color.from_rgb(aorta.problems.severity_rgb(sev, s.pal.dark), 1.0)
 }
 
 priv fn problem_row_hover(s: App) -> ui.Color {
@@ -298,13 +295,14 @@ priv fn severity_glyph(sev: aorta.problems.Severity) -> str {
     }
 }
 
-const PROBLEM_ROW_H: f32 = 24.0
+const PROBLEM_ROW_H: f32 = aorta.problems.UI_ROW_H
 
 priv fn table_rows(s: App, mut v: ui.View<Msg>, items: Vec<aorta.problems.Diagnostic>, total: u64) {
     let fg = panel_input_text(s)
     let head = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(fg), pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 } })
     let cell = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(fg), pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 } })
-    let radius = ui.CornerRadii.new(4.0, 4.0, 4.0, 4.0)
+    let r = aorta.problems.UI_ROW_RADIUS
+    let radius = ui.CornerRadii.new(r, r, r, r)
     let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(problem_row_hover(s)), radii: .Some(radius), clip_children: true })
     let sel_st = v.style(ui.Style {
         bg: .Some(problem_row_selected(s)), hover_bg: .Some(problem_row_selected(s))
@@ -349,8 +347,7 @@ priv fn table_rows(s: App, mut v: ui.View<Msg>, items: Vec<aorta.problems.Diagno
                     }
                     let st = if selected { sel_st } else { row_st }
                     let sev_col = status_cell_color(s, dr.severity)
-                    let icon_st = v.style(ui.Style { color: .Some(sev_col), font: ui.Font.sized(16.0, aorta.icons.FACE_CODICON) })
-                    let file_txt = "${dr.file_name} ${dr.location}"
+                    let icon_st = v.style(ui.Style { color: .Some(sev_col), font: ui.Font.sized(aorta.problems.UI_ICON_W, aorta.icons.FACE_CODICON) })
                     let glyph = match dr.severity {
                         .Error => glyph_err
                         .Warning => glyph_warn
@@ -358,13 +355,17 @@ priv fn table_rows(s: App, mut v: ui.View<Msg>, items: Vec<aorta.problems.Diagno
                         .Hint => glyph_hint
                     }
                     let msg = dr.message
-                    let source_txt = if d.source.trim().is_empty() { "-" } else { d.source }
-                    let code_txt = if dr.has_tag { dr.tag } else { "-" }
+                    let source_txt = if d.source.trim().is_empty() { "-".clone() } else { d.source.trim().clone() }
+                    let code_txt = if d.code.trim().is_empty() { "-".clone() } else { d.code.trim().clone() }
                     v.row("pt${did}", ui.Box { h: .Fixed(PROBLEM_ROW_H), align: .Center, style: st }) { mut v =>
                         v.text_box("sev", glyph, .Fixed(36.0), .Fixed(PROBLEM_ROW_H), icon_st)
                         v.text_box("code", code_txt, .Fixed(110.0), .Fixed(PROBLEM_ROW_H), cell)
                         v.button_box("message", msg, .Fill, .Fixed(PROBLEM_ROW_H), if selected { msg_sel_st } else { msg_st }, .ProblemsSelect(did))
-                        v.text_box("file", file_txt, .Fixed(320.0), .Fixed(PROBLEM_ROW_H), cell)
+                        v.row("file", ui.Box { w: .Fixed(320.0), h: .Fixed(PROBLEM_ROW_H), gap: 6.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+                            let fname_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(fg), pad: ui.Insets.zero() })
+                            v.text_box("name", dr.file_name, .Hug, .Fixed(PROBLEM_ROW_H), fname_st)
+                            location_pill(s, mut v, "loc", dr.location)
+                        }
                         v.text_box("source", source_txt, .Fixed(100.0), .Fixed(PROBLEM_ROW_H), cell)
                     }
                 }
@@ -386,7 +387,8 @@ pub fn draw_problems_panel(s: App, mut v: ui.View<Msg>) {
     v.col("problems", ui.Box { h: .Fill, style: body_bg }) { mut v =>
         if s.dock.filters {
             let opt_pad = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } })
-            v.row("options", ui.Box { h: .Fixed(32.0), gap: 4.0, align: .Center, style: opt_pad }) { mut v =>
+            let opt_h = aorta.problems.UI_PILL_H + 8.0
+            v.row("options", ui.Box { h: .Fixed(opt_h), gap: 4.0, align: .Center, style: opt_pad }) { mut v =>
                 let pills = aorta.problems.summary_pills(all_counts, s.problems_filter)
                 for pill in pills {
                     let accent = ui.Color.from_rgb(aorta.problems.severity_rgb(pill.severity, s.pal.dark), 1.0)
@@ -412,7 +414,8 @@ pub fn draw_problems_panel(s: App, mut v: ui.View<Msg>) {
         } else {
         let hover = problem_row_hover(s)
         let selected_bg = problem_row_selected(s)
-        let radius = ui.CornerRadii.new(4.0, 4.0, 4.0, 4.0)
+        let rr = aorta.problems.UI_ROW_RADIUS
+        let radius = ui.CornerRadii.new(rr, rr, rr, rr)
         let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(hover), radii: .Some(radius), clip_children: true })
         let sel_st = v.style(ui.Style {
             bg: .Some(selected_bg), hover_bg: .Some(selected_bg)
@@ -453,19 +456,24 @@ pub fn draw_problems_panel(s: App, mut v: ui.View<Msg>) {
                 for g in groups {
                     let folded = s.dock.closed(g.file)
                     let header = aorta.problems.file_header(g.file, s.root, g.items.len())
-                    let dir_txt = if header.dir_path.is_empty() { "\\".clone() } else { header.dir_path.clone() }
-                    v.row("pg${row_idx}", ui.Box { h: .Fixed(PROBLEM_ROW_H), align: .Center, pad: ui.Insets { left: 11.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
-                        v.button_box("toggle", if folded { aorta.icons.glyph(.ChevronRight) } else { aorta.icons.glyph(.ChevronDown) }, .Fixed(16.0), .Fixed(PROBLEM_ROW_H), chevron, .PanelAction { action: .Fold(g.file.clone()) })
+                    let dir_txt = header.dir_path.clone()
+                    let hh = aorta.problems.UI_HEADER_H
+                    v.row("pg${row_idx}", ui.Box { h: .Fixed(hh), align: .Center, pad: ui.Insets { left: 11.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                        v.button_box("toggle", if folded { aorta.icons.glyph(.ChevronRight) } else { aorta.icons.glyph(.ChevronDown) }, .Fixed(aorta.problems.UI_ICON_W), .Fixed(hh), chevron, .PanelAction { action: .Fold(g.file.clone()) })
                         v.spacer("g1", .Fixed(3.0), .Fixed(1.0))
                         let fi = aorta.icons.file_icon(g.file, "", true)
-                        aorta.icons.draw_file(mut v, "ficon", fi, 13.0, PROBLEM_ROW_H, fg)
+                        aorta.icons.draw_file(mut v, "ficon", fi, 13.0, hh, fg)
                         v.spacer("g2", .Fixed(6.0), .Fixed(1.0))
                         let name_txt = ui.tokens.fit(header.name.clone(), 48, .Right)
-                        v.button_box("file", name_txt, .Hug, .Fixed(PROBLEM_ROW_H), name_st, .PanelAction { action: .Fold(g.file.clone()) })
+                        v.button_box("file", name_txt, .Hug, .Fixed(hh), name_st, .PanelAction { action: .Fold(g.file.clone()) })
                         v.spacer("g3", .Fixed(6.0), .Fixed(1.0))
-                        v.text_box("desc", dir_txt, .Fill, .Fixed(PROBLEM_ROW_H), desc_st)
+                        if dir_txt.is_empty() {
+                            v.spacer("desc-empty", .Fill, .Fixed(1.0))
+                        } else {
+                            v.text_box("desc", dir_txt, .Fill, .Fixed(hh), desc_st)
+                        }
                         v.spacer("g4", .Fixed(10.0), .Fixed(1.0))
-                        count_badge(s, mut v, header.count)
+                        count_badge(s, mut v, header.count_text)
                     }
                     row_idx += 1
                     if folded { continue }
@@ -475,15 +483,14 @@ pub fn draw_problems_panel(s: App, mut v: ui.View<Msg>) {
                         let selected = if active_id is .Some(aid) { aid == did } else { false }
                         let fix = dr.has_fix
                         let color = status_cell_color(s, dr.severity)
-                        let icon_st = v.style(ui.Style { font: ui.Font.sized(16.0, aorta.icons.FACE_CODICON), color: .Some(color) })
+                        let icon_w = aorta.problems.UI_ICON_W
+                        let icon_st = v.style(ui.Style { font: ui.Font.sized(icon_w, aorta.icons.FACE_CODICON), color: .Some(color) })
                         let glyph = match dr.severity {
                             .Error => glyph_err
                             .Warning => glyph_warn
                             .Info => glyph_info
                             .Hint => glyph_hint
                         }
-                        let detail = dr.location
-                        if dr.has_tag { detail = "${dr.tag} ${detail}" }
                         let msg = dr.message
                         v.row("pd${did}", ui.Box { h: .Fixed(PROBLEM_ROW_H), align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: if selected { sel_st } else { row_st } }) { mut v =>
                             // Indent guide under the resource chevron: 16px in, 1px wide, then 25px to the icon.
@@ -491,14 +498,18 @@ pub fn draw_problems_panel(s: App, mut v: ui.View<Msg>) {
                             v.rect("guide", ui.Box { w: .Fixed(1.0), h: .Fixed(PROBLEM_ROW_H), style: guide })
                             v.spacer("indent1", .Fixed(25.0), .Fixed(1.0))
                             if fix {
-                                v.button_box("quickfix", bulb_icon, .Fixed(16.0), .Fixed(PROBLEM_ROW_H), bulb_st, .ProblemsSelect(did))
+                                v.button_box("quickfix", bulb_icon, .Fixed(icon_w), .Fixed(PROBLEM_ROW_H), bulb_st, .ProblemsSelect(did))
                             } else {
-                                v.text_box("severity", glyph, .Fixed(16.0), .Fixed(PROBLEM_ROW_H), icon_st)
+                                v.text_box("severity", glyph, .Fixed(icon_w), .Fixed(PROBLEM_ROW_H), icon_st)
                             }
                             v.spacer("g1", .Fixed(8.0), .Fixed(1.0))
                             v.button_box("message", msg, .Fill, .Fixed(PROBLEM_ROW_H), msg_st, .ProblemsSelect(did))
-                            v.spacer("g2", .Fixed(10.0), .Fixed(1.0))
-                            v.text_box("details", detail, .Hug, .Fixed(PROBLEM_ROW_H), det_st)
+                            if dr.has_tag {
+                                v.spacer("gtag", .Fixed(8.0), .Fixed(1.0))
+                                v.text_box("tag", dr.tag, .Hug, .Fixed(PROBLEM_ROW_H), det_st)
+                            }
+                            v.spacer("g2", .Fixed(8.0), .Fixed(1.0))
+                            location_pill(s, mut v, "loc", dr.location)
                         }
                     }
                 }
@@ -631,4 +642,94 @@ test "apply_job_updates ignores stale finished records and ingests current ones"
     let items = s.problems.filtered(aorta.problems.Filter.all())
     assert items[0].message.contains("current error")
     }
+}
+
+priv fn draw_problems_root(s: App, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        draw_problems_panel(s, mut v)
+    }
+}
+
+test "problems panel renders summary pills, file headers with count pills, location badges and empty states" {
+    let s = App {}
+    s.root = "C:\\proj"
+    s.dock.filters = true
+    // Clean empty state.
+    let scene0 = ui.Scene.open<Msg>(256u64, 900.0, 400.0)
+    let sh0 = ui.Window.headless(.Dark)
+    let _ = scene0.step_with(s, mut sh0, ui.OutlineText {}, draw_problems_root)
+    let empty0 = ui.key("root").child("problems").child("pbody").child("empty").child("pempty-col")
+    assert scene0.rect_of(empty0.child("pempty-title")).is_some()
+    assert scene0.rect_of(empty0.child("reset")).is_none()
+
+    // Populate diagnostics at root and nested path.
+    let _ = s.problems.replace_all([
+        aorta.problems.Diagnostic {
+            file: "C:\\proj\\root.blood".clone()
+            severity: .Error
+            message: "root failure".clone()
+            range: aorta.problems.Range.at(2u64, 4u64)
+            code: "E0001".clone()
+            source: "bloodc".clone()
+        }
+        aorta.problems.Diagnostic {
+            file: "C:\\proj\\src\\sub.blood".clone()
+            severity: .Warning
+            message: "unused".clone()
+            range: aorta.problems.Range.at(9u64, 1u64)
+            code: "W0002".clone()
+            source: "bloodc".clone()
+        }
+    ])
+    let scene1 = ui.Scene.open<Msg>(256u64, 900.0, 400.0)
+    let sh1 = ui.Window.headless(.Dark)
+    let _ = scene1.step_with(s, mut sh1, ui.OutlineText {}, draw_problems_root)
+    let panel1 = ui.key("root").child("problems")
+    let opts1 = panel1.child("options")
+    assert scene1.rect_of(opts1.child("psev${aorta.problems.severity_rgb(.Error, true)}")).is_some()
+    assert scene1.rect_of(opts1.child("psev${aorta.problems.severity_rgb(.Warning, true)}")).is_some()
+    let body1 = panel1.child("pbody")
+    let .Some(pg0) = scene1.rect_of(body1.child("pg0")) else { assert false; return }
+    assert pg0.h == aorta.problems.UI_HEADER_H
+    assert scene1.rect_of(body1.child("pg0").child("desc-empty")).is_some()
+    assert scene1.rect_of(body1.child("pg0").child("count-pill").child("count")).is_some()
+    assert scene1.rect_of(body1.child("pg1").child("desc")).is_some()
+    assert scene1.rect_of(body1.child("pd1").child("loc").child("txt")).is_some()
+    assert scene1.rect_of(body1.child("pd1").child("tag")).is_some()
+
+    // Flat table mode renders separate [Ln, Col] location pill inside file column.
+    s.dock.flat = true
+    let scene_flat = ui.Scene.open<Msg>(256u64, 900.0, 400.0)
+    let shf = ui.Window.headless(.Dark)
+    let _ = scene_flat.step_with(s, mut shf, ui.OutlineText {}, draw_problems_root)
+    let tbody = panel1.child("ptable").child("pbody")
+    assert scene_flat.rect_of(tbody.child("pt1").child("file").child("loc").child("txt")).is_some()
+
+    // Filtered-out empty state offers Clear Filters action.
+    s.dock.flat = false
+    s.problems_filter = aorta.problems.Filter.only(.Hint, .None, .None)
+    let scene2 = ui.Scene.open<Msg>(256u64, 900.0, 400.0)
+    let sh2 = ui.Window.headless(.Dark)
+    let _ = scene2.step_with(s, mut sh2, ui.OutlineText {}, draw_problems_root)
+    assert scene2.rect_of(empty0.child("pempty-title")).is_some()
+    assert scene2.rect_of(empty0.child("reset")).is_some()
+}
+
+test "problems count badge ink contrasts with a bright accent" {
+    let s = App {}
+    s.pal = aorta.themes.light_2026()
+    s.pal.accent = aorta.themes.rgb(0xF2E28A)
+    let scene = ui.Scene.open<Msg>(64u64, 100.0, 40.0)
+    let sh = ui.Window.headless(.Light)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| {
+        v.stack("root", ui.Box.fill()) { mut v => count_badge(st, mut v, "7") }
+    })
+    let decl = scene.slab.v.decl
+    let badge = ui.key("root").child("count-pill")
+    let .Some(bg_ix) = decl.find(badge) else { assert false; return }
+    let .Some(fg_ix) = decl.find(badge.child("count")) else { assert false; return }
+    let .Some(bg) = decl.style_of(bg_ix.to_u64()).bg else { assert false; return }
+    let .Some(fg) = decl.style_of(fg_ix.to_u64()).color else { assert false; return }
+    assert bg == panel_badge_bg(s)
+    assert aorta.chrome.contrast(fg, bg) >= 4.5
 }

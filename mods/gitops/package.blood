@@ -1,0 +1,5 @@
+/// Native Git Worktree Manager and Interactive Rebase (`git-rebase-todo`) editor engine for Aorta.
+/// Pure Blood over plain owned data; all exported types satisfy `std.Storable`.
+Package {
+    name: "aorta.gitops"
+}

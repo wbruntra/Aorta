@@ -12,7 +12,7 @@
  * malformed API releases are ignored.
  */
 (() => {
-  const FALLBACK_VERSION = '0.1.5';
+  const FALLBACK_VERSION = '0.1.7';
   const ASSETS = 'https://github.com/aarushvan/Aorta/releases/download/v' + FALLBACK_VERSION + '/';
 
   function dmgMetadata(version, filename) {
@@ -55,7 +55,7 @@
         panelHead: 'macOS 15+ on Apple silicon and Intel.',
         req: 'macOS 15 (Sequoia) or later, with a Universal DMG for Apple silicon and Intel Macs.',
         faqHead: 'macOS 15+ on Apple silicon and Intel:',
-        intelFaq: 'Yes, when the release includes the Universal DMG: it runs on both Apple silicon and Intel Macs. Linux x86_64 preview builds (AppImage, .deb, .tar.gz) are live in v0.1.5.',
+        intelFaq: 'Yes, when the release includes the Universal DMG: it runs on both Apple silicon and Intel Macs. Linux x86_64 preview builds (AppImage, .deb, .tar.gz) are live in v0.1.7.',
       },
       meta: {
         description: 'Aorta is a tiny native code editor for Windows, Apple-silicon and Intel macOS, written in Blood. VS Code shortcuts, themes and settings. No Electron, webview or JavaScript runtime.',

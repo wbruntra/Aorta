@@ -1,0 +1,7 @@
+/// `aorta.portsync`: dev-server port detection from terminal output, local ports panel registry,
+/// and local-first 3-way settings sync engine with secret/machine-key redaction and versioned
+/// portable JSON bundles.
+Package {
+    name: "aorta.portsync"
+    src: "."
+}

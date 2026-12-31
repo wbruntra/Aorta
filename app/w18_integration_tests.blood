@@ -1,0 +1,276 @@
+/// End-to-end Wave 18 integration tests against live `App`.
+namespace aorta.app
+
+test "w18_integration: app_commands has no duplicate ids and includes all Wave 18 adapters" {
+    let cmds = app_commands()
+    let seen = Map.new<str, bool>()
+    for c in cmds {
+        assert !seen.contains_str(c.id)
+        seen.put(c.id.clone(), true)
+    }
+    assert cmds.len() == 292u64
+    for id in [
+        "workbench.action.toggleZenMode",
+        "workbench.action.toggleCenteredLayout",
+        "editorPro.whitespace.cycle",
+        "editorPro.smartSelect.expand",
+        "view.openCsvTable",
+        "notebook.open",
+        "hexEditor.open",
+        "git.peekHunk",
+        "refactor.togglePreview",
+        "git.openCommitGraph",
+        "merge.scanConflicts",
+        "merge.acceptCurrent",
+        "timeline.recordSnapshot",
+        "timeline.restoreSelected",
+        "debug.toggleInlineValues",
+        "terminal.toggleStickyScroll",
+        "coverage.toggleGutters",
+        "ports.togglePanel",
+        "workspace.reindexSymbols",
+        "hierarchy.showCallHierarchy",
+        "profiles.createMinimal",
+        "remote.disconnect",
+        "workbench.action.moveEditorToNewWindow",
+        "workbench.action.redockAuxiliaryWindow",
+    ] {
+        assert seen.contains_str(id)
+    }
+}
+
+test "w18_integration: App run_command drives Zen Mode and Centered Layout" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.side = true
+        s.panel = true
+        assert !s.zen.active && !s.zen.centered.enabled
+
+        s.run_command("workbench.action.toggleCenteredLayout", mut cmds)
+        assert s.zen.centered.enabled
+        assert s.notice == "Centered Editor Layout enabled"
+
+        s.run_command("workbench.action.toggleZenMode", mut cmds)
+        assert s.zen.active && !s.side && !s.panel
+        assert s.notice == "Zen Mode enabled"
+
+        s.run_command("workbench.action.toggleZenMode", mut cmds)
+        assert !s.zen.active && s.side && s.panel
+        assert s.notice == "Zen Mode disabled"
+    }
+}
+
+test "w18_integration: App run_command drives EditorPro whitespace cycling and smart select" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("fn greet() { hello_world }")
+        s.bufs[0].move_to(14u64, false)
+
+        let before = s.editor_pro.whitespace_mode
+        s.run_command("editorPro.whitespace.cycle", mut cmds)
+        assert s.editor_pro.whitespace_mode != before
+        assert !s.notice.is_empty()
+
+        s.run_command("editorPro.smartSelect.expand", mut cmds)
+        let (lo, hi) = s.bufs[0].sel()
+        assert hi > lo
+    }
+}
+
+test "w18_integration: App run_command drives ViewersPro CSV, Notebook, Hex, HunkPeek and Refactor" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+
+        // Non-buffer viewer command works without an open file.
+        assert !s.viewers_pro.refactor_open
+        s.run_command("refactor.togglePreview", mut cmds)
+        assert s.viewers_pro.refactor_open
+        s.run_command("refactor.togglePreview", mut cmds)
+        assert !s.viewers_pro.refactor_open
+
+        // CSV viewer
+        s.new_file()
+        s.bufs[0].insert("name,score\nalpha,10\nbeta,20\n")
+        s.run_command("view.openCsvTable", mut cmds)
+        assert s.viewers_pro.active_kind is .CsvTable
+        assert s.viewers_pro.csv.row_count() == 2u64
+
+        // Notebook viewer
+        s.new_file()
+        s.bufs[1].insert("{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":[{\"cell_type\":\"markdown\",\"metadata\":{},\"source\":[\"# Title\"]}]}")
+        s.run_command("notebook.open", mut cmds)
+        assert s.viewers_pro.active_kind is .Notebook
+        assert s.viewers_pro.notebook.cell_count() == 1u64
+        s.run_command("notebook.addCodeCell", mut cmds)
+        assert s.viewers_pro.notebook.cell_count() == 2u64
+
+        // Hex editor
+        s.new_file()
+        s.bufs[2].insert("ABCD")
+        s.run_command("hexEditor.open", mut cmds)
+        assert s.viewers_pro.active_kind is .HexEditor
+        let endian_before = s.viewers_pro.hex.endianness()
+        s.run_command("hexEditor.toggleEndianness", mut cmds)
+        assert s.viewers_pro.hex.endianness() != endian_before
+
+        // Git hunk peek on modified file relative to disk
+        let dir = std.r#test.TempDir.with_prefix("aorta-w18-int-hunk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hunk_path = std.path.join(dir.path(), "hunk.txt")
+        std.sys.write_text(hunk_path.clone(), "a\nkeep\nb\n")?
+        s.bufs.push(Buffer.new(s.next_id, .Some(hunk_path), "hunk.txt", "A\nkeep\nb\n"))
+        s.next_id += 1u64
+        s.active = s.bufs.len() - 1u64
+        s.bufs[s.active].move_to(0u64, false)
+        s.run_command("git.peekHunk", mut cmds)
+        assert s.viewers_pro.hunk_peek.is_open()
+        assert s.notice.starts_with("Modified")
+    }
+}
+
+test "w18_integration: App run_command drives GitPro commit graph, 3-way conflict accept, and Timeline" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+
+        // Non-buffer commit graph command works without an open file.
+        assert !s.git_pro.graph_open
+        s.run_command("git.openCommitGraph", mut cmds)
+        assert s.git_pro.graph_open
+        s.run_command("git.closeCommitGraph", mut cmds)
+        assert !s.git_pro.graph_open
+
+        // 3-way merge conflict scan + Accept Current mutates live buffer.
+        s.new_file()
+        let conflict = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n"
+        s.bufs[0].insert(conflict)
+        s.run_command("merge.scanConflicts", mut cmds)
+        assert s.git_pro.conflicts.len() == 1u64
+        s.run_command("merge.acceptCurrent", mut cmds)
+        let resolved = s.bufs[0].full_text()
+        assert resolved.contains("ours") && !resolved.contains("theirs") && !resolved.contains("<<<<<<<")
+
+        // Timeline record snapshot, mutate buffer, restore snapshot.
+        let baseline = s.bufs[0].full_text()
+        s.run_command("timeline.recordSnapshot", mut cmds)
+        let _ = s.bufs[0].become_text("temporary edit\n", 0u64, 0u64)
+        assert s.bufs[0].full_text() == "temporary edit\n"
+        s.run_command("timeline.restoreSelected", mut cmds)
+        assert s.bufs[0].full_text() == baseline
+    }
+}
+
+test "w18_integration: App run_command drives DevPanels debugpro, termpro, coverage, and portsync" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+
+        let inline_before = s.dev_panels.inline_values_enabled
+        s.run_command("debug.toggleInlineValues", mut cmds)
+        assert s.dev_panels.inline_values_enabled != inline_before
+        s.run_command("debug.toggleDisassembly", mut cmds)
+        assert s.dev_panels.disasm_open
+
+        let sticky_before = s.dev_panels.term_sticky_enabled
+        s.run_command("terminal.toggleStickyScroll", mut cmds)
+        assert s.dev_panels.term_sticky_enabled != sticky_before
+        s.run_command("terminal.selectDefaultProfile", mut cmds)
+        assert !s.notice.is_empty()
+
+        let cov_before = s.dev_panels.coverage_visible
+        s.run_command("coverage.toggleGutters", mut cmds)
+        assert s.dev_panels.coverage_visible != cov_before
+        let uncov_before = s.dev_panels.coverage_uncovered_only
+        s.run_command("coverage.toggleUncoveredOnly", mut cmds)
+        assert s.dev_panels.coverage_uncovered_only != uncov_before
+
+        let ports_before = s.dev_panels.ports_open
+        s.run_command("ports.togglePanel", mut cmds)
+        assert s.dev_panels.ports_open != ports_before
+    }
+}
+
+test "w18_integration: App run_command drives WorkspacePro codeindex, hierarchy, profiles, remote badge, and auxwindows" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+
+        // CodeIndex
+        s.workspace_pro.index_buffer("src/main.blood", "pub fn compute_answer() -> u64 { 42 }\n")
+        s.run_command("workspace.reindexSymbols", mut cmds)
+        assert s.notice.contains("1 file(s)")
+
+        // Hierarchy
+        s.run_command("hierarchy.showCallHierarchy", mut cmds)
+        assert s.workspace_pro.hierarchy_open
+        let kind_before = s.workspace_pro.hierarchy.kind
+        s.run_command("hierarchy.toggleDirection", mut cmds)
+        assert s.workspace_pro.hierarchy.kind != kind_before
+
+        // Profiles
+        s.run_command("profiles.createMinimal", mut cmds)
+        assert s.workspace_pro.profiles.active_profile().name == aorta.profiles.TemplateKind.name(.Minimal)
+        s.run_command("profiles.switchDefault", mut cmds)
+        assert s.workspace_pro.profiles.active_id() == aorta.profiles.DEFAULT_PROFILE_ID
+
+        // Remote authority badge in status_bar and cache invalidation
+        s.sync_chrome_cache()
+        assert status_bar_cache_hit(s)
+        let bar_empty = status_bar(s)
+        let found_empty = false
+        for item in bar_empty.left { if item.id == "remoteAuthority" { found_empty = true } }
+        assert !found_empty
+
+        assert s.workspace_pro.set_remote_uri("vscode-remote://ssh-remote+devbox/home/user/repo")
+        assert !s.workspace_pro.remote_badge.is_empty()
+        assert !status_bar_cache_hit(s)
+        s.sync_chrome_cache()
+        assert status_bar_cache_hit(s)
+        let bar_remote = status_bar(s)
+        let found_remote = false
+        for item in bar_remote.left {
+            if item.id == "remoteAuthority" && item.label == s.workspace_pro.remote_badge { found_remote = true }
+        }
+        assert found_remote
+
+        s.run_command("remote.disconnect", mut cmds)
+        assert s.workspace_pro.remote_badge.is_empty()
+        assert !status_bar_cache_hit(s)
+
+        // AuxWindows pop-out and redock
+        s.new_file()
+        assert s.workspace_pro.aux_windows.window_count() == 1u64
+        s.run_command("workbench.action.moveEditorToNewWindow", mut cmds)
+        assert s.workspace_pro.aux_windows.window_count() == 2u64
+        s.run_command("workbench.action.redockAuxiliaryWindow", mut cmds)
+        assert s.workspace_pro.aux_windows.window_count() == 1u64
+    }
+}
+
+test "w18_integration: headless full App draw renders active CSV viewer and normal editor cleanly" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App { w: 1024.0, h: 720.0 }
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("col_a,col_b\n1,2\n3,4\n")
+        assert s.viewers_pro.active_kind is .None
+
+        // Normal editor draw with active_kind == .None
+        let w1 = ui.Scene.open<Msg>(512u64, 1024.0, 720.0)
+        let sh1 = ui.Window.headless(.Dark)
+        let text1 = ui.OutlineText {}
+        let _ = w1.step_with(s, mut sh1, text1, draw)
+
+        // CSV viewer draw
+        s.run_command("view.openCsvTable", mut cmds)
+        assert s.viewers_pro.active_kind is .CsvTable
+        let w2 = ui.Scene.open<Msg>(512u64, 1024.0, 720.0)
+        let sh2 = ui.Window.headless(.Dark)
+        let text2 = ui.OutlineText {}
+        let _ = w2.step_with(s, mut sh2, text2, draw)
+    }
+}
