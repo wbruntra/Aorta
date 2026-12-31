@@ -576,6 +576,10 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     if (button == 0x110u) {
         s->ptr_down = state == WL_POINTER_BUTTON_STATE_PRESSED;
         push_point(s, s->ptr_down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
+    } else if (button == 0x111u) {
+        // The right button, in mods bits 16..17 as the Mac and Windows shells send it.
+        push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP,
+                   xkb_mods(s->xkb_st) | (1u << 16), s->ptr_x, s->ptr_y);
     }
 }
 // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
@@ -739,6 +743,22 @@ static uint32_t wayland_points(const LinuxShell *s, uint32_t size) {
     return pt < 1L ? 1u : (pt > 16384L ? 16384u : (uint32_t)pt);
 }
 
+// Records the window size the compositor names. A floating window can be told the size of its own
+// last buffer, a rounding away from the size it holds; taking that would let it creep with zooming.
+static void hold_named_size(uint32_t *held, int32_t named) {
+    int32_t off = named - (int32_t)*held;
+    if (*held == 0u || off < -2 || off > 2) *held = (uint32_t)named;
+}
+
+// The UI scale changed from old_scale: keep the window's size (it may be maximized or tiled) and
+// fit the content to it, so the number of logical points changes instead of the window.
+UI_LINUX_INTERNAL void wayland_zoom(LinuxShell *s, float old_scale) {
+    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->xdg_top) return;
+    if (s->wl_held_w == 0u) s->wl_held_w = (uint32_t)lroundf((float)s->w_pt * old_scale);
+    if (s->wl_held_h == 0u) s->wl_held_h = (uint32_t)lroundf((float)s->h_pt * old_scale);
+    set_size(s, wayland_points(s, s->wl_held_w), wayland_points(s, s->wl_held_h));
+}
+
 static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     LinuxShell *s = d;
     xdg_surface_ack_configure(xs, ser);
@@ -746,7 +766,9 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
     s->configured = true;
     if (s->pending_w > 0 && s->pending_h > 0) {
-        set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
+        hold_named_size(&s->wl_held_w, s->pending_w);
+        hold_named_size(&s->wl_held_h, s->pending_h);
+        set_size(s, wayland_points(s, s->wl_held_w), wayland_points(s, s->wl_held_h));
     }
 }
 static const struct xdg_surface_listener surf_l = { .configure = surf_configure };
@@ -988,6 +1010,7 @@ static void destroy_toplevel(LinuxShell *s) {
     if (s->xdg_surf) { xdg_surface_destroy(s->xdg_surf); s->xdg_surf = NULL; }
     s->pending_w = 0;
     s->pending_h = 0;
+    s->wl_held_w = s->wl_held_h = 0u;
     s->pending_full = false;
     s->acked_full = false;
 }
